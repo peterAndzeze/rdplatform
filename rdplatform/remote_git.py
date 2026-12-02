@@ -13,11 +13,10 @@ from uuid import uuid4
 
 from . import remote_pr
 from .domain import PlatformError
-from .git_workspace import GitWorkspace, segment
+from .git_workspace import GIT_OBJECT_ID, GitWorkspace, segment
 
 
 TIP = "refs/ai-rd-upstream/current"
-SHA = re.compile(r"[0-9a-f]{40}\Z")
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9./_-]{0,127}\Z")
 TOKEN_ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 
@@ -28,10 +27,14 @@ class Remote:
     branch: str
     authorization_env: str | None = None
     publication: remote_pr.Publication | None = None
+    object_format: str = "sha1"
 
     @property
     def identity(self):
-        return sha256(json.dumps([self.url, self.branch]).encode()).hexdigest()
+        identity = [self.url, self.branch]
+        if self.object_format != "sha1":
+            identity.append(self.object_format)
+        return sha256(json.dumps(identity).encode()).hexdigest()
 
     def source(self):
         return {"kind": "remote", "id": self.identity, "branch": self.branch}
@@ -64,7 +67,10 @@ def _remote(row):
         raise ValueError("远程 Git 分支不合法")
     if auth is not None and (not isinstance(auth, str) or not TOKEN_ENV.fullmatch(auth) or address.scheme != "https"):
         raise ValueError("远程 Git 凭据必须引用 HTTPS 的环境变量")
-    return Remote(url, branch, auth, remote_pr.configure(row.get("publication"), url, branch))
+    object_format = row.get("object_format", "sha1")
+    if object_format not in ("sha1", "sha256"):
+        raise ValueError("远程 Git 对象格式须为 sha1 或 sha256")
+    return Remote(url, branch, auth, remote_pr.configure(row.get("publication"), url, branch), object_format)
 
 
 def configured(root):
@@ -75,7 +81,7 @@ def configured(root):
     for row in rows:
         if not isinstance(row, dict) or set(row) - {
                 "workspace", "repo", "url", "branch", "authorization_env", "test_command", "suite", "protected_paths",
-                "publication"}:
+                "publication", "object_format"}:
             raise ValueError("远程 Git 仓库配置字段不合法")
         scope = segment(row.get("workspace")), segment(row.get("repo"))
         if scope in connections:
@@ -96,7 +102,7 @@ def configured(root):
 
 
 def pin(commit):
-    if not isinstance(commit, str) or not SHA.fullmatch(commit):
+    if not isinstance(commit, str) or not GIT_OBJECT_ID.fullmatch(commit):
         raise PlatformError("远程快照提交无效", 409)
     return f"refs/ai-rd-upstream/pinned/{commit}"
 
@@ -125,17 +131,20 @@ def fetch(path, remote):
         try:
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
             if not (path / "HEAD").exists():
-                GitWorkspace.git(path, "init", "--bare", "--object-format=sha1")
+                GitWorkspace.git(path, "init", "--bare", f"--object-format={remote.object_format}")
             if GitWorkspace.git(path, "rev-parse", "--is-bare-repository").stdout.strip() != "true":
                 raise PlatformError("远程 Git 镜像必须使用独立裸仓", 409)
+            if GitWorkspace.git(path, "rev-parse", "--show-object-format").stdout.strip() != remote.object_format:
+                raise PlatformError("远程 Git 镜像的对象格式与登记不一致", 409)
             GitWorkspace.git(path, "fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-gc",
                              "--no-write-fetch-head", "--", remote.url, f"refs/heads/{remote.branch}:{stage}",
                              config=remote.config(), timeout=60)
             commit = GitWorkspace.git(path, "rev-parse", "--verify", stage + "^{commit}").stdout.strip()
         except (OSError, subprocess.SubprocessError) as error:
             raise PlatformError("无法同步已登记的 Git 分支，请核对服务、分支和凭据", 502) from error
-        if not SHA.fullmatch(commit):
-            raise PlatformError("远程 Git 分支未返回 SHA-1 提交", 409)
+        length = 64 if remote.object_format == "sha256" else 40
+        if len(commit) != length or not GIT_OBJECT_ID.fullmatch(commit):
+            raise PlatformError("远程 Git 分支未返回登记格式的完整提交", 409)
         yield commit
     finally:
         if (path / "HEAD").is_file():
@@ -146,6 +155,6 @@ def publish(path, commit):
     previous = current(path)
     # Both refs move in one Git transaction. Prior pinned tips remain reachable.
     if commit != previous:
-        lines = f"update {pin(commit)} {commit}\nupdate {TIP} {commit} {previous or '0' * 40}\n"
+        lines = f"update {pin(commit)} {commit}\nupdate {TIP} {commit} {previous or '0' * len(commit)}\n"
         GitWorkspace.git(path, "update-ref", "--stdin", data=lines.encode())
     return previous

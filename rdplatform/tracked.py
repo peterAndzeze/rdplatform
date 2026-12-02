@@ -27,10 +27,7 @@ else:
 
 from . import delivery_knowledge
 from .domain import PlatformError, activity, entity, now, text
-from .git_workspace import GitWorkspace, segment
-
-
-_SHA = re.compile(r"[0-9a-f]{40}\Z")
+from .git_workspace import GIT_OBJECT_ID, GitWorkspace, segment
 
 
 @dataclass(frozen=True)
@@ -167,7 +164,7 @@ class TrackedDelivery:
         return GitWorkspace.git(binding.path, *args, check=check)
 
     def _check_commit(self, binding, value, ceiling):
-        if not isinstance(value, str) or not _SHA.fullmatch(value):
+        if not isinstance(value, str) or len(value) != len(ceiling) or not GIT_OBJECT_ID.fullmatch(value):
             raise PlatformError("请提供完整的 Git 提交标识", 400)
         exists = self._git(binding, "cat-file", "-t", value, check=False)
         if exists.returncode or exists.stdout.strip() != "commit":
@@ -259,7 +256,8 @@ class TrackedDelivery:
             binding = self._repository(state["workspace"], repo)
             self.require_source(binding, task)
             commit, base = receipt["commit"], task["base"]
-            if (receipt["base"] != base or receipt["check"]["returncode"] != 0 or not _SHA.fullmatch(commit)
+            if (receipt["base"] != base or receipt["check"]["returncode"] != 0
+                    or len(commit) != len(base) or not GIT_OBJECT_ID.fullmatch(commit)
                     or self._git(binding, "rev-parse", f"{commit}^").stdout.strip() != base):
                 raise PlatformError("候选提交与冻结基线或检查回执不一致")
             ref = f"refs/ai-rd/{state['workspace']}/{run['key']}/{commit}"
@@ -272,7 +270,7 @@ class TrackedDelivery:
         try:
             for task, binding, commit, ref, new in planned:
                 if new:
-                    self._git(binding, "update-ref", ref, commit, "0" * 40)
+                    self._git(binding, "update-ref", ref, commit, "0" * len(commit))
                     created.append((binding, ref, commit))
                 self._record_change(state, run, task, binding, commit)
                 task["change"].update(candidate_ref=ref, review="自动开发候选提交")
@@ -548,7 +546,7 @@ class TrackedDelivery:
         binding = self._repository(workspace, task["repo"])
         self.require_source(binding, task)
         commit, base = receipt["commit"], task["base"]
-        if (not _SHA.fullmatch(commit) or receipt["base"] != base or receipt["check"]["returncode"] != 0
+        if (len(commit) != len(base) or not GIT_OBJECT_ID.fullmatch(commit) or receipt["base"] != base or receipt["check"]["returncode"] != 0
                 or self._git(binding, "rev-list", "--parents", "-n", "1", commit).stdout.split() != [commit, base]):
             raise PlatformError("模型接棒的候选提交与原基线或检查回执不一致", 409)
         changed = self._git(binding, "diff", "--no-ext-diff", "--no-renames", "--name-only", base, commit).stdout.splitlines()

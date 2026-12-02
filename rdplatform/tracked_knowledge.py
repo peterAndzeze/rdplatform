@@ -9,7 +9,7 @@ from urllib.parse import quote
 from . import access
 from .coordination import commit_group
 from .domain import PlatformError
-from .git_workspace import GitWorkspace
+from .git_workspace import GIT_OBJECT_ID, GitWorkspace
 
 
 VERIFIED = {"test_verified": ("test", "测试环境"), "preproduction_verified": ("preproduction", "预发布环境")}
@@ -211,7 +211,7 @@ def find_baseline(platform, state, actor, project, scope):
             continue
         try:
             repository = _onboarding_repository(platform, state, snapshot)
-            if not re.fullmatch(r"[0-9a-f]{40}", commit) or GitWorkspace.git(
+            if not GIT_OBJECT_ID.fullmatch(commit) or GitWorkspace.git(
                 repository, "cat-file", "-t", commit, local_only=True,
             ).stdout.strip() != "commit":
                 raise PlatformError("接入基线不是有效的 Git 提交", 409)

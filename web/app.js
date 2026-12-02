@@ -1876,9 +1876,12 @@ app.addEventListener("click", async (event) => {
   if (name === "ui:prepare_handoff") dialog("新建交接包", "prepare_handoff",
     '<label>接手岗位<select name="target_role"><option>产品</option><option>业务系统开发</option><option>研发</option><option>测试</option><option>发布</option></select></label>' +
     '<label>下一步<textarea name="next_step" maxlength="500" required></textarea></label>', payload);
-  if (name === "ui:tracked_commit") dialog("登记真实 Git 提交", "tracked_commit",
-    '<label>完整提交标识<input name="commit" pattern="[a-f0-9]{40}" minlength="40" maxlength="40" required></label>',
-    payload);
+  if (name === "ui:tracked_commit") {
+    const task = data.runs[payload.run]?.tasks.find(item => item.repo === payload.repo);
+    const length = task?.base?.length === 64 ? 64 : 40;
+    dialog("登记真实 Git 提交", "tracked_commit", `<label>完整提交标识
+      <input name="commit" pattern="[a-f0-9]{${length}}" minlength="${length}" maxlength="${length}" required></label>`, payload);
+  }
   if (name === "ui:project") {
     const mode = payload.mode === "new" ? "new" : "existing";
     dialog(mode === "new" ? "从模板创建" : "接入已有业务", "preview_project",

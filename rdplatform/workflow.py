@@ -17,6 +17,7 @@ from .models import is_local
 LOGGER = logging.getLogger(__name__)
 LEASE_SECONDS = 15
 CI_RECHECK_SECONDS = 5
+CI_FAILURE_RECHECK_SECONDS = 30
 STAGES = (
     ("product", "产品", "冻结本轮需求版本和验收范围"),
     ("development", "业务系统开发", "接手研发任务，等待绑定仓库的实际提交"),
@@ -455,6 +456,7 @@ class Dispatcher:
         if (flow.get("development") or {}).get("remote_pr"):
             snapshot["remote_pr"] = deepcopy(flow["development"]["remote_pr"])
             snapshot["remote_delivery"] = deepcopy(run.get("remote_delivery"))
+            snapshot["known_ci"] = deepcopy(improvement_events.known_ci(state, run))
         if run.get("commit_group"):
             development = run["workflow"]["development"]
             snapshot.update(commit_group=deepcopy(run["commit_group"]), integration=deepcopy(development["integration"]),
@@ -591,7 +593,7 @@ class Dispatcher:
             self.store.save(db, job.workspace, state)
         return True
 
-    def finish(self, job, receipts=None, error=None):
+    def finish(self, job, receipts=None, error=None, *, ci_observations=()):
         with self.store.transaction() as db:
             state = self.store.load(db, job.workspace)
             run = self._leased_run(state, job)
@@ -617,6 +619,7 @@ class Dispatcher:
                 self._finish_development(db, state, run, step, receipts, error, employee, lease)
                 self.store.save(db, job.workspace, state)
                 return True
+            improvement_events.note_remote_ci(state, run, ci_observations)
             if job.stage == "review":
                 self._finish_review(db, state, run, step, receipts, error, employee)
             else:
@@ -853,23 +856,28 @@ class Dispatcher:
                 lambda: self._remote_current(job), lambda action, target: self._remote_write(job, action, target)))
         return {**outcome, "remote_delivery": remote_pr.bundled(job.workspace, job.run, tasks, receipts)}
 
-    def _verify_remote_ci(self, job):
+    def _verify_remote_ci(self, job, observations):
         snapshot = job.snapshot
         return remote_pr.verify_bundle(self.tracked, job.workspace, job.run, snapshot["tasks"], snapshot["remote_pr"],
-                                       snapshot.get("remote_delivery"), lambda: self._remote_current(job))
+                                       snapshot.get("remote_delivery"), lambda: self._remote_current(job),
+                                       observations=observations, known=snapshot["known_ci"])
 
-    def _wait_for_ci(self, job, detail):
+    def _wait_for_ci(self, job, pending, observations):
         with self.store.transaction() as db:
             state = self.store.load(db, job.workspace)
             run = self._leased_run(state, job)
             if run is None or not remote_authorized(db, state, run):
                 return
+            if (repair := _active_repair(run["workflow"])) and not _repair_authorized(db, state, run, repair):
+                return
+            improvement_events.note_remote_ci(state, run, observations)
             step = self._job_step(run, job)
             step.pop("lease")
-            step.update(status="waiting_ci", detail=detail, retry_at=time() + CI_RECHECK_SECONDS)
+            delay = CI_FAILURE_RECHECK_SECONDS if isinstance(pending, remote_pr.CIFailed) else CI_RECHECK_SECONDS
+            step.update(status="waiting_ci", detail=str(pending), retry_at=time() + delay)
             self.store.save(db, job.workspace, state)
 
-    def _execute_job(self, job, slot):
+    def _execute_job(self, job, slot, *, ci_observations=None):
         def is_current():
             return self._renew(job)
 
@@ -892,11 +900,11 @@ class Dispatcher:
                                             authorize_model=lambda repo, base, requirement, files: self._model_send(
                                                 job, repo, base, requirement, files))
         if job.stage == "review":
-            remote_ci = self._verify_remote_ci(job) if job.snapshot.get("remote_pr") else None
+            remote_ci = self._verify_remote_ci(job, ci_observations) if job.snapshot.get("remote_pr") else None
             result = self.tracked.integrate(job.workspace, job.snapshot, slot, is_current=is_current) if job.snapshot.get("commit_group") else {"passed": True}
             return {**result, "remote_ci": remote_ci} if remote_ci else result
         results = self.tracked.verify(job.workspace, job.snapshot, lock_fds=slot, is_current=is_current)
-        remote_ci = self._verify_remote_ci(job) if job.snapshot.get("remote_pr") and all(row["passed"] for row in results) else None
+        remote_ci = self._verify_remote_ci(job, ci_observations) if job.snapshot.get("remote_pr") and all(row["passed"] for row in results) else None
         if not job.snapshot.get("commit_group"):
             return {"repositories": results, "remote_ci": remote_ci} if remote_ci else results
         outcome = {"repositories": results}
@@ -914,6 +922,7 @@ class Dispatcher:
         changed, job = self.advance()
         if job is not None:
             stopped = Event()
+            observations = []
 
             def heartbeat():
                 while not stopped.wait(LEASE_SECONDS / 3):
@@ -925,17 +934,17 @@ class Dispatcher:
             try:
                 with self.tracked.validation_slot(job.workspace, job.run) as slot:
                     if slot is not None:
-                        outcome = self._execute_job(job, slot)
+                        outcome = self._execute_job(job, slot, ci_observations=observations)
                         if self._save_publication(job, outcome):
                             if job.stage == "development":
                                 outcome = self._remote_publication(job, outcome)
-                            self.finish(job, outcome)
+                            self.finish(job, outcome, ci_observations=observations)
             except remote_pr.CIPending as pending:
-                self._wait_for_ci(job, str(pending))
+                self._wait_for_ci(job, pending, observations)
             except PlatformError as error:
-                self.finish(job, error=str(error))
+                self.finish(job, error=str(error), ci_observations=observations)
             except (OSError, SubprocessError, ValueError):
-                self.finish(job, error="岗位执行失败，请核对模型、Git 和本地检查环境")
+                self.finish(job, error="岗位执行失败，请核对模型、Git 和本地检查环境", ci_observations=observations)
             finally:
                 stopped.set()
                 keeper.join()

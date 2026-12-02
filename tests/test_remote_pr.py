@@ -48,6 +48,20 @@ class RemoteCIReceiptTests(unittest.TestCase):
             with self.assertRaises(PlatformError):
                 remote_pr.verify_ci(config, context, lambda: None)
 
+        observations = []
+        multi = remote_pr.Publication(config.api_url, config.repository, config.branch_prefix, (19, 20), None, None)
+        other_failure = {**current, "workflow_id": 20, "conclusion": "failure"}
+        with patch.object(remote_pr, "_request", side_effect=[pull, {"workflow_runs": []}, {"workflow_runs": [other_failure]}]):
+            with self.assertRaises(remote_pr.CIFailed):
+                remote_pr.verify_ci(multi, context, lambda: None, observations=observations)
+        self.assertEqual([row["receipt"]["workflow_id"] for row in observations], [20])
+
+        newer = {**current, "run_attempt": 2, "status": "in_progress", "conclusion": None}
+        cancelled_earlier = {**current, "conclusion": "cancelled"}
+        with patch.object(remote_pr, "_request", side_effect=[pull, {"workflow_runs": [cancelled_earlier]}]):
+            with self.assertRaisesRegex(remote_pr.CIPending, "较早或冲突的回执"):
+                remote_pr.verify_ci(config, context, lambda: None, known={19: newer})
+
 
 class ForgeHTTP(GitHTTP):
     def respond(self):
@@ -343,7 +357,7 @@ class RemotePublicationTests(unittest.TestCase):
                         self.assertEqual(send(event_type, comment, authenticated=False), (401, None))
                         self.assertEqual(send(event_type, comment), (202, "accepted"))
                         self.assertEqual(send(event_type, comment), (202, "duplicate"))
-                    job = {"id": 10, "workflow_id": 7, "run_attempt": 1, "status": "completed",
+                    job = {"id": 1000, "workflow_id": 7, "run_attempt": 1, "status": "completed",
                            "head_sha": target["commit"], "head_branch": target["branch"], "event": "push",
                            "head_repository": repository, "conclusion": "failure"}
                     ci = {"repository": repository, "action": "completed", "workflow_run": job}
@@ -356,7 +370,7 @@ class RemotePublicationTests(unittest.TestCase):
                         self.assertEqual(send("workflow_run", success), (202, "observed"))
                         self.assertEqual(send("workflow_run", success), (202, "duplicate"))
                         self.assertEqual(send("workflow_run", ci), (202, "duplicate"))
-                        earlier = {**ci, "workflow_run": {**job, "id": 9}}
+                        earlier = {**ci, "workflow_run": {**job, "id": 999}}
                         self.assertEqual(send("workflow_run", earlier), (202, "accepted"))
                         self.assertEqual(send("workflow_run", earlier), (202, "duplicate"))
             finally:
@@ -371,7 +385,7 @@ class RemotePublicationTests(unittest.TestCase):
         board = self.platform.view(reviewer)["runs"][self.run]["improvement"]
         self.assertEqual(board["summary"], {"open": 2, "done": 1, "withdrawn": 0})
         recovered = next(row for row in board["children"] if row["repo"] == "two")
-        self.assertEqual({row["evidence"]["id"] for row in recovered["events"]}, {9, 10})
+        self.assertEqual({row["evidence"]["id"] for row in recovered["events"]}, {999, 1000})
         self.assertTrue(all(row["resolved_by"]["run_attempt"] == 2 for row in recovered["events"]))
         self.assertEqual({row["repo"] for row in board["children"] if row["kind"] == "diagnosis"}, set(self.repos))
         self.assertNotIn("Private text", json.dumps(board))
@@ -738,6 +752,104 @@ class RemotePublicationTests(unittest.TestCase):
         self.assertNotIn("remote_delivery", scoped)
         self.assertNotIn("workflow", scoped)
 
+    def test_provider_failure_and_rerun_update_same_diagnosis_and_resume_fixed_delivery(self):
+        real_runs = self.forge.workflow_runs
+        forced_failure = True
+        still_running = False
+        self.forge.ci_attempt = 2
+
+        def workflow_runs(repo, query):
+            rows = real_runs(repo, query)
+            if still_running and repo == "team/one":
+                return [{**row, "status": "in_progress", "conclusion": None} for row in rows]
+            return [{**row, "conclusion": "failure"} for row in rows] if forced_failure and repo == "team/one" else rows
+
+        self.forge.workflow_runs = workflow_runs
+        self.launch()
+        failed = self.drain()
+        review = failed["workflow"]["stages"][2]
+        self.assertEqual(review["status"], "waiting_ci")
+        group = failed["commit_group"]
+        self.assertFalse(failed["test_deployment_eligible"])
+        child, = failed["improvement"]["children"]
+        event, = child["events"]
+        self.assertEqual(event["state"], "open")
+        self.assertEqual(event["channels"], ["actions_api"])
+        self.assertEqual(event["evidence"]["group"], group["id"])
+        target = failed["remote_delivery"]["repositories"][0]
+        payload = {"repository": {"full_name": target["repository"]}, "action": "completed", "workflow_run": {
+            "head_repository": {"full_name": target["repository"]}, "head_sha": target["commit"], "head_branch": target["branch"],
+            "id": event["evidence"]["id"], "workflow_id": 7, "run_attempt": 3, "status": "completed", "event": "push",
+            "conclusion": "success"}}
+        scope = {"workspace": self.owner.workspace, "project": self.project, "repo": target["repo"],
+                 "remote_repository": target["repository"]}
+        failed_notice = {**payload, "workflow_run": {**payload["workflow_run"], "conclusion": "failure", "run_attempt": 2}}
+        self.assertEqual(self.platform.receive_improvement_event(scope, "workflow_run", failed_notice), "observed")
+        self.assertEqual(self.platform.receive_improvement_event(scope, "workflow_run", failed_notice), "duplicate")
+        work = self.platform.view(self.owner)["runs"][self.run]["improvement"]["children"][0]
+        self.assertFalse(work["manual_resolution_available"])
+        self.assertEqual(work["events"][0]["channels"], ["actions_api", "webhook"])
+        with self.assertRaisesRegex(PlatformError, "托管重跑"):
+            self.op("resolve_delivery_improvement", run=self.run, child=work["id"], revision=work["revision"],
+                    reason="尝试提前结清", resolution="done")
+        self.assertEqual(self.platform.receive_improvement_event(scope, "workflow_run", payload), "observed")
+        reads = len(self.forge.ci_reads)
+        still_failed = self.drain()
+        self.assertGreater(len(self.forge.ci_reads), reads)
+        checkpoint = still_failed["workflow"]["stages"][2]
+        self.assertEqual(checkpoint["status"], "waiting_ci")
+        self.assertEqual(still_failed["improvement"]["children"][0]["events"][0]["state"], "open")
+        forced_failure = False
+        for unverified in (1, 2):
+            self.forge.ci_attempt = unverified
+            with patch("rdplatform.workflow.time", return_value=checkpoint["retry_at"] + 1):
+                stale = self.drain()
+            checkpoint = stale["workflow"]["stages"][2]
+            self.assertEqual(checkpoint["status"], "waiting_ci")
+            self.assertFalse(stale["test_deployment_eligible"])
+        self.forge.ci_attempt = 4
+        still_running = True
+        with patch("rdplatform.workflow.time", return_value=checkpoint["retry_at"] + 1):
+            waiting = self.drain()
+        checkpoint = waiting["workflow"]["stages"][2]
+        self.assertEqual(checkpoint["status"], "waiting_ci")
+        still_running = False
+        self.forge.ci_attempt = 3
+        with patch("rdplatform.workflow.time", return_value=checkpoint["retry_at"] + 1):
+            delayed = self.drain()
+        checkpoint = delayed["workflow"]["stages"][2]
+        self.assertEqual(checkpoint["status"], "waiting_ci")
+        self.assertFalse(delayed["test_deployment_eligible"])
+
+        self.forge.ci_attempt = 4
+        with patch("rdplatform.workflow.time", return_value=checkpoint["retry_at"] + 1):
+            recovered = self.drain()
+        self.assertEqual(recovered["workflow"]["status"], "completed")
+        self.assertEqual(recovered["commit_group"], group)
+        for step in recovered["workflow"]["stages"][2:]:
+            self.assertEqual(step["remote_ci"]["group"], group)
+        same, = recovered["improvement"]["children"][0]["events"]
+        self.assertEqual(same["id"], event["id"])
+        self.assertEqual(same["state"], "done")
+        self.assertEqual(same["resolved_by"]["via"], "actions_api")
+        self.assertEqual(same["resolved_by"]["run_attempt"], 4)
+        late = {**failed_notice, "workflow_run": {**failed_notice["workflow_run"], "run_attempt": 1}}
+        self.assertEqual(self.platform.receive_improvement_event(scope, "workflow_run", late), "accepted")
+        board = self.platform.view(self.owner)["runs"][self.run]["improvement"]
+        self.assertEqual(board["summary"]["open"], 0)
+        self.assertTrue(all(notice["resolved_by"]["via"] == "actions_api" for notice in board["children"][0]["events"]))
+
+        with self.platform.store.transaction() as db:
+            state = self.platform.store.load(db, self.owner.workspace)
+            archived = state["delivery_improvements"][self.run]
+            archived.pop("ci_api_latest")
+            archived.pop("ci_api_successes")
+            self.platform.store.save(db, self.owner.workspace, state)
+        late["workflow_run"]["id"] -= 1
+        self.assertEqual(self.platform.receive_improvement_event(scope, "workflow_run", late), "accepted")
+        board = self.platform.view(self.owner)["runs"][self.run]["improvement"]
+        self.assertEqual(board["summary"]["open"], 0)
+
     def queue_test_deployment(self):
         self.launch()
         run = self.drain()
@@ -885,15 +997,18 @@ class RemotePublicationTests(unittest.TestCase):
 
     def test_changed_ci_after_installing_does_not_mark_the_release_healthy(self):
         _, release = self.queue_test_deployment()
+        self.forge.ci_attempt = 3
         for _ in range(2):
             self.platform.test_deployments.tick()
-        self.assertEqual(self.deployment_status(release)["status"], "accepting")
-        self.forge.held_ci = True
+        installed = self.deployment_status(release)
+        self.assertEqual(installed["status"], "accepting")
+        self.assertEqual(installed["remote_preflight"]["repositories"][0]["runs"][0]["run_attempt"], 3)
+        self.forge.ci_attempt = 2
         self.platform.test_deployments.tick()
         release = self.deployment_status(release)
         self.assertEqual(release["status"], "failed")
         self.assertFalse(release["acceptance"]["passed"])
-        self.assertIn("等待固定候选提交的 CI", release["acceptance"]["error"])
+        self.assertIn("较早或冲突的回执", release["acceptance"]["error"])
         env = self.platform.view(self.owner)["test_environments"][self.project]
         self.assertIsNone(env["active"])
         self.assertIsNone(env["healthy"])

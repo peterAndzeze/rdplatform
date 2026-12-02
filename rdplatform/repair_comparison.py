@@ -2,7 +2,6 @@
 
 import json
 from contextlib import contextmanager, nullcontext
-import re
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -11,13 +10,12 @@ from time import monotonic_ns
 from . import access, development, maintenance, models, remote_git, repair_evaluation, repair_skills, workflow
 from .coordination import commit_group
 from .domain import PlatformError, seed
-from .git_workspace import GitWorkspace, atomic_text, segment
+from .git_workspace import GIT_OBJECT_ID, GitWorkspace, atomic_text, segment
 from .platform import Platform
 
 
 ARMS = repair_evaluation.BASELINE_PAIR
 MEMBER_COLUMNS = "workspace, principal, name, role, enabled, available, configured_role, override_role, auth_revision"
-SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
 def _restore_first_failure(workspace, source_run):
@@ -111,7 +109,7 @@ def _capture(platform, actor, run_key, frozen_run=None, revalidation=None, known
                 or failure.get("failure_kind") != "contract"
                 or not workflow._repair_authorized(db, state, run, repair)):
             raise PlatformError("首次失败的提交组、回执或冻结授权已变化", 409)
-        if any(not SHA.fullmatch(task["change"]["commit"]) or not SHA.fullmatch(task["base"])
+        if any(not GIT_OBJECT_ID.fullmatch(task["change"]["commit"]) or not GIT_OBJECT_ID.fullmatch(task["base"])
                or task["change"].get("candidate_ref") != f"refs/ai-rd/{actor.workspace}/{run_key}/{task['change']['commit']}"
                for task in run["tasks"]):
             raise PlatformError("对照要求保留每仓原始冻结候选引用", 409)
@@ -174,13 +172,12 @@ def _capture(platform, actor, run_key, frozen_run=None, revalidation=None, known
 def _repo_copy(binding, task, target):
     ref = task["change"].get("candidate_ref")
     commit = task["change"]["commit"]
-    if not isinstance(ref, str) or not ref.startswith("refs/ai-rd/") or not SHA.fullmatch(commit):
+    if not isinstance(ref, str) or not ref.startswith("refs/ai-rd/") or not GIT_OBJECT_ID.fullmatch(commit):
         raise PlatformError("对照需要原失败候选的固定 Git 引用", 409)
     target.mkdir(parents=True, mode=0o700)
-    if binding.remote:
-        GitWorkspace.git(target, "init", "--quiet", "--bare", "--object-format=sha1")
-    else:
-        GitWorkspace.git(target, "init", "--quiet", "--initial-branch=main")
+    object_format = GitWorkspace.git(binding.path, "rev-parse", "--show-object-format").stdout.strip()
+    repository_kind = "--bare" if binding.remote else "--initial-branch=main"
+    GitWorkspace.git(target, "init", "--quiet", repository_kind, f"--object-format={object_format}")
     GitWorkspace.git(target, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", str(binding.path),
                      f"{ref}:{ref}")
     if (GitWorkspace.git(target, "rev-parse", "--verify", ref).stdout.strip() != commit

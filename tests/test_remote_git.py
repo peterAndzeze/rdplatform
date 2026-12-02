@@ -119,6 +119,30 @@ class RemoteGitTests(unittest.TestCase):
         self.assertIn("real remote candidate", status["validation"][0]["output"])
         self.assertEqual(GitWorkspace.git(self.upstream, "rev-parse", "refs/heads/main").stdout.strip(), self.base)
 
+    def test_configured_sha256_upstream_pins_and_checks_a_full_candidate_commit(self):
+        source = self.root / "source-256"
+        upstream = self.root / "engineering-256.git"
+        GitWorkspace.git(self.root, "init", "--initial-branch=main", "--object-format=sha256", str(source))
+        GitWorkspace.git(self.root, "init", "--bare", "--object-format=sha256", str(upstream))
+        self.source = source
+        original = self.commit("print('original sha256')\n")
+        GitWorkspace.git(upstream, "fetch", str(source), "refs/heads/main:refs/heads/main")
+        self.spec.update(url=f"http://127.0.0.1:{self.server.server_port}/engineering-256.git", object_format="sha256")
+        self.refresh_platform()
+        self.assertEqual(len(original), 64)
+        self.assertEqual(self.op("sync_git_repository", repo="backend")["commit"], original)
+        project = self.op("create_project", name="现有 SHA-256 服务", mode="existing", repos="backend")
+        req = self.op("create_requirement", project=project["id"], title="核对 SHA-256 回执", source="核对固定提交")
+        self.op("confirm", requirement=req["id"], version=1)
+        run = self.op("start_delivery", requirement=req["id"], version=1)
+        candidate = self.commit("print('verified sha256 candidate')\n")
+        GitWorkspace.git(upstream, "fetch", str(source), "refs/heads/main:refs/heads/main")
+        self.assertEqual(self.op("sync_git_repository", repo="backend")["commit"], candidate)
+        self.op("tracked_commit", run=run["key"], repo="backend", commit=candidate)
+        checked = self.op("tracked_validate", run=run["key"])
+        self.assertEqual(checked["validation"][0]["commit"], candidate)
+        self.assertIn("verified sha256 candidate", checked["validation"][0]["output"])
+
     def test_sync_is_scoped_and_failure_preserves_last_verified_tip(self):
         editor = Actor("协作人", "engineering", "editor")
         with self.assertRaises(PlatformError) as denied:

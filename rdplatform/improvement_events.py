@@ -8,9 +8,10 @@ from collections import Counter
 from hashlib import sha256
 from time import time
 
-from . import access, repair_skills
+from . import access, remote_pr, repair_skills
 from .coordination import commit_group
 from .domain import PlatformError, now, text
+from .git_workspace import GIT_OBJECT_ID
 
 
 RESOLVE = "resolve_delivery_improvement"
@@ -22,8 +23,6 @@ KINDS = {
     "diagnosis": {"label": "执行诊断", "role": "测试"},
     "workflow": {"label": "流程与工具改进", "role": "研发"},
 }
-FAILURE_CONCLUSIONS = {"failure", "timed_out", "action_required"}
-SHA = re.compile(r"[a-f0-9]{40}\Z")
 
 
 def _id(*parts):
@@ -230,6 +229,14 @@ def _contract_event(event):
     return event["source"] == "local_validation" and bool(event["evidence"].get("receipt_sha256"))
 
 
+def _verified_ci(event):
+    return event["source"] == "workflow_run" and "actions_api" in event.get("channels", ())
+
+
+def _manual_event(event):
+    return event["state"] == "open" and not (_contract_event(event) or _verified_ci(event))
+
+
 def note_local_check(state, run, trace, integration, results):
     if not trace["commits"]:
         return
@@ -291,7 +298,7 @@ def finish_contract_repair(state, run, trace):
 def note_model_precheck(state, run, event, receipt):
     repo, base = event["repo"], receipt.get("base")
     returncode, suite = receipt["check"].get("returncode"), receipt["check"].get("suite")
-    if type(returncode) is not int or not isinstance(base, str) or not SHA.fullmatch(base):
+    if type(returncode) is not int or not isinstance(base, str) or not GIT_OBJECT_ID.fullmatch(base):
         return
     if not any(task["repo"] == repo and task["base"] == base for task in run.get("tasks", ())):
         return
@@ -321,7 +328,7 @@ def _active_events(board, child):
 def _present(board, child, evaluations=None):
     active = _active_events(board, child)
     status = "withdrawn" if not active else "open" if any(row["state"] == "open" for row in active) else "done"
-    manual_resolution = any(event["state"] == "open" and not _contract_event(event) for event in active)
+    manual_resolution = any(_manual_event(event) for event in active)
     evidence = []
     for event in board["events"].values():
         past = [revision for revision in event.get("history", ()) if revision["child"] == child["id"]]
@@ -401,10 +408,12 @@ def decide(state, run, actor, action, payload):
     active = [event for event in _active_events(board, child) if event["state"] == "open"]
     if not active:
         raise PlatformError("当前没有待处理的事件", 409)
-    active = [event for event in active if not _contract_event(event)]
-    if not active:
+    manual = [event for event in active if _manual_event(event)]
+    if not manual and any(_verified_ci(event) for event in active):
+        raise PlatformError("该 CI 诊断须由同组的托管重跑通过回执结清", 409)
+    if not manual:
         raise PlatformError("原联调契约需由固定提交组的测试通过回执结清", 409)
-    for event in active:
+    for event in manual:
         suggestion = (event.get("analysis") or {}).get("suggestion") or {}
         if review and suggestion:
             accepted = suggestion["category"] == route
@@ -467,7 +476,7 @@ def _github_evidence(scope, event_type, raw):
         head, base = _object(pull.get("head")), _object(pull.get("base"))
         number, stamp = _number(pull.get("number")), pull.get("updated_at")
         if (number and isinstance(stamp, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", stamp)
-                and all(isinstance(side.get("sha"), str) and SHA.fullmatch(side["sha"]) for side in (head, base))
+                and all(isinstance(side.get("sha"), str) and GIT_OBJECT_ID.fullmatch(side["sha"]) for side in (head, base))
                 and isinstance(head.get("ref"), str)
                 and (action != "closed" or type(pull.get("merged")) is bool)):
             return {"pull": number, "head": head["sha"], "branch": head["ref"], "base": base["sha"],
@@ -479,7 +488,7 @@ def _github_evidence(scope, event_type, raw):
         commit, branch = head.get("sha"), head.get("ref")
         comment_commit = comment.get("commit_id")
         if not (number and identifier and _object(comment.get("user")).get("type") == "User"
-                and isinstance(comment_commit, str) and SHA.fullmatch(comment_commit)
+                and isinstance(comment_commit, str) and GIT_OBJECT_ID.fullmatch(comment_commit)
                 and (action != "created" or comment_commit == commit)):
             return None
         updated_at = comment.get("updated_at", "")
@@ -502,7 +511,7 @@ def _github_evidence(scope, event_type, raw):
         repo = _object(job.get("head_repository")).get("full_name")
         keys = ("id", "workflow_id", "run_attempt")
         if (job.get("status") == "completed" and job.get("event") == "push"
-                and isinstance(job.get("conclusion"), str) and job["conclusion"] in FAILURE_CONCLUSIONS | {"success"}
+                and isinstance(job.get("conclusion"), str) and job["conclusion"] in remote_pr.FAILURE_CONCLUSIONS | {"success"}
                 and isinstance(repo, str) and repo.casefold() == remote.casefold()
                 and all(_number(job.get(key)) for key in keys)):
             return {"head": job.get("head_sha"), "branch": job.get("head_branch"),
@@ -510,33 +519,109 @@ def _github_evidence(scope, event_type, raw):
     return None
 
 
-def _workflow_event(state, run, evidence):
+def _workflow_event(state, run, evidence, *, via="webhook"):
     repo = evidence["repo"]
     workflow = evidence["workflow_id"]
     group = evidence["group"]
-    order = (evidence["id"], evidence["run_attempt"])
+    order = remote_pr.ci_order(evidence)
+    authoritative = via == "actions_api"
     board = _board(state, run)
     stream = _id(repo, group, workflow)
-    previous_success = ((board or {}).get("ci_successes", {})).get(stream)
-    earlier = previous_success and order <= (previous_success["id"], previous_success["run_attempt"])
-    if evidence["conclusion"] == "success":
-        if earlier:
-            return "duplicate"
-        board = _board(state, run, create=True)
-        board.setdefault("ci_successes", {})[stream] = evidence
-        for event in board["events"].values():
-            check = event["evidence"]
-            if (event["source"] == "workflow_run" and event["state"] == "open"
-                    and (check["repo"], check["group"], check["workflow_id"]) == (repo, group, workflow)
-                    and (check["id"], check["run_attempt"]) <= order):
-                _resolve_event(board, event, evidence)
-        return "observed"
     key = (repo, group, workflow, *order)
-    if not _insert(state, run, "workflow_run", key, "diagnosis", repo, evidence):
+    ledger = "ci_api_successes" if authoritative else "ci_successes"
+    previous_success = ((board or {}).get(ledger, {})).get(stream)
+    if evidence["conclusion"] == "success":
+        if previous_success and order <= remote_pr.ci_order(previous_success):
+            return "duplicate"
+        matching = [event for event in (board or {}).get("events", {}).values()
+                    if event["source"] == "workflow_run" and event["state"] == "open"
+                    and (event["evidence"]["repo"], event["evidence"]["group"], event["evidence"]["workflow_id"]) == (repo, group, workflow)]
+        board = _board(state, run, create=True)
+        recovery = {**evidence, "via": via}
+        board.setdefault(ledger, {})[stream] = recovery
+        for event in matching:
+            check = event["evidence"]
+            verified = _verified_ci(event)
+            if (authoritative and verified and remote_pr.ci_order(check) < order
+                    or not verified and remote_pr.ci_order(check) <= order):
+                _resolve_event(board, event, recovery)
+        if not authoritative:
+            for step in run["workflow"]["stages"]:
+                if step["status"] == "waiting_ci":
+                    step["retry_at"] = 0
+        return "observed"
+    fresh = _insert(state, run, "workflow_run", key, "diagnosis", repo, evidence)
+    board = _board(state, run)
+    event = board["events"][_id("workflow_run", key)]
+    channels = event.setdefault("channels", [] if fresh else ["webhook"])
+    if via in channels:
         return "duplicate"
-    if earlier:
-        _resolve_event(board, board["events"][_id("workflow_run", key)], previous_success)
-    return "accepted"
+    channels.append(via)
+    if authoritative:
+        event["evidence"] = evidence
+        if event["state"] == "done" and (event.get("resolved_by") or {}).get("via") != "actions_api":
+            _assign(board, event, "diagnosis", repo)
+    api_success = board.get("ci_api_successes", {}).get(stream)
+    prior = _recorded_ci(run, registered_group(state, run)).get(repo, {}).get(workflow)
+    if (prior and (prior["head_sha"], prior["head_branch"]) == (evidence["head"], evidence["branch"])
+            and (not api_success or remote_pr.ci_order(prior) > remote_pr.ci_order(api_success))):
+        api_success = {**evidence, "id": prior["id"], "run_attempt": prior["run_attempt"],
+                       "conclusion": "success", "via": "actions_api"}
+    if _verified_ci(event):
+        if event["state"] == "open" and api_success and order < remote_pr.ci_order(api_success):
+            _resolve_event(board, event, api_success)
+    elif event["state"] == "open":
+        successes = [item for item in (api_success, previous_success) if item and order <= remote_pr.ci_order(item)]
+        if successes:
+            _resolve_event(board, event, max(successes, key=remote_pr.ci_order))
+    return "accepted" if fresh else "observed"
+
+
+def _recorded_ci(run, group):
+    return remote_pr.ci_floor({step["id"]: receipt for step in run["workflow"]["stages"]
+                               if (receipt := step.get("remote_ci")) and receipt["group"] == group})
+
+
+def known_ci(state, run):
+    group = registered_group(state, run)
+    if not group:
+        return {}
+    known = _recorded_ci(run, group)
+    for receipt in (_board(state, run) or {}).get("ci_api_latest", {}).values():
+        if receipt["group"] == group["id"]:
+            checks = known.setdefault(receipt["repo"], {})
+            prior = checks.get(receipt["workflow_id"])
+            if not prior or remote_pr.ci_order(receipt) >= remote_pr.ci_order(prior):
+                checks[receipt["workflow_id"]] = receipt
+    return known
+
+
+def note_remote_ci(state, run, observations):
+    if not observations or not (group := registered_group(state, run)):
+        return
+    delivery = run["remote_delivery"]
+    for observation in observations:
+        receipt = observation["receipt"]
+        target = {key: value for key, value in observation.items() if key != "receipt"}
+        policy = run["workflow"]["development"]["remote_pr"].get(target["repo"], {})
+        if (target not in delivery["repositories"] or receipt["workflow_id"] not in policy.get("workflows", ())
+                or (receipt["head_sha"], receipt["head_branch"]) != (target["commit"], target["branch"])):
+            continue
+        evidence = {"repo": target["repo"], "group": group["id"], "pull": target["pull"],
+                    "head": receipt["head_sha"], "branch": receipt["head_branch"],
+                    **{field: receipt[field] for field in ("id", "workflow_id", "run_attempt", "status", "conclusion")}}
+        board = _board(state, run, create=True)
+        latest = board.setdefault("ci_api_latest", {})
+        stream = _id(evidence["repo"], evidence["group"], evidence["workflow_id"])
+        previous = latest.get(stream)
+        if previous:
+            prior_order, current_order = remote_pr.ci_order(previous), remote_pr.ci_order(evidence)
+            if prior_order > current_order or prior_order == current_order and (
+                    previous["status"] == "completed" or evidence["status"] != "completed"):
+                continue
+        latest[stream] = evidence
+        if evidence["status"] == "completed":
+            _workflow_event(state, run, evidence, via="actions_api")
 
 
 def _comment_event(state, run, source, reference):
@@ -712,7 +797,7 @@ def receive(state, scope, event_type, raw):
         return "ignored"
     evidence, kind = normalized
     head, branch = evidence["head"], evidence["branch"]
-    if not isinstance(head, str) or SHA.fullmatch(head) is None or not isinstance(branch, str):
+    if not isinstance(head, str) or GIT_OBJECT_ID.fullmatch(head) is None or not isinstance(branch, str):
         return "ignored"
     repo = scope["repo"]
     for run in state["runs"].values():

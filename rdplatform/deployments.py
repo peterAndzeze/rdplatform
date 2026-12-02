@@ -307,8 +307,11 @@ class TestDeployments:
 
         tasks = [{"repo": row["repo"], "base": row["base"], "change": {"commit": row["commit"]},
                   "git_source": release.get("git_sources", {}).get(row["repo"])} for row in release["group"]["commits"]]
+        checks = dict(evidence["checks"])
+        if release.get("remote_preflight"):
+            checks["preflight"] = release["remote_preflight"]
         return remote_pr.verify_bundle(self.tracked, workspace, release["run"], tasks, evidence["policy"],
-                                       evidence["delivery"], current)
+                                       evidence["delivery"], current, known=remote_pr.ci_floor(checks))
 
     def _blocked_phase(self, release, reason, completed=None):
         fields = {"status": "failed", "error": reason, "finished_at": now()}

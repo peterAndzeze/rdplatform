@@ -12,16 +12,21 @@ from urllib.request import Request, build_opener
 
 from .coordination import commit_group
 from .domain import PlatformError, now
-from .git_workspace import GitWorkspace, segment
+from .git_workspace import GIT_OBJECT_ID, GitWorkspace, segment
 from .integrations import NoRedirect
 
 
 REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
-SHA = re.compile(r"[a-f0-9]{40}\Z")
+FAILURE_CONCLUSIONS = {"failure", "timed_out", "action_required"}
+PENDING_STATES = {"queued", "in_progress", "requested", "waiting", "pending"}
 
 
 class CIPending(PlatformError):
+    pass
+
+
+class CIFailed(CIPending):
     pass
 
 
@@ -123,7 +128,7 @@ def _read_ref(binding, ref, *, write=False):
     if not raw:
         return None
     sha, separator, name = raw.partition("\t")
-    if not separator or name != ref or not SHA.fullmatch(sha):
+    if not separator or name != ref or not GIT_OBJECT_ID.fullmatch(sha):
         raise PlatformError("远程 Git 引用回执不一致", 409)
     return sha
 
@@ -170,7 +175,7 @@ def publish_repository(binding, workspace, run, task, result, current, authorize
     config = remote.publication
     commit, base = result["commit"], task["base"]
     if (result.get("base") != base or result.get("check", {}).get("returncode") != 0
-            or not SHA.fullmatch(commit)
+            or len(commit) != len(base) or not GIT_OBJECT_ID.fullmatch(commit)
             or GitWorkspace.git(binding.path, "rev-parse", f"{commit}^").stdout.strip() != base):
         raise PlatformError("候选提交与已验收的冻结基线不一致", 409)
     branch = f"{config.branch_prefix}/{segment(workspace)}/{segment(run)}/{commit}"
@@ -302,7 +307,7 @@ def deployment_verification(release, evidence):
     return sha256(json.dumps(checks, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def verify_bundle(tracked, workspace, run, tasks, policy, delivery, current):
+def verify_bundle(tracked, workspace, run, tasks, policy, delivery, current, *, observations=None, known=None):
     """Recheck the frozen remote targets and obtain fresh receipts for the exact group."""
     current()
     expected = commit_group(workspace, run, tasks)
@@ -310,47 +315,104 @@ def verify_bundle(tracked, workspace, run, tasks, policy, delivery, current):
         raise PlatformError("远程交付与本轮冻结的 CI 配置不一致", 409)
     targets = _targets(expected, policy, delivery)
     receipts = []
+    pending = None
     for task in tasks:
         repo = task["repo"]
         target, scope = targets[repo], policy[repo]
         if target["branch"] != f"{scope['branch_prefix']}/{workspace}/{run}/{target['commit']}":
             raise PlatformError("远程 PR 回执超出本轮候选分支", 409)
         config = tracked._repository(workspace, repo).remote.publication
-        receipts.append({**target, "runs": verify_ci(config, target, current)})
+        try:
+            checks = verify_ci(config, target, current, observations=observations, known=(known or {}).get(repo))
+        except CIPending as error:
+            if observations is None:
+                raise
+            if pending is None or isinstance(error, CIFailed) and not isinstance(pending, CIFailed):
+                pending = error
+        else:
+            receipts.append({**target, "runs": checks})
     current()
+    if pending:
+        raise pending
     return {"group": expected, "repositories": receipts, "at": now()}
 
 
-def verify_ci(config, target, current):
+def _latest_ci(config, target, workflow, known):
+    page = _request(config, f"/actions/workflows/{workflow}/runs", query={
+        "branch": target["branch"], "head_sha": target["commit"], "event": "push", "per_page": 100})
+    runs = page.get("workflow_runs") if isinstance(page, dict) else None
+    if not isinstance(runs, list) or type(page.get("total_count", len(runs))) is not int:
+        raise PlatformError("远程 CI 回执格式不合法", 409)
+    if page.get("total_count", len(runs)) > len(runs):
+        raise PlatformError("远程 CI 匹配记录过多，无法确定最近一次尝试", 409)
+    matching = [row for row in runs if isinstance(row, dict) and type(row.get("workflow_id")) is int and row["workflow_id"] == workflow
+                and row.get("head_sha") == target["commit"] and row.get("head_branch") == target["branch"]
+                and row.get("event") == "push" and _matches_repo(row.get("repository"), config.repository)
+                and _matches_repo(row.get("head_repository"), config.repository)
+                and type(row.get("id")) is int and row["id"] > 0
+                and type(row.get("run_attempt")) is int and row["run_attempt"] > 0]
+    if not matching:
+        raise CIPending(f"等待固定候选提交的 CI · {config.repository} · {workflow}", 409)
+    recent = max(matching, key=ci_order)
+    if sum(ci_order(row) == ci_order(recent) for row in matching) != 1:
+        raise PlatformError("同一 CI 运行轮次返回了多份回执", 409)
+    status = recent.get("status")
+    conclusion = recent.get("conclusion") if status == "completed" else None
+    if known and (ci_order(recent) < ci_order(known) or ci_order(recent) == ci_order(known)
+                  and known["status"] == "completed" and (status, conclusion) != ("completed", known["conclusion"])):
+        raise CIPending(f"远程 CI 返回较早或冲突的回执，等待已确认轮次 · {config.repository} · {workflow}", 409)
+    if not isinstance(status, str) or status not in PENDING_STATES | {"completed"}:
+        raise PlatformError("远程 CI 回执状态不合法", 409)
+    if status == "completed" and (not isinstance(conclusion, str) or conclusion not in FAILURE_CONCLUSIONS | {"success"}):
+        raise PlatformError(f"固定候选提交的远程 CI 未通过 · {config.repository} · {workflow}", 409)
+    return {**{key: recent[key] for key in ("id", "workflow_id", "run_attempt", "head_sha", "head_branch")},
+            "status": status, "conclusion": conclusion}
+
+
+def ci_order(receipt):
+    return receipt["id"], receipt["run_attempt"]
+
+
+def ci_floor(checks):
+    known = {}
+    for bundle in checks.values():
+        for target in bundle["repositories"]:
+            streams = known.setdefault(target["repo"], {})
+            for receipt in target["runs"]:
+                workflow = receipt["workflow_id"]
+                if workflow not in streams or ci_order(receipt) > ci_order(streams[workflow]):
+                    streams[workflow] = receipt
+    return known
+
+
+def verify_ci(config, target, current, *, observations=None, known=None):
     current()
     pull = _request(config, f"/pulls/{target['pull']}")
     if _verified_pull(config, pull, target) != target["pull"]:
         raise PlatformError("远程 PR 编号不一致", 409)
     result = []
+    pending = None
     for workflow in config.workflows:
         current()
-        page = _request(config, f"/actions/workflows/{workflow}/runs", query={
-            "branch": target["branch"], "head_sha": target["commit"], "event": "push", "per_page": 100})
-        runs = page.get("workflow_runs") if isinstance(page, dict) else None
-        if not isinstance(runs, list) or type(page.get("total_count", len(runs))) is not int:
-            raise PlatformError("远程 CI 回执格式不合法", 409)
-        if page.get("total_count", len(runs)) > len(runs):
-            raise PlatformError("远程 CI 匹配记录过多，无法确定最近一次尝试", 409)
-        matching = [row for row in runs if isinstance(row, dict) and type(row.get("workflow_id")) is int and row["workflow_id"] == workflow
-                    and row.get("head_sha") == target["commit"] and row.get("head_branch") == target["branch"]
-                    and row.get("event") == "push" and _matches_repo(row.get("repository"), config.repository)
-                    and _matches_repo(row.get("head_repository"), config.repository)
-                    and type(row.get("id")) is int and row["id"] > 0
-                    and type(row.get("run_attempt")) is int and row["run_attempt"] > 0]
-        if not matching:
-            raise CIPending(f"等待固定候选提交的 CI · {config.repository} · {workflow}", 409)
-        latest = max(matching, key=lambda row: (row["id"], row["run_attempt"]))
-        if sum((row["id"], row["run_attempt"]) == (latest["id"], latest["run_attempt"]) for row in matching) != 1:
-            raise PlatformError("同一 CI 运行轮次返回了多份回执", 409)
-        if latest.get("status") != "completed":
-            raise CIPending(f"远程 CI 正在运行 · {config.repository} · {workflow}", 409)
-        if latest.get("conclusion") != "success":
-            raise PlatformError(f"固定候选提交的远程 CI 未通过 · {config.repository} · {workflow}", 409)
-        result.append({key: latest[key] for key in ("id", "workflow_id", "run_attempt", "head_sha", "head_branch",
-                                                      "status", "conclusion")})
+        try:
+            receipt = _latest_ci(config, target, workflow, (known or {}).get(workflow))
+        except CIPending as error:
+            if observations is None:
+                raise
+            pending = pending or error
+            continue
+        if observations is not None:
+            observations.append({**target, "receipt": receipt})
+        if receipt["status"] != "completed":
+            pending = pending or CIPending(f"远程 CI 正在运行 · {config.repository} · {workflow}", 409)
+            if observations is None:
+                raise pending
+        elif receipt["conclusion"] in FAILURE_CONCLUSIONS:
+            pending = CIFailed(f"固定候选提交的远程 CI 未通过，等待同组重跑 · {config.repository} · {workflow}", 409)
+            if observations is None:
+                raise pending
+        else:
+            result.append(receipt)
+    if pending:
+        raise pending
     return result

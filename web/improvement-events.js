@@ -76,12 +76,16 @@ export function improvementCard(run, ui) {
       const source = run.knowledge_evolution?.pr_sources?.[event.id];
       const workflow = run.template_improvement?.sources?.[event.id];
       const proof = event.resolved_by;
+      const hosted = event.channels?.includes("actions_api");
       const result = proof?.knowledge ? `替换知识 ${proof.knowledge}`
         : proof?.template_change ? `项目模板变更 ${proof.template_change}`
         : proof?.repair_attempt ? `交付已通过 · 第 ${proof.repair_attempt} 次修复 · ${proof.trace} · ${proof.group}`
+        : proof?.via === "actions_api" ? `托管 API 复核通过 · CI ${proof.id} · 第 ${proof.run_attempt} 次`
         : proof ? `后续通过回执 ${proof.trace ?? `CI ${proof.id} · 第 ${proof.run_attempt} 次`}` : "";
       return `<article class="rail-item">
         ${evidenceDetails(event, esc)}${analysisDetails(event.analysis, esc)}
+        ${hosted ? `<p class="body-text">托管 API 已确认失败${event.channels.includes("webhook") ? " · 已收到签名通知" : ""}</p>` : ""}
+        ${hosted && event.state === "open" ? '<p class="micro">等待托管 API 核实同一提交组的重跑结果。</p>' : ""}
         <p class="micro">${esc(time(event.at))} · ${esc(statuses[event.state])}</p>
         ${result ? `<p class="micro">${esc(result)}</p>` : ""}
         ${repairEvaluation(event.repair_evaluation, ui)}

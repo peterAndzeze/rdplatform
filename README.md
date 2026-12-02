@@ -42,7 +42,7 @@ python3 -m rdplatform.server --scenario --data-dir "$(mktemp -d)"
 
 ## 接入远程 Git 仓库
 
-部署管理员通过 `AI_RD_GIT_REMOTES_JSON` 登记命名空间、别名、HTTPS 地址和分支。需要身份验证时，用 `authorization_env` 指向保存完整 Basic 或 Bearer 授权头的环境变量。Git 运行时须支持 `GIT_CONFIG_COUNT`。凭据不进入 Web 接口、Git 命令参数或镜像配置。HTTP 仅供本机回环测试。
+部署管理员通过 `AI_RD_GIT_REMOTES_JSON` 登记命名空间、别名、HTTPS 地址和分支。SHA-256 仓库需登记 `"object_format":"sha256"`。省略该字段时使用 SHA-1，既有镜像标识保持有效。需要身份验证时，用 `authorization_env` 指向保存完整 Basic 或 Bearer 授权头的环境变量。Git 运行时须支持 `GIT_CONFIG_COUNT`。凭据不进入 Web 接口、Git 命令参数或镜像配置。HTTP 仅供本机回环测试。
 
 ```json
 [
@@ -209,6 +209,8 @@ python3 -m rdplatform.server --port 8789 --data-dir .data
 启用项目自主评测后，符合条件的本机首份契约失败会登记诊断轨迹、冻结提交组和失败回执摘要，并关联已获授权的隔离评测。交付页和能力中心显示同一评测任务、两组指标、独立回归和 Skill 审批状态。隔离评测只写入评测证据。交付修复通过测试后，平台按实际修复提交及测试回执结清对应的执行诊断。
 
 可选 GitHub 兼容事件入口为 `POST /api/improvement/webhooks/<来源名>`。用 `AI_RD_IMPROVEMENT_WEBHOOKS_JSON` 配置命名来源，每项包含 `workspace`、`project`、`repo`、`remote_repository` 和 `secret_env`。密钥从指定的环境变量读取，签名使用 `X-Hub-Signature-256`。配置可信的同主机转发后，可接收 `pull_request_review_comment`、`pull_request` 和 `workflow_run`。平台只接受匹配已登记 PR、仓库、分支、提交和工作流的事件。PR 原文保留在来源端，平台登记最少坐标，项目成员核对原文后完成研判。
+
+研发岗和测试岗读取托管 CI 时，会登记冻结候选的失败运行和尝试轮次。签名通知与 API 回执按固定仓库、提交组、工作流、运行和轮次归并。API 确认的失败由同组的后续 API 通过回执结清。原交付等待托管重跑，签名成功可提前唤醒核对。所有必需 CI 和本机测试通过后，交付按原提交组继续。
 
 项目所有者可在能力中心启用本机 PR 研判并设置每 24 小时尝试上限。拥有当前仓库和测试证据读取权限的研发员工领取任务，按已登记 PR、提交和签名正文摘要读取该条评论。常规确认走确定规则，其他评论由本机 Qwen 返回分类并核对原文引用。界面展示建议和回执，成员核对原 PR 后作出分派决定。评论正文保留在来源端。平台持久化租约和尝试次数，执行中断后可在租约到期时续跑。连续三次未完成交给人工，可在额度内重新排队。签名编辑会重新核对，签名删除会撤销待处理的建议和派生任务。能力中心列出最近 24 小时的建议来源、人工复核与采纳分母，以及当前待接管数。[GitHub 评审评论 API](https://docs.github.com/en/rest/pulls/comments)
 

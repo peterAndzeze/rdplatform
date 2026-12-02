@@ -10,6 +10,7 @@ from time import monotonic
 
 
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
+GIT_OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 
 
 def segment(value):
