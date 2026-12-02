@@ -1,0 +1,122 @@
+.case-delivery-page .grid-two {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.case-focus {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.case-focus .actions {
+  flex: 0 0 auto;
+}
+
+.case-map {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: 10px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.case-map-node {
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  padding: 12px;
+  position: relative;
+  background: #f6f8fc;
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+}
+
+.case-map-edge {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.case-map-related {
+  border-color: #bdcdf9;
+}
+
+.case-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.case-map-node p {
+  margin: 0;
+}
+
+.case-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+  gap: 10px;
+  margin: 0;
+}
+
+.case-fields > div {
+  border-left: 2px solid var(--edge);
+  padding-left: 9px;
+  min-width: 0;
+}
+
+.case-fields dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.case-fields dd {
+  margin: 3px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.case-evidence {
+  margin-top: 10px;
+}
+
+.case-fields + .actions,
+.case-delivery-page .empty + .actions,
+.case-delivery-page details > .case-fields,
+.case-delivery-page details > .case-fields + .table-wrap {
+  margin-top: 8px;
+}
+
+.case-context-items {
+  margin: 4px 0 8px;
+  padding-left: 1.2em;
+  overflow-wrap: anywhere;
+}
+
+.case-test-focused {
+  padding-left: 7px;
+  border-left: 3px solid var(--blue);
+}
+
+.case-delivery-page .table .details {
+  margin-top: 0;
+}
+
+.case-delivery-page .table .details .code {
+  min-width: min(180px, 35vw);
+}
+
+@media (max-width: 950px) {
+  .case-focus {
+    flex-direction: column;
+  }
+}
+
+@media (max-width: 760px) {
+  .case-delivery-page .grid-two,
+  .case-map {
+    grid-template-columns: 1fr;
+  }
+
+}

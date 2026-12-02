@@ -1,0 +1,414 @@
+"""Project-scoped test deployments of verified Git commit groups."""
+
+import json
+import logging
+import os
+import sys
+import tempfile
+from copy import deepcopy
+from hashlib import sha256
+from pathlib import Path
+from subprocess import SubprocessError
+from uuid import uuid4
+from zipfile import BadZipFile, LargeZipFile
+
+from . import access, release_access, remote_pr
+from .checks import isolation_available
+from .coordination import commit_group
+from .domain import PlatformError, activity, now
+from .git_workspace import segment
+from .tracked import RepoBinding
+
+
+LOGGER = logging.getLogger(__name__)
+IN_FLIGHT = {"queued", "installing", "accepting", "rolling_back"}
+
+
+def release_eligible(run):
+    group = run.get("commit_group")
+    if run["status"] != "tracked_verified" or not group or len(group["commits"]) < 2:
+        return False
+    for key in ("integration_review", "integration_validation"):
+        proof = run.get(key) or {}
+        if (proof.get("passed") is not True or proof.get("returncode") != 0
+                or proof.get("group") != group["id"] or proof.get("commits") != group["commits"]):
+            return False
+    rows = run.get("validation") or []
+    expected = {(row["repo"], row["commit"]) for row in group["commits"]}
+    try:
+        remote_pr.deployment_evidence(run)
+    except PlatformError:
+        return False
+    return (len(rows) == len(expected)
+            and {(row["repo"], row["commit"]) for row in rows
+                 if row.get("passed") is True and row.get("returncode") == 0} == expected)
+
+
+def _digest(data):
+    return sha256(data).hexdigest()
+
+
+def _tree_digest(root):
+    if not root.is_dir() or root.is_symlink():
+        raise PlatformError("部署制品目录缺失")
+    files = []
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise PlatformError("部署制品包含不支持的路径")
+        if path.is_file():
+            executable = bool(path.stat().st_mode & 0o111)
+            files.append([path.relative_to(root).as_posix(), executable, _digest(path.read_bytes())])
+    return _digest(json.dumps(files, separators=(",", ":")).encode())
+
+
+def configured_smoke(setting="AI_RD_TEST_SMOKE_SCRIPT"):
+    configured = os.environ.get(setting)
+    if not configured:
+        return None
+    path = Path(configured)
+    if not path.is_absolute():
+        raise ValueError("测试环境附加验收脚本须配置绝对路径")
+    with path.open("rb") as stream:
+        source = stream.read(64_001)
+    if not source or len(source) > 64_000:
+        raise ValueError("测试环境附加验收脚本大小无效")
+    return source
+
+
+class TestDeployments:
+    environment = "test"
+    state_key = "test_environments"
+    label = "测试环境"
+
+    def __init__(self, store, tracked, root, smoke=None, *, on_healthy_change=None):
+        self.store = store
+        self.tracked = tracked
+        self.root = root
+        self.smoke = smoke
+        self.on_healthy_change = on_healthy_change
+
+    def queue(self, state, run, actor, *, db, approval_id=None, kind="member"):
+        if not isolation_available():
+            raise PlatformError("当前服务器没有配置测试环境沙箱")
+        evidence = remote_pr.deployment_evidence(run)
+        if not release_eligible(run):
+            raise PlatformError("测试环境只接收同一组联调与各仓测试均通过的提交")
+        workspace = state["workspace"]
+        group = commit_group(workspace, run["key"], run["tasks"])
+        if group != run["commit_group"]:
+            raise PlatformError("当前 Git 版本和已验收提交组不一致")
+        integration = run["workflow"]["development"]["integration"]
+        if any(run[key].get("script_sha256") != integration["sha256"]
+               for key in ("integration_review", "integration_validation")):
+            raise PlatformError("仓库组缺少固定联调脚本的验收证据")
+        project = access.project_for_run(state, run)
+        repos = access.repositories(run)
+        if kind == "employee" and access.test_approval_required(state, project):
+            raise PlatformError("该项目需要一位人员申请测试发布，并由另一位人员审批")
+        executor = release_access.subject(db, state, actor, project, kind=kind)
+        if kind == "member":
+            access.require(state, actor, project, repos=repos, environment="test", permission="deploy")
+        elif not all(access.execution_allowed(db, state, executor, project, repos=repos,
+                                              environment="test", permission=permission)
+                     for permission in ("test", "deploy")):
+            raise PlatformError("当前 AI 员工无测试环境部署权限", 403)
+        approval = release_access.require_test(db, state, run, approval_id)
+        environments = state.setdefault(self.state_key, {})
+        env = environments.setdefault(project, {"active": None, "healthy": None, "releases": {}})
+        for release in env["releases"].values():
+            if release["group"]["id"] != group["id"]:
+                continue
+            active = env["active"] == release["id"] or env["healthy"] == release["id"]
+            if release["status"] in IN_FLIGHT or (active and release["status"] == "passed"):
+                return release
+
+        rid = "TD-" + uuid4().hex
+        release = {"id": rid, "run": run["key"], "status": "queued", "group": group,
+                   "created_at": now(), "previous": None, "installed": [], "acceptance": None,
+                   "integration": deepcopy(integration), "executor": executor,
+                   "candidate_refs": {task["repo"]: task["change"].get("candidate_ref") for task in run["tasks"]},
+                   "smoke_sha256": _digest(self.smoke) if self.smoke else None}
+        sources = {task["repo"]: task["git_source"] for task in run["tasks"] if task.get("git_source")}
+        if sources:
+            release["git_sources"] = deepcopy(sources)
+        if evidence:
+            release["remote_evidence"] = deepcopy(evidence)
+        if approval is not None:
+            release["approval"] = approval["id"]
+        env["releases"][rid] = release
+        activity(state, "测试环境部署已排队", group["id"], run["key"], actor=actor)
+        return release
+
+    def has_pending(self, state, runs):
+        keys = {run["key"] for run in runs}
+        return any(row["run"] in keys and row["status"] in IN_FLIGHT
+                   for env in state.get(self.state_key, {}).values() for row in env["releases"].values())
+
+    def _environment_path(self, workspace, project):
+        path = self.root / segment(workspace) / segment(project.lower())
+        if path.resolve() != path:
+            raise PlatformError("测试环境目录包含符号链接")
+        return path
+
+    def _release_path(self, workspace, project, release):
+        env = self._environment_path(workspace, project)
+        path = env / "versions" / segment(release["id"].lower())
+        if path.resolve() != path:
+            raise PlatformError("部署版本目录包含符号链接")
+        return path
+
+    def _manifest(self, release):
+        manifest = {"environment": self.environment, "deployment": release["id"], "group": release["group"]["id"],
+                "repositories": {row["repo"]: {"path": row["repo"], "commit": row["commit"], "base": row["base"]}
+                                 for row in release["group"]["commits"]}}
+        if evidence := release.get("remote_evidence"):
+            manifest["remote_evidence_sha256"] = evidence["sha256"]
+        return manifest
+
+    def _version_rows(self, destination, release):
+        rows = []
+        for entry in release["group"]["commits"]:
+            name = segment(entry["repo"])
+            archive = destination / "archives" / f"{name}.zip"
+            if archive.is_symlink():
+                raise PlatformError("部署归档不能是符号链接")
+            rows.append({**entry, "artifact_sha256": _digest(archive.read_bytes()),
+                         "tree_sha256": _tree_digest(destination / "source" / name)})
+        return rows
+
+    def _integrity(self, destination, release):
+        source = destination / "source"
+        archives = destination / "archives"
+        if source.is_symlink() or archives.is_symlink():
+            raise PlatformError("已安装的测试环境包含符号链接")
+        for name, digest in (("_acceptance.py", release["integration"]["sha256"]),
+                             ("_smoke.py", release["smoke_sha256"])):
+            file = source / name
+            if file.is_symlink() or (digest and _digest(file.read_bytes()) != digest):
+                raise PlatformError("已安装的验收脚本与冻结摘要不一致")
+        manifest = source / "manifest.json"
+        if manifest.is_symlink() or json.loads(manifest.read_bytes()) != self._manifest(release):
+            raise PlatformError("测试环境版本清单与待验收提交组不一致")
+        return self._version_rows(destination, release)
+
+    def _publish_bundle(self, workspace, project, release, staging, destination):
+        with self.store.transaction() as db:
+            state = self.store.load(db, workspace)
+            env = state[self.state_key][project]
+            current = env["releases"][release["id"]]
+            if current["status"] != "installing":
+                raise PlatformError("环境安装阶段已变化")
+            reason = self._authorization_error(db, state, project, current)
+            if reason:
+                raise PlatformError(reason, 403)
+            staging.rename(destination)
+
+    def _install(self, workspace, project, release):
+        destination = self._release_path(workspace, project, release)
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        expected_smoke = _digest(self.smoke) if self.smoke else None
+        if expected_smoke != release["smoke_sha256"]:
+            raise PlatformError("测试环境附加验收配置已变化，请重新发起部署")
+        with tempfile.TemporaryDirectory(prefix="install-", dir=destination.parent) as directory:
+            staging = Path(directory) / "bundle"
+            source = staging / "source"
+            archives = staging / "archives"
+            source.mkdir(parents=True)
+            archives.mkdir()
+            for entry in release["group"]["commits"]:
+                name = segment(entry["repo"])
+                binding = self.tracked._repository(workspace, name)
+                task = {"change": {**entry, "candidate_ref": release["candidate_refs"][name]},
+                        "git_source": release.get("git_sources", {}).get(name)}
+                self.tracked._require_test_input(binding, task)
+                self.tracked._extract(binding, entry["commit"], archives / f"{name}.zip", source / name)
+                self.tracked._require_test_input(binding, task)
+            integration = release["integration"]
+            binding = self.tracked._repository(workspace, integration["repo"])
+            _, script = self.tracked.original_file(binding, integration["base"], integration["script"])
+            (source / "_acceptance.py").write_bytes(script)
+            if self.smoke:
+                (source / "_smoke.py").write_bytes(self.smoke)
+            (source / "manifest.json").write_text(json.dumps(self._manifest(release)), encoding="utf-8")
+            rows = self._integrity(staging, release)
+            if destination.exists():
+                if self._integrity(destination, release) != rows:
+                    raise PlatformError("恢复时发现已写入的制品与 Git 快照不一致")
+            else:
+                self._publish_bundle(workspace, project, release, staging, destination)
+        return [{**row, "installed_at": now()} for row in rows]
+
+    def _check_installed(self, workspace, project, release):
+        destination = self._release_path(workspace, project, release)
+        actual = self._integrity(destination, release)
+        expected = [{key: value for key, value in row.items() if key != "installed_at"} for row in release["installed"]]
+        if actual != expected:
+            raise PlatformError("已安装的仓库制品和部署回执不一致")
+        return destination / "source"
+
+    def _accept(self, workspace, project, release, slot):
+        checks = []
+        try:
+            source = self._check_installed(workspace, project, release)
+            entries = [(release["integration"]["suite"], "_acceptance.py")]
+            if release["smoke_sha256"]:
+                entries.append((f"{self.label}运行检查", "_smoke.py"))
+            for suite, filename in entries:
+                command = (sys.executable, "-B", str(source / filename), str(source / "manifest.json"))
+                binding = RepoBinding(source, command, suite)
+                with tempfile.TemporaryDirectory(prefix="runtime-check-", dir=source.parent,
+                                                 ignore_cleanup_errors=True) as directory:
+                    code, output, elapsed = self.tracked.check_snapshot(
+                        binding, source, slot, isolated=True, scratch=Path(directory))
+                checks.append({"suite": suite, "returncode": code, "output": output, "elapsed_ms": elapsed})
+                if code != 0:
+                    break
+            self._check_installed(workspace, project, release)
+            return {"passed": all(check["returncode"] == 0 for check in checks), "checks": checks,
+                    "group": release["group"]["id"], "at": now()}
+        except (PlatformError, OSError, ValueError, SubprocessError) as error:
+            reason = str(error) if isinstance(error, PlatformError) else "测试环境制品或验收进程无法读取"
+            return {"passed": False, "checks": checks, "error": reason, "group": release["group"]["id"], "at": now()}
+
+    def _authorization_error(self, db, state, project, release):
+        run = state["runs"].get(release["run"])
+        if (not run or not release_eligible(run)
+                or not release_access.tracked_release_is_current(state, run, project, release["group"])):
+            return "当前交付与已排队的验收提交组不一致"
+        sources = {task["repo"]: task["git_source"] for task in run["tasks"] if task.get("git_source")}
+        if (sources != release.get("git_sources", {})
+                or remote_pr.deployment_evidence(run) != release.get("remote_evidence")):
+            return "排队后的 Git 来源或远程 CI 证据已变化，请重新发起部署"
+        executor = release.get("executor", {})
+        permissions = ("test", "deploy") if executor.get("kind") == "employee" else ("deploy",)
+        if not all(access.execution_allowed(db, state, executor, project, repos=access.repositories(run),
+                                            environment=self.environment, permission=permission)
+                   for permission in permissions):
+            return "测试环境部署执行权限已失效，请重新发起部署"
+        try:
+            release_access.require_test(db, state, run, release.get("approval"))
+        except PlatformError as error:
+            return str(error)
+        return None
+
+    def _remote_check(self, workspace, project, release):
+        evidence = release.get("remote_evidence")
+        if not evidence:
+            return None
+
+        def current():
+            with self.store.transaction(write=False) as db:
+                state = self.store.load(db, workspace)
+                active = state[self.state_key][project]["releases"][release["id"]]
+                if active["status"] != release["status"]:
+                    raise PlatformError("远程检查期间部署阶段已变化", 409)
+                if reason := self._authorization_error(db, state, project, active):
+                    raise PlatformError(reason, 403)
+
+        tasks = [{"repo": row["repo"], "base": row["base"], "change": {"commit": row["commit"]},
+                  "git_source": release.get("git_sources", {}).get(row["repo"])} for row in release["group"]["commits"]]
+        return remote_pr.verify_bundle(self.tracked, workspace, release["run"], tasks, evidence["policy"],
+                                       evidence["delivery"], current)
+
+    def _blocked_phase(self, release, reason, completed=None):
+        fields = {"status": "failed", "error": reason, "finished_at": now()}
+        pointer = {}
+        if release["status"] == "accepting":
+            pointer["active"] = None
+            if completed and "acceptance" in completed:
+                fields["acceptance"] = completed["acceptance"]
+            if release["previous"]:
+                fields["status"] = "rolling_back"
+                fields.pop("finished_at")
+        return fields, pointer, f"{self.label}部署授权中止"
+
+    def _phase(self, workspace, project, env, release, slot):
+        current = release["id"]
+        status = release["status"]
+        if status == "queued":
+            return {"status": "installing", "previous": env["healthy"], "started_at": now()}, {}, None
+        if status == "installing":
+            preflight = {}
+            try:
+                if remote := self._remote_check(workspace, project, release):
+                    preflight["remote_preflight"] = remote
+                rows = self._install(workspace, project, release)
+            except (PlatformError, OSError, ValueError, SubprocessError, BadZipFile, LargeZipFile) as error:
+                reason = str(error) if isinstance(error, PlatformError) else "无法安装或核对 Git 制品"
+                return {"status": "failed", "error": reason, "finished_at": now(), **preflight}, {}, f"{self.label}安装失败"
+            return {"status": "accepting", "installed": rows, **preflight}, {"active": current}, f"{self.label}已安装整组制品"
+        if status == "accepting":
+            receipt = self._accept(workspace, project, release, slot)
+            remote = None
+            if receipt["passed"]:
+                try:
+                    remote = self._remote_check(workspace, project, release)
+                except (PlatformError, OSError, ValueError, SubprocessError) as error:
+                    reason = str(error) if isinstance(error, PlatformError) else "无法复核安装后的远程 CI 证据"
+                    receipt.update(passed=False, error=reason)
+            if receipt["passed"]:
+                fields = {"status": "passed", "acceptance": receipt, "finished_at": now()}
+                if remote:
+                    fields["remote_acceptance"] = remote
+                return fields, {"healthy": current}, f"{self.label}部署验收通过"
+            if not release["previous"]:
+                fields = {"status": "failed", "acceptance": receipt, "finished_at": now(),
+                          "error": f"首次部署验收失败，{self.label}无可回滚版本"}
+                return fields, {"active": None}, f"{self.label}首次部署验收失败"
+            return {"status": "rolling_back", "acceptance": receipt}, {"active": None}, f"{self.label}部署验收失败，开始回滚"
+
+        previous = env["releases"].get(release["previous"])
+        rollback = {"target": release["previous"], "group": previous["group"]["id"] if previous else None, "at": now()}
+        receipt = self._accept(workspace, project, previous, slot) if previous and previous["status"] == "passed" else None
+        if receipt and receipt["passed"]:
+            return {"status": "rolled_back", "rollback": {**rollback, "receipt": receipt, "passed": True},
+                    "finished_at": now()}, {"active": previous["id"]}, f"{self.label}已恢复上一组通过验收的版本"
+        rollback.update(receipt=receipt, passed=False, error="上一组版本未通过恢复检查")
+        return {"status": "rollback_failed", "rollback": rollback, "finished_at": now()}, {
+            "active": None, "healthy": None}, f"{self.label}无法恢复已通过验收的版本"
+
+    def tick(self):
+        with self.store.transaction(write=False) as db:
+            candidates = [(workspace, project) for workspace in self.store.workspaces(db)
+                          for project, env in self.store.load(db, workspace).get(self.state_key, {}).items()
+                          if any(row["status"] in IN_FLIGHT for row in env["releases"].values())]
+
+        for workspace, project in candidates:
+            with self.tracked.validation_slot(workspace, f"{self.environment}-env-{project.lower()}") as slot:
+                if slot is None:
+                    continue
+                with self.store.transaction(write=False) as db:
+                    state = self.store.load(db, workspace)
+                    env = state[self.state_key][project]
+                    release = next((row for row in env["releases"].values() if row["status"] in IN_FLIGHT), None)
+                    if release is None:
+                        continue
+                    checking = release["status"] != "rolling_back"
+                    reason = self._authorization_error(db, state, project, release) if checking else None
+                fields, pointer, title = (self._blocked_phase(release, reason) if reason else
+                                          self._phase(workspace, project, env, release, slot))
+                with self.store.transaction() as db:
+                    state = self.store.load(db, workspace)
+                    env = state[self.state_key][project]
+                    if checking and not reason:
+                        reason = self._authorization_error(db, state, project, release)
+                        if reason:
+                            fields, pointer, title = self._blocked_phase(release, reason, completed=fields)
+                    env["releases"][release["id"]].update(fields)
+                    env.update(pointer)
+                    if "healthy" in pointer and self.on_healthy_change:
+                        self.on_healthy_change(state, project)
+                    if title:
+                        activity(state, title, release["group"]["id"], release["run"])
+                    self.store.save(db, workspace, state)
+                return True
+        return False
+
+    def serve(self, stopped):
+        while not stopped.is_set():
+            try:
+                worked = self.tick()
+            except Exception:
+                LOGGER.exception("%s部署处理失败", self.label)
+                worked = False
+            stopped.wait(0.05 if worked else 0.4)

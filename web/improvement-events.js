@@ -1,0 +1,126 @@
+const statuses = {open: "待处理", done: "已处理", withdrawn: "已撤销"};
+const sources = {
+  confirmed_friction: "已确认摩擦",
+  local_validation: "固定提交本机检查",
+  local_model_precheck: "开发候选仓库预检",
+  pull_request_review_comment: "PR 评审评论",
+  reviewed_pr_comment: "已研判的 PR 评论",
+  knowledge_source_recheck: "知识来源待复核",
+  workflow_run: "远程 CI 失败",
+};
+
+const categories = {knowledge: "知识改进", diagnosis: "执行诊断", workflow: "流程与工具改进", dismiss: "无需跟进"};
+const analysisStatuses = {queued: "等待研判", running: "研判中", retry_wait: "等待重试", handover: "需人工接管",
+  suggested: "建议待确认", manual: "已人工处理"};
+const failureLabels = {lease_expired: "上次执行中断", model_unavailable: "本机模型暂不可用",
+  model_reply: "模型答复缺少可信引用", permission_changed: "研发员工授权已变化",
+  permission_missing: "缺少获准读取仓库和测试证据的研发员工",
+  policy_changed: "自动研判策略已更新", source_changed: "原评论或冻结提交已变化",
+  source_unavailable: "评论来源暂不可用", ambiguous_edit: "同一时刻收到不同正文，请核对原 PR", comment_limit: "评论正文超出研判范围", manual_retry: "人工重新排队"};
+
+function analysisDetails(analysis, esc) {
+  if (!analysis) return "";
+  const suggestion = analysis.suggestion;
+  return `<p class="micro">本机研判 · ${esc(analysisStatuses[analysis.status])} · 已尝试 ${esc(analysis.attempts)} 次
+    ${analysis.reason ? ` · ${esc(failureLabels[analysis.reason] ?? analysis.reason)}` : ""}</p>
+    ${suggestion ? `<p class="body-text">建议 ${esc(categories[suggestion.category])} · ${suggestion.method === "rule" ? "规则初筛" : esc(suggestion.model)}</p>
+    ${suggestion.request ? `<p class="micro mono">${esc(suggestion.request)}</p>` : ""}` : ""}
+    ${analysis.history?.length ? `<details class="details"><summary>查看研判记录</summary>${analysis.history.map(row =>
+      `<p class="micro">${esc(failureLabels[row.kind] ?? ({claimed: "已领取", suggested: "已生成建议"})[row.kind] ?? row.kind)}
+         · 第 ${esc(row.attempt)} 次${row.request ? ` · ${esc(row.request)}` : ""}</p>`).join("")}</details>` : ""}`;
+}
+
+function evidenceDetails(event, esc) {
+  const ref = event.evidence;
+  const coordinates = [ref.repo, ref.stage, ref.suite, ref.pull ? `PR #${ref.pull}` : "",
+    ref.comment ? `评论 #${ref.comment}` : "",
+    ref.workflow_id ? `工作流 ${ref.workflow_id} · 执行 ${ref.id} · 第 ${ref.run_attempt} 次 · ${ref.conclusion}` : "",
+    ref.revision ? `摩擦复核 ${ref.revision}` : ""].filter(Boolean).join(" · ");
+  return `<p class="body-text">${esc(sources[event.source])}${coordinates ? ` · ${esc(coordinates)}` : ""}</p>
+    ${[ref.group, ref.head, ref.base, ref.request, ref.trace, ref.affected_knowledge,
+      ...(ref.evidence ?? []), ...(event.knowledge_items ?? (event.knowledge ? [event.knowledge] : []))].filter(Boolean).map(id =>
+      `<p class="micro mono">${esc(id)}</p>`).join("")}
+    ${Object.entries(ref.commits ?? {}).map(([repo, commit]) => `<p class="micro mono">${esc(repo)} · ${esc(commit)}</p>`).join("")}`;
+}
+
+export function improvementCard(run, ui) {
+  const board = run.improvement;
+  if (!board) return "";
+  const {esc, card, btn, time, canEdit} = ui;
+  const children = board.children.map(child => {
+    const editable = canEdit && child.status === "open";
+    const review = child.kind === "review";
+    const payload = {run: run.key, child: child.id, revision: child.revision};
+    const events = child.events.map(event => {
+      const source = run.knowledge_evolution?.pr_sources?.[event.id];
+      const proof = event.resolved_by;
+      const result = proof?.knowledge ? `替换知识 ${proof.knowledge}`
+        : proof ? `后续通过回执 ${proof.trace ?? `CI ${proof.id} · 第 ${proof.run_attempt} 次`}` : "";
+      return `<article class="rail-item">
+        ${evidenceDetails(event, esc)}${analysisDetails(event.analysis, esc)}
+        <p class="micro">${esc(time(event.at))} · ${esc(statuses[event.state])}</p>
+        ${result ? `<p class="micro">${esc(result)}</p>` : ""}
+        ${btn("提交 PR 知识候选", "ui:propose_delivery_knowledge",
+          {run: run.key, candidate: event.id, source_kind: "pr_review", revision: source?.revision}, "small",
+          editable && event.state === "open" && !!source)}
+        </article>`;
+    }).join("");
+    const analysis = review ? child.events.find(event => event.active)?.analysis : null;
+    const decisions = child.decisions.map(decision => `<article class="rail-item">
+      <p class="micro">${esc(decision.actor.name)} · ${esc(time(decision.at))}</p><p class="body-text">${esc(decision.reason)}</p>
+    </article>`).join("");
+    return `<details class="details" data-improvement-child="${esc(child.id)}"><summary>${esc(child.label)}${child.repo ? ` · ${esc(child.repo)}` : ""}
+      · ${esc(statuses[child.status])}</summary>
+      <p class="micro">负责岗位 ${esc(child.role)} · 来源事件 ${child.event_count} 条</p>${events}
+      ${decisions ? `<details class="details"><summary>处理记录</summary>${decisions}</details>` : ""}
+      ${btn(review ? analysis?.suggestion ? "复核分派建议" : "研判评论" : "标记已处理",
+        review ? "ui:route_delivery_improvement" : "ui:resolve_delivery_improvement", payload, "small", editable)}
+      ${btn("重新排队", "retry_pr_review_automation", payload, "small", editable && analysis?.status === "handover" && analysis.reason !== "ambiguous_edit")}
+    </details>`;
+  }).join("");
+  const summary = `${board.status === "completed" ? "已汇总" : "进行中"} · 待处理 ${board.summary.open} · 已处理 ${board.summary.done} · 已撤销 ${board.summary.withdrawn}`;
+  return card("事件驱动改进", children + (board.truncated ? '<p class="micro">优先显示待处理，本页显示前 60 个子任务。</p>' : ""), "", summary);
+}
+
+export function improvementDialog(route, payload, ui) {
+  const {dialog, esc, run} = ui;
+  const suggestion = run?.improvement?.children.find(child => child.id === payload.child)?.events.find(event =>
+    event.active)?.analysis?.suggestion;
+  const options = Object.entries(categories).map(([key, label]) =>
+    `<option value="${key}"${suggestion?.category === key ? " selected" : ""}>${esc(label)}</option>`).join("");
+  const help = suggestion ? '<p class="body-text">请核对来源 PR 中的评论，再确认或调整建议。</p>' : "";
+  return dialog(route ? "研判 PR 评论" : "完成改进子任务", route ? "route_delivery_improvement" : "resolve_delivery_improvement",
+    `${route ? help + `<label>研判结果<select name="resolution" required>${options}</select></label>` : ""}
+    <label>处理依据<input name="reason" maxlength="400" required></label>`,
+    {resolution: "done", ...payload}, route ? "保存研判" : "确认完成");
+}
+
+export function prReviewPolicyCard(project, data, ui) {
+  const {esc, card, btn, isOwner} = ui;
+  const policy = data.pr_review_policies?.[project];
+  if (!policy) return "";
+  const pending = Object.values(data.runs).filter(run => data.requirements[run.requirement]?.project === project)
+    .flatMap(run => (run.improvement?.children ?? []).filter(child => child.kind === "review" && child.status === "open")
+      .map(child => ({run, child})));
+  const rows = pending.slice(0, 12).map(({run, child}) => {
+    const state = child.events.find(event => event.active)?.analysis?.status;
+    return `<div class="rail-item"><a href="#delivery/${encodeURIComponent(run.key)}">${esc(run.requirement)} v${esc(run.version)}</a>
+      <p class="micro">${esc(child.repo)} · ${esc(analysisStatuses[state] ?? (policy.enabled ? policy.used_today >= policy.daily_limit ? "等待额度" : "等待研判" : "等待人工研判"))}</p></div>`;
+  }).join("");
+  const metrics = policy.metrics;
+  const report = metrics ? `<p class="micro">最近 24 小时 · 模型建议 ${esc(metrics.local_suggestions)} · 规则建议 ${esc(metrics.rule_suggestions)}
+    · 人工采纳 ${esc(metrics.model_adopted)} / ${esc(metrics.model_reviewed)} 条已复核模型建议 · 人工改派 ${esc(metrics.human_overrides)}
+    · 当前待接管 ${esc(metrics.awaiting_handover)}</p>` : "";
+  return card("PR 评论自动研判",
+    `<p class="body-text">${policy.enabled ? "本机研判已开启" : "人工研判"} · 最近 24 小时 ${esc(policy.used_today)} / ${esc(policy.daily_limit)} 次</p>
+    ${report}${rows}${pending.length > 12 ? '<p class="micro">显示 12 个待研判子任务。</p>' : ""}`,
+    btn("配置研判策略", "ui:set_pr_review_automation", {project, revision: policy.revision}, "small", isOwner));
+}
+
+export function prReviewPolicyDialog(policy, payload, ui) {
+  if (!policy) return;
+  return ui.dialog("配置 PR 评论研判", "set_pr_review_automation", `
+    <label>自动研判<select name="enabled"><option value="false"${policy.enabled ? "" : " selected"}>关闭</option>
+      <option value="true"${policy.enabled ? " selected" : ""}>使用本机 Qwen</option></select></label>
+    <label>每 24 小时的尝试上限<input type="number" name="daily_limit" min="1" max="100" value="${ui.esc(policy.daily_limit)}" required></label>`, payload);
+}

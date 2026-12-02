@@ -1,0 +1,647 @@
+"""Route scoped delivery evidence into persistent improvement tasks."""
+
+import hmac
+import json
+import os
+import re
+from collections import Counter
+from hashlib import sha256
+from time import time
+
+from .coordination import commit_group
+from .domain import PlatformError, now, text
+
+
+RESOLVE = "resolve_delivery_improvement"
+ROUTE = "route_delivery_improvement"
+ACTIONS = {RESOLVE, ROUTE}
+KINDS = {
+    "review": {"label": "评审评论待研判", "role": "研发"},
+    "knowledge": {"label": "知识改进", "role": "产品"},
+    "diagnosis": {"label": "执行诊断", "role": "测试"},
+    "workflow": {"label": "流程与工具改进", "role": "研发"},
+}
+FAILURE_CONCLUSIONS = {"failure", "timed_out", "action_required"}
+SHA = re.compile(r"[a-f0-9]{40}\Z")
+
+
+def _id(*parts):
+    return sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:28]
+
+
+def _board(state, run, *, create=False):
+    if create:
+        return state.setdefault("delivery_improvements", {}).setdefault(run["key"], {"children": {}, "events": {}})
+    return state.get("delivery_improvements", {}).get(run["key"])
+
+
+def _child(board, kind, repo, event_id):
+    key = _id(kind, repo, event_id if kind == "review" else "")
+    return board["children"].setdefault(key, {"id": key, "kind": kind, "repo": repo,
+                                               "revision": 0, "decisions": []})
+
+
+def _assign(board, event, kind, repo):
+    previous = board["children"].get(event.get("child"))
+    child = _child(board, kind, repo, event["id"])
+    if previous and previous is not child:
+        previous["revision"] += 1
+    child["revision"] += 1
+    for field in ("knowledge", "completed_at", "resolved_by", "withdrawn_at"):
+        event.pop(field, None)
+    event.update(child=child["id"], active=True, state="open")
+
+
+def _insert(state, run, source, key, kind, repo, evidence):
+    board = _board(state, run, create=True)
+    identifier = _id(source, key)
+    if identifier in board["events"]:
+        return False
+    event = {"id": identifier, "source": source, "evidence": evidence, "at": now()}
+    _assign(board, event, kind, repo)
+    board["events"][identifier] = event
+    return True
+
+
+def note_friction(state, run, review):
+    source = "confirmed_friction"
+    identifier = _id(source, review["candidate"])
+    board = _board(state, run)
+    event = (board or {}).get("events", {}).get(identifier)
+    if event and event.get("review_revision", event["evidence"]["revision"]) == review["revision"]:
+        return
+    if event:
+        revision = {key: value for key, value in event.items() if key != "history"}
+        event["history"] = [*event.get("history", [])[-9:], revision]
+    if review["status"] != "confirmed":
+        if event:
+            event.update(active=False, state="withdrawn", withdrawn_at=now(), review_revision=review["revision"])
+            board["children"][event["child"]]["revision"] += 1
+        return
+    kind = ("knowledge" if review["classification"].startswith("knowledge_")
+            else "workflow" if review["classification"] == "workflow_tool" else "diagnosis")
+    evidence = {key: review[key] for key in ("candidate", "classification", "revision", "evidence")}
+    if event is None:
+        _insert(state, run, source, review["candidate"], kind, None, evidence)
+    else:
+        event.update(evidence=evidence, at=now(), review_revision=review["revision"])
+        _assign(board, event, kind, None)
+
+
+def registered_group(state, run):
+    delivery = run.get("remote_delivery") or {}
+    group = run.get("commit_group")
+    tasks = run["tasks"]
+    if not group and delivery and len(tasks) == 1 and (tasks[0].get("change") or {}).get("commit"):
+        group = commit_group(state["workspace"], run["key"], tasks)
+    return group if group and delivery.get("group") == group else None
+
+
+def knowledge_source(state, run, identifier):
+    board = _board(state, run)
+    event = (board or {}).get("events", {}).get(identifier)
+    if (not event or event["source"] != "reviewed_pr_comment" or not event["active"]
+            or board["children"][event["child"]]["kind"] != "knowledge"
+            or (event["state"] != "open" and not event.get("knowledge"))):
+        return None
+    proof = event["evidence"]
+    parent = board["events"].get(proof["intake"])
+    group = registered_group(state, run)
+    delivery = run.get("remote_delivery") or {}
+    if (not parent or parent["source"] != "pull_request_review_comment" or not parent["active"]
+            or parent["state"] != "done" or not proof.get("body_sha256")
+            or not group or proof.get("group") != group["id"]):
+        return None
+    revision = parent.get("comment_revision", 1)
+    coordinates = ("repo", "branch", "head", "pull", "comment", "body_sha256")
+    if (proof.get("comment_revision", 1) != revision
+            or any(proof[key] != parent["evidence"][key] for key in coordinates)):
+        return None
+    lifecycle = board.get("pr_lifecycle", {}).get(_id(proof["repo"], proof["pull"]))
+    if lifecycle and lifecycle["invalid"]:
+        return None
+    if not any(row["repo"] == proof["repo"] and row["commit"] == proof["head"]
+               and row["branch"] == proof["branch"] and row["pull"] == proof["pull"]
+               for row in delivery.get("repositories", ())):
+        return None
+    decisions = board["children"][parent["child"]]["decisions"]
+    if not decisions or decisions[-1]["resolution"] != "knowledge":
+        return None
+    route = decisions[-1]
+    return {"revision": revision, "evidence": [parent["id"], identifier],
+            "pr": {**{key: proof[key] for key in (*coordinates, "group")},
+                   "reviewed_by": route["actor"], "reviewed_at": route["at"],
+                   "model_request": (route.get("model_suggestion") or {}).get("request")}}
+
+
+def reopen_knowledge_recheck(state, item):
+    source = item["source"]
+    run = state["runs"].get(source["run"])
+    board = _board(state, run) if run else None
+    if not board:
+        return
+    identifier = _id("knowledge_source_recheck", item["id"])
+    event = board["events"].get(identifier)
+    if event is None:
+        pr = source["pr"]
+        _insert(state, run, "knowledge_source_recheck", item["id"], "knowledge", pr["repo"],
+                {**{key: pr[key] for key in ("repo", "pull", "comment", "group", "head")},
+                 "affected_knowledge": item["id"], "change": "rollback"})
+    elif event["state"] == "done":
+        event["last_resolution"] = event.get("resolved_by")
+        _assign(board, event, "knowledge", event["evidence"]["repo"])
+
+
+def _resolve_knowledge_rechecks(state, run, item):
+    if item["status"] != "approved" or not item["baseline"]:
+        return
+    project = state["requirements"][run["requirement"]]["project"]
+    ledger = state.get("delivery_knowledge", {}).get(project, {})
+    previous = ledger.get("candidates", {}).get(item["baseline"])
+    if not previous or ledger["topics"][item["topic"]]["active"] != item["id"]:
+        return
+    old_run = state["runs"].get(previous["source"]["run"])
+    board = _board(state, old_run) if old_run else None
+    for event in (board or {}).get("events", {}).values():
+        if (event["source"] == "knowledge_source_recheck" and event["state"] == "open"
+                and event["evidence"].get("affected_knowledge") == previous["id"]):
+            _resolve_event(board, event, {"knowledge": item["id"]})
+
+
+def note_knowledge(state, run, item):
+    if item["status"] not in {"approved", "merged"}:
+        return
+    _resolve_knowledge_rechecks(state, run, item)
+    board = _board(state, run)
+    if not board:
+        return
+    source = item["source"]
+    if source.get("kind") == "pr_review":
+        identifier = source["candidate"]
+        version = knowledge_source(state, run, identifier)
+        if not version or version["revision"] != source["review_revision"]:
+            return
+        event = board["events"][identifier]
+    else:
+        event = board["events"].get(_id("confirmed_friction", source["candidate"]))
+        if not event or not event["active"] or event["evidence"]["revision"] != source["review_revision"]:
+            return
+    related = event.setdefault("knowledge_items", [event["knowledge"]] if event.get("knowledge") else [])
+    if item["id"] in related:
+        return
+    related.append(item["id"])
+    event.update(state="done", knowledge=item["id"], completed_at=now())
+    board["children"][event["child"]]["revision"] += 1
+
+
+def note_local_check(state, run, trace, integration, results):
+    if not trace["commits"]:
+        return
+    if trace.get("passed") is True:
+        board = _board(state, run)
+        for event in (board or {}).get("events", {}).values():
+            failure = event["evidence"]
+            if (event["source"] == "local_validation" and event["state"] == "open"
+                    and failure["group"] == trace["group"] and failure["stage"] == trace["stage"]
+                    and failure["commits"].items() <= trace["commits"].items()):
+                _resolve_event(board, event, {"trace": trace["id"], "group": trace["group"], "commits": trace["commits"]})
+        return
+    if trace.get("passed") is not False:
+        return
+    failures = [row for row in results if row.get("passed") is False]
+    if not failures and integration and integration.get("passed") is False:
+        failures = [integration]
+    for receipt in failures:
+        repo = receipt.get("repo")
+        evidence = {"trace": trace["id"], "stage": trace["stage"], "group": trace["group"],
+                    "commits": {repo: trace["commits"][repo]} if repo in trace["commits"] else trace["commits"],
+                    "suite": receipt.get("suite")}
+        _insert(state, run, "local_validation", (trace["id"], repo), "diagnosis", repo, evidence)
+
+
+def note_model_precheck(state, run, event, receipt):
+    repo, base = event["repo"], receipt.get("base")
+    returncode, suite = receipt["check"].get("returncode"), receipt["check"].get("suite")
+    if type(returncode) is not int or not isinstance(base, str) or not SHA.fullmatch(base):
+        return
+    if not any(task["repo"] == repo and task["base"] == base for task in run.get("tasks", ())):
+        return
+    source = "local_model_precheck"
+    if returncode:
+        _insert(state, run, source, event["id"], "diagnosis", repo,
+                {"trace": event["id"], "repo": repo, "base": base, "request": event["request"], "suite": suite})
+        return
+    board = _board(state, run)
+    if board:
+        for failed in board["events"].values():
+            entry = failed["evidence"]
+            if (failed["source"] == source and failed["state"] == "open"
+                    and (entry["repo"], entry["base"], entry["suite"]) == (repo, base, suite)):
+                _resolve_event(board, failed, {"trace": event["id"], "request": event["request"]})
+
+
+def _resolve_event(board, event, evidence):
+    event.update(state="done", completed_at=now(), resolved_by=evidence)
+    board["children"][event["child"]]["revision"] += 1
+
+
+def _active_events(board, child):
+    return [item for item in board["events"].values() if item["child"] == child["id"] and item["active"]]
+
+
+def _present(board, child):
+    active = _active_events(board, child)
+    status = "withdrawn" if not active else "open" if any(row["state"] == "open" for row in active) else "done"
+    evidence = []
+    for event in board["events"].values():
+        past = [revision for revision in event.get("history", ()) if revision["child"] == child["id"]]
+        if event["child"] == child["id"]:
+            row = {key: value for key, value in event.items() if key not in {"history", "analysis"}}
+            if analysis := event.get("analysis"):
+                row["analysis"] = {key: value for key, value in analysis.items() if key not in {"lease", "not_before"}}
+            evidence.append(row)
+        elif past:
+            evidence.append({**past[-1], "active": False, "state": "withdrawn"})
+    return {**child, **KINDS[child["kind"]], "status": status, "event_count": len(evidence),
+            "events": evidence[-20:], "decisions": child["decisions"][-10:]}
+
+
+def public(state, run):
+    board = _board(state, run)
+    if board is None or not board["children"]:
+        return None
+    children = [_present(board, child) for child in board["children"].values()]
+    counts = Counter(row["status"] for row in children)
+    return {"id": "IMP-" + run["key"], "status": "in_progress" if counts["open"] else "completed",
+            "summary": {key: counts[key] for key in ("open", "done", "withdrawn")},
+            "children": sorted(children, key=lambda row: row["status"] != "open")[:60],
+            "truncated": len(children) > 60}
+
+
+def observe_review_automation(state, run, kind, method, *, adopted=None):
+    project = state["requirements"][run["requirement"]]["project"]
+    ledger = state.setdefault("pr_review_observations", {})
+    clock = time()
+    records = [entry for entry in ledger.get(project, ()) if entry["at"] > clock - 172_800]
+    ledger[project] = [*records, {"at": clock, "kind": kind, "method": method, "adopted": adopted}]
+
+
+def decide(state, run, actor, action, payload):
+    board = _board(state, run)
+    child = board["children"].get(text(payload, "child", 32)) if board else None
+    if not child:
+        raise PlatformError("改进任务不存在或超出当前交付范围", 404)
+    version = payload.get("revision")
+    if type(version) is not int or version < 1:
+        raise PlatformError("改进任务版本无效", 400)
+    reason = text(payload, "reason", 400)
+    if not reason.isprintable():
+        raise PlatformError("处理依据使用单行可见文本", 400)
+    route = payload.get("resolution")
+    review = child["kind"] == "review"
+    valid = ("knowledge", "diagnosis", "workflow", "dismiss") if review else ("done",)
+    if route not in valid or review != (action == ROUTE):
+        raise PlatformError("改进任务处理方式无效", 400)
+    decision = {"actor": {"id": actor.identity, "name": actor.name}, "reason": reason,
+                "resolution": route, "revision": version}
+    if (history := child["decisions"]) and all(history[-1][key] == value for key, value in decision.items()):
+        return _present(board, child)
+    if version != child["revision"]:
+        raise PlatformError("改进任务已有新的事件，请刷新后处理", 409)
+    active = [event for event in _active_events(board, child) if event["state"] == "open"]
+    if not active:
+        raise PlatformError("当前没有待处理的事件", 409)
+    for event in active:
+        suggestion = (event.get("analysis") or {}).get("suggestion") or {}
+        if review and suggestion:
+            accepted = suggestion["category"] == route
+            decision["model_suggestion"] = {"category": suggestion["category"], "accepted": accepted,
+                                            "request": suggestion.get("request")}
+            observe_review_automation(state, run, "reviewed", suggestion["method"], adopted=accepted)
+        if review and route != "dismiss":
+            _insert(state, run, "reviewed_pr_comment", (event["id"], event.get("comment_revision", 1)), route, child["repo"],
+                    {**event["evidence"], "intake": event["id"], "comment_revision": event.get("comment_revision", 1),
+                     "decision": reason})
+        event.update(state="done", completed_at=now())
+        if analysis := event.get("analysis"):
+            analysis.pop("lease", None)
+            analysis.pop("not_before", None)
+            analysis.update(status="manual", reason=None, at=now())
+    child["revision"] += 1
+    history.append({**decision, "at": now()})
+    return _present(board, child)
+
+
+def configured_sources():
+    raw = json.loads(os.environ.get("AI_RD_IMPROVEMENT_WEBHOOKS_JSON", "{}"))
+    if not isinstance(raw, dict) or len(raw) > 50:
+        raise ValueError("改进事件源需要最多 50 个具名配置")
+    for name, row in raw.items():
+        expected = {"workspace", "project", "repo", "remote_repository", "secret_env"}
+        if (not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", name) or not isinstance(row, dict)
+                or set(row) != expected or any(not isinstance(item, str) or not item for item in row.values())
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", row["secret_env"])
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", row["remote_repository"])):
+            raise ValueError("改进事件源配置无效")
+    return raw
+
+
+def authenticate(scope, body, signature):
+    secret = os.environ.get(scope["secret_env"], "")
+    if not isinstance(signature, str) or re.fullmatch(r"sha256=[a-f0-9]{64}", signature) is None or len(secret) < 32:
+        raise PlatformError("事件签名无效", 401)
+    expected = "sha256=" + hmac.new(secret.encode(), body, sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        raise PlatformError("事件签名无效", 401)
+
+
+def _object(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _number(value):
+    return value if type(value) is int and value > 0 else None
+
+
+def _github_evidence(scope, event_type, raw):
+    repository = _object(raw.get("repository")).get("full_name")
+    remote = scope["remote_repository"]
+    if not isinstance(repository, str) or repository.casefold() != remote.casefold():
+        return None
+    action = raw.get("action")
+    if event_type == "pull_request" and action in ("synchronize", "closed", "reopened"):
+        pull = _object(raw.get("pull_request"))
+        head, base = _object(pull.get("head")), _object(pull.get("base"))
+        number, stamp = _number(pull.get("number")), pull.get("updated_at")
+        if (number and isinstance(stamp, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", stamp)
+                and all(isinstance(side.get("sha"), str) and SHA.fullmatch(side["sha"]) for side in (head, base))
+                and isinstance(head.get("ref"), str)
+                and (action != "closed" or type(pull.get("merged")) is bool)):
+            return {"pull": number, "head": head["sha"], "branch": head["ref"], "base": base["sha"],
+                    "updated_at": stamp, "action": action, "merged": pull.get("merged") is True}, "lifecycle"
+    if event_type == "pull_request_review_comment" and action in ("created", "edited", "deleted"):
+        comment, pull = _object(raw.get("comment")), _object(raw.get("pull_request"))
+        head = _object(pull.get("head"))
+        number, identifier = _number(pull.get("number")), _number(comment.get("id"))
+        commit, branch = head.get("sha"), head.get("ref")
+        comment_commit = comment.get("commit_id")
+        if not (number and identifier and _object(comment.get("user")).get("type") == "User"
+                and isinstance(comment_commit, str) and SHA.fullmatch(comment_commit)
+                and (action != "created" or comment_commit == commit)):
+            return None
+        updated_at = comment.get("updated_at", "")
+        if not isinstance(updated_at, str) or (updated_at and not re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", updated_at)) or action == "edited" and not updated_at:
+            return None
+        body_hash = None
+        if action != "deleted":
+            body = comment.get("body")
+            if not isinstance(body, str) or not body.strip():
+                return None
+            try:
+                body_hash = sha256(body.encode()).hexdigest()
+            except UnicodeError:
+                return None
+        return {"head": commit, "branch": branch, "pull": number, "comment": identifier,
+                "comment_commit": comment_commit, "body_sha256": body_hash, "comment_action": action, "updated_at": updated_at}, "review"
+    if event_type == "workflow_run" and raw.get("action") == "completed":
+        job = _object(raw.get("workflow_run"))
+        repo = _object(job.get("head_repository")).get("full_name")
+        keys = ("id", "workflow_id", "run_attempt")
+        if (job.get("status") == "completed" and job.get("event") == "push"
+                and isinstance(job.get("conclusion"), str) and job["conclusion"] in FAILURE_CONCLUSIONS | {"success"}
+                and isinstance(repo, str) and repo.casefold() == remote.casefold()
+                and all(_number(job.get(key)) for key in keys)):
+            return {"head": job.get("head_sha"), "branch": job.get("head_branch"),
+                    **{key: job[key] for key in (*keys, "conclusion")}}, "diagnosis"
+    return None
+
+
+def _workflow_event(state, run, evidence):
+    repo = evidence["repo"]
+    workflow = evidence["workflow_id"]
+    group = evidence["group"]
+    order = (evidence["id"], evidence["run_attempt"])
+    board = _board(state, run)
+    stream = _id(repo, group, workflow)
+    previous_success = ((board or {}).get("ci_successes", {})).get(stream)
+    earlier = previous_success and order <= (previous_success["id"], previous_success["run_attempt"])
+    if evidence["conclusion"] == "success":
+        if earlier:
+            return "duplicate"
+        board = _board(state, run, create=True)
+        board.setdefault("ci_successes", {})[stream] = evidence
+        for event in board["events"].values():
+            check = event["evidence"]
+            if (event["source"] == "workflow_run" and event["state"] == "open"
+                    and (check["repo"], check["group"], check["workflow_id"]) == (repo, group, workflow)
+                    and (check["id"], check["run_attempt"]) <= order):
+                _resolve_event(board, event, evidence)
+        return "observed"
+    key = (repo, group, workflow, *order)
+    if not _insert(state, run, "workflow_run", key, "diagnosis", repo, evidence):
+        return "duplicate"
+    if earlier:
+        _resolve_event(board, board["events"][_id("workflow_run", key)], previous_success)
+    return "accepted"
+
+
+def _comment_event(state, run, source, reference):
+    repo = reference["repo"]
+    key = (repo, reference["pull"], reference["comment"])
+    identifier = _id(source, key)
+    board = _board(state, run, create=True)
+    event = board["events"].get(identifier)
+    action = reference["comment_action"]
+    if event is None:
+        _insert(state, run, source, key, "review", repo, reference)
+        if action == "deleted":
+            board["events"][identifier].update(deleted=True, active=False, state="withdrawn", withdrawn_at=now())
+        return "accepted"
+    if event.get("deleted") or action == "created":
+        return "duplicate"
+    prior = event["evidence"]
+    ambiguous = False
+    if action == "edited":
+        stamp, previous = reference["updated_at"], prior.get("updated_at", "")
+        if stamp < previous or stamp == previous and prior.get("ambiguous_edit"):
+            return "duplicate"
+        if reference["body_sha256"] == prior.get("body_sha256"):
+            if stamp == previous:
+                return "duplicate"
+            event["evidence"] = reference
+            return "observed"
+        if stamp == previous:
+            ambiguous = True
+            reference = {**prior, "ambiguous_edit": True, "body_sha256": None}
+
+    before = {key: value for key, value in event.items() if key not in {"history", "analysis"}}
+    if old_analysis := event.pop("analysis", None):
+        before["analysis"] = {key: value for key, value in old_analysis.items() if key not in {"lease", "not_before"}}
+    event["history"] = [*event.get("history", [])[-9:], before]
+    related_events = [row for row in board["events"].values()
+                      if row["source"] == "reviewed_pr_comment" and row["evidence"].get("intake") == identifier]
+    for related in related_events:
+        if related["state"] == "open":
+            related.update(active=False, state="withdrawn", withdrawn_at=now())
+            board["children"][related["child"]]["revision"] += 1
+        _queue_knowledge_rechecks(state, run, related, reference)
+    event.update(evidence=reference, at=now(), comment_revision=event.get("comment_revision", 1) + 1)
+    if action == "deleted":
+        event.update(deleted=True, active=False, state="withdrawn", withdrawn_at=now())
+        board["children"][event["child"]]["revision"] += 1
+    else:
+        _assign(board, event, "review", repo)
+        if ambiguous or reference.get("head_changed"):
+            reason = "ambiguous_edit" if ambiguous else "source_changed"
+            event["analysis"] = {"status": "handover", "attempts": 0, "reason": reason, "at": now()}
+    return "accepted"
+
+
+def _queue_knowledge_rechecks(state, run, related, reference):
+    project = state["requirements"][run["requirement"]]["project"]
+    ledger = state.get("delivery_knowledge", {}).get(project, {})
+    for identifier in related.get("knowledge_items", ()):
+        item = ledger.get("candidates", {}).get(identifier)
+        if not item or item["status"] != "approved" or ledger["topics"][item["topic"]]["active"] != identifier:
+            continue
+        evidence = {key: related["evidence"][key] for key in ("repo", "pull", "comment", "group", "head", "intake")}
+        _insert(state, run, "knowledge_source_recheck", identifier, "knowledge", evidence["repo"],
+                {**evidence, "affected_knowledge": identifier, "change": reference.get("pr_change", reference["comment_action"])})
+
+
+def _invalidate_moved_review(state, run, repo, source, evidence):
+    identifier = _id(source, (repo, evidence["pull"], evidence["comment"]))
+    event = (_board(state, run) or {}).get("events", {}).get(identifier)
+    if not event or evidence["comment_action"] not in {"edited", "deleted"}:
+        return "ignored"
+    prior = event["evidence"]
+    if prior["head"] != evidence.get("comment_commit", evidence["head"]) or prior["branch"] != evidence["branch"]:
+        return "ignored"
+    return _comment_event(state, run, source, {**prior, "comment_action": evidence["comment_action"],
+        "updated_at": evidence["updated_at"], "body_sha256": None, "head_changed": True})
+
+
+def _pull_lifecycle(state, run, repo, evidence):
+    delivery = run.get("remote_delivery") or {}
+    group = registered_group(state, run)
+    if not group:
+        return "ignored"
+    target = next((row for row in delivery.get("repositories", ())
+                   if row["repo"] == repo and row["pull"] == evidence["pull"]), None)
+    if not target:
+        return "ignored"
+    changed = evidence["head"] != target["commit"] or evidence["branch"] != target["branch"]
+    invalid = changed or (not evidence["merged"] and (
+        evidence["action"] == "closed" or evidence["base"] != target["base"]))
+    board = _board(state, run, create=True)
+    states = board.setdefault("pr_lifecycle", {})
+    key = _id(repo, evidence["pull"])
+    old = states.get(key)
+    stamp = evidence["updated_at"]
+    if old and (stamp < old["updated_at"] or stamp == old["updated_at"] and (old["invalid"] or not invalid)):
+        return "duplicate"
+    comments = [event for event in board["events"].values()
+                if event["source"] == "pull_request_review_comment" and event["active"]
+                and (event["evidence"]["repo"], event["evidence"]["pull"]) == (repo, evidence["pull"])
+                and event["evidence"].get("body_sha256")]
+    if invalid and any(event["evidence"].get("updated_at", "") > stamp for event in comments):
+        return "duplicate"
+    states[key] = {**evidence, "invalid": invalid}
+    if not invalid:
+        return "observed"
+    for event in comments:
+        _comment_event(state, run, event["source"], {**event["evidence"], "comment_action": "edited",
+            "updated_at": stamp, "body_sha256": None, "head_changed": True,
+            "pr_change": evidence["action"]})
+    return "observed"
+
+
+def _accept_remote(state, run, repo, event_type, evidence, kind, *, stage):
+    head, branch = evidence["head"], evidence["branch"]
+    delivery = run.get("remote_delivery") or {}
+    group = registered_group(state, run)
+    if kind == "review":
+        board = _board(state, run) or {}
+        lifecycle = board.get("pr_lifecycle", {}).get(_id(repo, evidence["pull"]))
+        if lifecycle and lifecycle["invalid"] and evidence["comment_action"] != "deleted":
+            return "ignored"
+    if group:
+        target = next((item for item in delivery.get("repositories", ()) if item["repo"] == repo
+                       and item["commit"] == head and item["branch"] == branch), None)
+        if target and (kind != "review" or (target["pull"], target["commit"]) == (evidence["pull"], evidence.get("comment_commit", head))):
+            reference = {**evidence, "repo": repo, "pull": target["pull"], "group": group["id"]}
+            if kind == "diagnosis":
+                return _workflow_event(state, run, reference)
+            return _comment_event(state, run, event_type, reference)
+    if kind == "review":
+        result = _invalidate_moved_review(state, run, repo, event_type, evidence)
+        if result != "ignored" or evidence["head"] != evidence.get("comment_commit", head):
+            return result
+
+    return _stage_event(state, run, repo, event_type, evidence, kind) if stage else "ignored"
+
+
+def _stage_event(state, run, repo, event_type, evidence, kind):
+    flow = run["workflow"]
+    step = next((row for row in flow.get("stages", ()) if row["id"] == "development"), {})
+    publication = step.get("publication") or {}
+    repo_policy = flow["development"]["remote_pr"][repo]
+    prefix = f"{repo_policy['branch_prefix']}/{state['workspace']}/{run['key']}/"
+    if not any(row["repo"] == repo and row.get("commit")
+               and evidence["branch"] == prefix + row["commit"]
+               and (kind == "lifecycle" or row["commit"] == evidence["head"])
+               for row in publication.get("repositories", ())):
+        return "ignored"
+    board = _board(state, run, create=True)
+    pending = board.setdefault("pending", {})
+    identifier = _id(repo, event_type, evidence)
+    if identifier in pending:
+        return "duplicate"
+    if len(pending) >= 100:
+        raise PlatformError("待核对的远程事件已达上限，请稍后重新投递", 429)
+    pending[identifier] = {"repo": repo, "type": event_type, "evidence": evidence, "kind": kind}
+    return "queued"
+
+
+def reconcile_publication(state, run):
+    board = _board(state, run)
+    for row in (board.pop("pending", {}) if board else {}).values():
+        if row["kind"] == "lifecycle":
+            _pull_lifecycle(state, run, row["repo"], row["evidence"])
+        else:
+            _accept_remote(state, run, row["repo"], row["type"], row["evidence"], row["kind"], stage=False)
+
+
+def receive(state, scope, event_type, raw):
+    normalized = _github_evidence(scope, event_type, raw)
+    if normalized is None:
+        return "ignored"
+    evidence, kind = normalized
+    head, branch = evidence["head"], evidence["branch"]
+    if not isinstance(head, str) or SHA.fullmatch(head) is None or not isinstance(branch, str):
+        return "ignored"
+    repo = scope["repo"]
+    for run in state["runs"].values():
+        req = state["requirements"][run["requirement"]]
+        if req["project"] != scope["project"] or run.get("kind") != "tracked":
+            continue
+        current = req["active"] == run["version"]
+        if not current and kind != "lifecycle":
+            if kind != "review" or evidence.get("comment_action") not in {"edited", "deleted"}:
+                continue
+            identifier = _id(event_type, (repo, evidence["pull"], evidence["comment"]))
+            if identifier not in (_board(state, run) or {}).get("events", {}):
+                continue
+        flow = run.get("workflow", {})
+        policy = (flow.get("development") or {}).get("remote_pr", {}).get(repo, {})
+        allowed = kind != "diagnosis" or evidence["workflow_id"] in policy.get("workflows", ())
+        if not allowed or policy.get("repository", "").casefold() != scope["remote_repository"].casefold():
+            continue
+        result = (_pull_lifecycle(state, run, repo, evidence) if kind == "lifecycle"
+                  else _accept_remote(state, run, repo, event_type, evidence, kind, stage=current))
+        if kind == "lifecycle" and current and result == "ignored":
+            result = _stage_event(state, run, repo, event_type, evidence, kind)
+        if result != "ignored":
+            return result
+    return "ignored"

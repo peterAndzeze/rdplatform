@@ -1,0 +1,2073 @@
+import {caseDelivery, caseRelease, caseReleaseControls, caseTask} from "./case-delivery.js";
+import {improvementCard, improvementDialog, prReviewPolicyCard, prReviewPolicyDialog} from "./improvement-events.js";
+import {caseRequirement, requirementImpact} from "./case-requirement.js";
+import {knowledgeEvolutionCard, knowledgeEvolutionDialog, knowledgeEvolutionIndex, knowledgeReferences} from "./knowledge-evolution.js";
+import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowledge.js";
+import {maintenanceCard, handleMaintenanceDialog, showMaintenanceToken} from "./maintenance.js";
+import {accessDialog, approvedTestRelease, grantPayload, projectAccessCard,
+  repositoryWritePermission, runPermission, testApprovalCard, testApprovalRequest, updateRepositoryAccess} from "./access.js";
+
+const views = {
+  home: ["交付工作台", "⌂", "按需求版本查看研发任务、模型接力和发布状态。"],
+  requirements: ["需求中心", "▤", "录入需求文档，确认规则版本并追踪变更。"],
+  delivery: ["交付中心", "◇", "查看多仓任务、Git 变更、联调结果与发布回执。"],
+  knowledge: ["业务知识", "⌕", "按项目和版本查找业务规则、代码证据与验收结果。"],
+  employees: ["AI 员工", "♙", "查看岗位、工作原则、任务责任和能力履历。"],
+  capability: ["能力中心", "✧", "验证新的 Skill，管理启用策略和项目模板。"],
+  settings: ["平台设置", "⚙", "维护工作空间、人员、权限和模型接入。"],
+};
+
+const labels = {
+  ready: ["准备联调", "info"], paused: ["等待接棒", "warning"],
+  ready_for_tests: ["待验证", "info"], validated: ["联调通过", "success"],
+  validation_failed: ["验证失败", "danger"], partial: ["部分部署", "warning"],
+  released: ["发布已验证", "success"], superseded: ["历史版本", ""],
+  draft: ["待确认", "warning"], confirmed: ["已确认", "success"],
+  installed: ["已写入制品", "success"], failed: ["失败", "danger"],
+  verified: ["已验证", "success"], candidate: ["候选待评测", "info"],
+  review: ["评测通过 · 待启用", "warning"], active: ["已启用", "success"],
+  rolled_back: ["已回退", ""], rejected: ["评测未通过", "danger"],
+  tracked_started: ["等待 Git 提交", "info"], tracked_ready: ["待运行本地测试", "info"],
+  tracked_verified: ["真实工程验收通过", "success"], tracked_failed: ["真实工程验收失败", "danger"],
+  scope_limited: ["仅仓库证据可见", ""],
+  handoff_pending: ["待接手", "info"], handoff_accepted: ["已接手", "success"], handoff_stale: ["证据已更新", "warning"],
+  flow_active: ["进行中", "info"], flow_completed: ["已完成", "success"],
+  flow_blocked: ["已阻塞", "danger"], flow_queued: ["待前序完成", ""],
+  flow_waiting_employee: ["等待同岗位员工", "warning"], flow_waiting_evidence: ["已接单 · 等待 Git 提交", "warning"],
+  flow_waiting_ci: ["等待远程 CI", "warning"],
+  flow_testing: ["正在测试", "info"], flow_integrating: ["正在联调", "info"], flow_publishing: ["正在登记候选", "info"], flow_developing: ["模型开发中", "info"], flow_failed: ["执行失败", "danger"],
+  flow_waiting_retry: ["等待重试", "warning"], flow_superseded: ["历史轮次", ""],
+  template_conflict: ["冲突待处理", "warning"],
+  test_deploy_queued: ["等待部署", "info"], test_deploy_installing: ["安装制品中", "info"],
+  test_deploy_accepting: ["测试环境验收中", "info"], test_deploy_rolling_back: ["自动回滚中", "warning"],
+  test_deploy_passed: ["测试环境验收通过", "success"], test_deploy_rolled_back: ["部署失败 · 已回滚", "warning"],
+  test_deploy_failed: ["部署失败", "danger"], test_deploy_rollback_failed: ["回滚失败", "danger"],
+  preproduction_awaiting_approval: ["待审批", "warning"], preproduction_rejected: ["已驳回", "danger"],
+  preproduction_obsolete: ["申请已失效", "warning"], preproduction_accepting: ["预发布验收中", "info"],
+  preproduction_passed: ["预发布验收通过", "success"],
+  model_approval_awaiting_approval: ["待审批", "warning"], model_approval_approved: ["已批准", "success"],
+  model_approval_rejected: ["已驳回", "danger"], model_approval_revoked: ["已撤销", ""],
+  model_approval_unavailable: ["授权已失效", "warning"],
+  repair_queued: ["已交回开发岗", "warning"], repair_developing: ["本机模型修复中", "info"],
+  repair_rechecking: ["重新联调中", "info"], repair_passed: ["修复已验收", "success"],
+  repair_failed: ["修复未通过", "danger"], repair_paused: ["修复已暂停", "warning"],
+  repair_superseded: ["修复已归档", ""],
+  baseline: ["基线", ""], pending: ["待处理", ""], deploying: ["部署计划已保存", "info"],
+  inactive: ["历史版本", ""], obsolete: ["已失效", ""],
+};
+const releaseDecisions = {
+  manual_review: "人工核对", retain_restored: "保持恢复版本并排查", restore_healthy: "优先恢复可用版本", verified: "验收通过",
+};
+const releaseEnvironments = {test: "测试环境", preproduction: "预发布环境"};
+const repairStages = {review: "研发联调", test: "测试联调"};
+const repairStrategies = {
+  receipt_feedback: "按联调回执定位", assertion_first: "优先定位首个失败断言",
+  diagnostic_patch: "按报错修复指定片段", expected_field: "按期望值修复字段校验",
+  scoped_expression: "按回执修复指定表达式",
+};
+const repairComparisonReasons = {
+  passed_only_with_v1: "仅 v1 通过", passed_only_with_diagnostic: "仅诊断修复方案通过",
+  passed_only_with_expected: "仅期望值修复方案通过",
+  passed_only_with_scoped: "仅表达式修复方案通过",
+  passed_only_with_active: "仅当前启用版本通过",
+  passed_only_with_candidate: "仅候选版本通过",
+  fewer_attempts: "对照方案用更少轮次通过",
+  same_result_and_attempts: "通过情况和修复轮数相同", failed_with_v1: "基线通过，v1 未通过",
+  failed_with_diagnostic: "v1 通过，诊断修复方案未通过",
+  failed_with_expected: "诊断修复方案通过，期望值修复方案未通过",
+  failed_with_scoped: "v1 通过，表达式修复方案未通过",
+  failed_with_active: "上一批准版本通过，当前启用版本未通过",
+  failed_with_candidate: "当前批准版本通过，候选版本未通过",
+  more_attempts: "对照方案需要更多轮次", neither_passed: "两组均未通过",
+  execution_unconfirmed: "执行结果无法比较",
+};
+const repairComparisonVerdicts = {
+  improved: "有提升", equivalent: "通过情况和修复轮数相同",
+  regressed: "有退步", no_improvement: "未验证出提升", inconclusive: "执行结果无法比较",
+};
+const repairComparisonOutcomes = {passed: "通过", failed: "未通过", inconclusive: "结果未确认"};
+const templateNodeLabels = {
+  integration_review: "联调检查", requirements_review: "需求核对", test_deploy_policy: "测试部署",
+};
+const templateModeLabels = {following: "跟随最新", pinned: "固定版本"};
+const testDeployPolicyLabels = {
+  workflow_default: "沿用交付默认设置", manual: "准备好后手动部署", automatic: "联调通过后自动部署",
+};
+const app = document.getElementById("app");
+const notification = document.getElementById("notification");
+let data;
+let selectedRequirement = "REQ-042";
+let selectedVersion = null;
+let selectedRun = null;
+let templateProject = null;
+let policyProject = null;
+let accessSelection = {};
+let templateNode = "integration_review";
+let knowledgeFilters = {};
+let knowledgeResult = null;
+let knowledgeError = "";
+let knowledgeRequest = 0;
+let knowledgePending = false;
+let casePreview = null;
+let busy = false;
+let refreshingWorkflow = false;
+let toastTimer;
+
+const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+})[char]);
+const parentViews = {task: "delivery", release: "delivery", projects: "requirements", skill: "capability"};
+const entry = (view) => views[parentViews[view] ?? view] ?? views.home;
+const pathParts = () => location.hash.slice(1).split("/");
+const currentPage = () => {
+  const [page] = pathParts();
+  return Object.hasOwn(views, page) || Object.hasOwn(parentViews, page) ? page : "home";
+};
+const time = (value) => new Date(value).toLocaleString("zh-CN", {month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit"});
+const badge = (value) => {
+  const [label, color] = labels[value] ?? [value || "待执行", ""];
+  return `<span class="badge ${color}">${esc(label)}</span>`;
+};
+const canEdit = () => ["editor", "owner"].includes(data.actor.role);
+const isOwner = () => data.actor.role === "owner";
+const btn = (label, action, payload = {}, theme = "", visible = true) => visible
+  ? `<button class="btn ${theme}" type="button" data-action="${esc(action)}" data-payload="${esc(JSON.stringify(payload))}">${esc(label)}</button>` : "";
+const link = (label, view, theme = "") => `<a href="#${view}" class="btn ${theme}">${esc(label)}</a>`;
+const card = (title, body, trailing = "", subtitle = "") =>
+  `<section class="card"><div class="card-head"><div><h2>${esc(title)}</h2>${subtitle ? `<p>${esc(subtitle)}</p>` : ""}</div>${trailing}</div>${body}</section>`;
+const empty = (message) => `<p class="empty">${esc(message)}</p>`;
+const pre = (value) => `<pre class="code">${esc(value)}</pre>`;
+const table = (headers, rows) => `<div class="table-wrap"><table class="table">
+  <thead><tr>${headers.map((value) => `<th scope="col">${esc(value)}</th>`).join("")}</tr></thead>
+  <tbody>${rows.map((cells) => `<tr>${cells.map((cell) => `<td>${cell}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+
+function requirement() {
+  return data.requirements[pathParts()[1] || selectedRequirement] ?? Object.values(data.requirements)[0];
+}
+
+function caseRun(useSelection = true) {
+  const runs = Object.values(data.runs).filter((run) => run.kind !== "tracked").sort((a, b) => b.version - a.version);
+  return (useSelection ? runs.find((run) => run.key === selectedRun) : null) ?? runs[0];
+}
+
+function notify(message, failed = false) {
+  clearTimeout(toastTimer);
+  notification.textContent = message;
+  notification.className = failed ? "error" : "";
+  notification.hidden = false;
+  toastTimer = setTimeout(() => { notification.hidden = true; }, 5000);
+}
+
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? {} : {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+  });
+  const value = await response.json();
+  if (!response.ok) throw Object.assign(new Error(value.error ?? "请求失败"), {status: response.status});
+  return value;
+}
+
+function heading(title, detail, actions = "") {
+  return `<header class="heading"><div><h1>${esc(title)}</h1><p>${esc(detail)}</p></div><div class="actions">${actions}</div></header>`;
+}
+
+function timeline(items, limit = 6) {
+  return items.length ? `<ol class="timeline">${[...items].reverse().slice(0, limit).map((i) =>
+    `<li><small>${esc(time(i.at))}</small><h3>${esc(i.title)}</h3><p>${esc(i.detail)}</p></li>`).join("")}</ol>`
+    : empty("开始交付后，这里会记录每次版本与状态变化。");
+}
+
+function next(run, req) {
+  if (!req) return {detail: Object.keys(data.projects).length
+    ? "已有项目可以登记需求，案例交付在门店研发空间运行。"
+    : "先登记一个业务项目，再录入需求。"};
+  const latest = req.revisions.at(-1);
+  if (latest.status === "draft") return {detail: `v${latest.number} 待产品确认，确认后可以开始对应版本的交付。`,
+    button: btn(`确认 v${latest.number}`, "confirm", {requirement: req.id, version: latest.number}, "primary", canEdit())};
+  if (!run || run.version !== req.active) return {detail: "固定需求版本，创建三个仓库任务及本地 Git 变更。",
+    button: btn(`启动 v${req.active} 交付`, "start_delivery", {requirement: req.id, version: req.active}, "primary",
+      repositoryWritePermission(data, req.project, ["store-order", "stock-service"]))};
+  if (run.version === 1) return {detail: "订单与库存已有 Git 变更。补充过期券口径，查看 v2 的影响。",
+    button: btn("添加过期券规则", "demo_revision", {}, "primary", canEdit())};
+  if (["validated", "deploying", "partial"].includes(run.status)) {
+    const details = {
+      validated: run.test_approval_required ? "固定联调提交后申请测试发布，并由另一位成员审批。" :
+        "安装订单与库存制品，复现营销部署失败。",
+      deploying: "发布计划已保存，继续核对并写入制品。",
+      partial: "复用完整的回执，补齐待处理的制品并重新验证。",
+    };
+    return {detail: details[run.status], button: caseReleaseControls(data, run, {btn, link, isOwner})};
+  }
+  const route = {
+    ready: ["运行模型 A", "run_model", "先保存营销变更，再触发可复现的额度中断。",
+      repositoryWritePermission(data, req.project, ["promotion-service"])],
+    paused: ["切换模型 B", "handoff", "已保存 PR-103 和当前提交。B 从此检查点继续。", canEdit()],
+    ready_for_tests: ["运行 6 项验收", "validate", "对照订单、库存、优惠券的预期与实际结果。",
+      runPermission(data, run, "test", "test")],
+    released: ["查看能力候选", null, "三项制品已验证。能力中心已记录由 AC-06 触发的对账候选。", true],
+  }[run.status];
+  if (!route) return {detail: "请查看当前交付的检查结果和历史证据。"};
+  const [label, action, detail, visible] = route;
+  return {detail, button: action ? btn(label, action, {run: run.key}, "primary", visible) : link(label, "capability", "primary")};
+}
+
+function flow(run) {
+  const stages = ["需求确认", "多仓变更", "模型接力", "联调验收", "发布验证", "能力进化"];
+  const phase = {ready: 2, paused: 2, ready_for_tests: 3, validated: 4, partial: 4, released: 5}[run?.status] ?? 1;
+  return `<div class="steps">${stages.map((name, i) => `<div class="step ${i < phase ? "done" : i === phase ? "current" : ""}">
+    <i aria-hidden="true">${i < phase ? "✓" : i + 1}</i>${name}</div>`).join("")}</div>`;
+}
+
+function repoTable(run) {
+  if (!run) return empty("启动案例后生成任务和真实 Git 提交。");
+  return table(["任务", "代码仓库", "变更与证据", "状态"], run.tasks.map((task) => [
+    `<strong>${task.id}</strong>`, `<span class="mono">${esc(task.repo)}</span>`,
+    task.change ? `<strong>${esc(task.change.review)} · ${esc(task.change.commit.slice(0, 8))}</strong>
+      <small>${task.reused ? "沿用上一版 Git 提交" : "本地 Git 评审记录"}</small>` : "等待分派",
+    badge(task.status),
+  ]));
+}
+
+function modelStatus(run) {
+  if (!run?.checkpoint) {
+    return `<div class="rail-item"><h3>模型 A</h3><p>执行营销变更并保留 Git 提交。</p></div>
+      <div class="rail-item"><h3>模型 B</h3><p>从检查点核对变更并继续验证。</p></div>`;
+  }
+  return `<p class="mono">${esc(run.checkpoint.review)} · ${esc(run.checkpoint.commit.slice(0, 12))}</p>
+    <p class="micro">${esc(run.checkpoint.next_step)}</p>${run.model_history.map((m) =>
+    `<div class="rail-item"><h3>模型 ${esc(m.model)}</h3><p>${esc(m.detail)}</p></div>`).join("")}`;
+}
+
+function dashboard() {
+  const req = data.requirements["REQ-042"];
+  const run = caseRun(false);
+  const status = next(run, req);
+  const stats = [
+    ["已确认需求", Object.values(data.requirements).filter((x) => x.active).length, "▤", "可查业务版本"],
+    ["交付仓库", run?.tasks.length ?? 0, "◇", "按需求版本绑定"],
+    ["业务验收", `${run?.tests.filter((x) => x.passed).length ?? 0}/6`, "✓", "门店订单场景"],
+    ["能力候选", data.evolution ? 1 : 0, "✧", data.evolution?.active_version === "v1" ? "已有启用版本" : "独立评测后启用"],
+  ];
+  return heading("交付工作台", entry("home")[2], link("打开交付中心", "delivery")) +
+    `<div class="metrics">${stats.map(([label, value, icon, foot]) => `<section class="card metric">
+      <div><span>${label}</span><h2>${esc(value)}</h2><p class="micro">${foot}</p></div><span class="metric-icon" aria-hidden="true">${icon}</span></section>`).join("")}</div>
+    <div class="grid-two">
+      <div class="stack">
+        ${req ? `<section class="hero"><div class="hero-body"><div class="actions">${badge("REQ-042")} ${badge(`需求 v${req.active}`)}</div>
+          <h2>${esc(req.title)}</h2><p class="lead">${esc(status.detail)}</p></div><div class="actions">${status.button ?? ""} ${link("查看需求", "requirements", "light")}</div></section>`
+          : card("项目接入", empty(status.detail), btn("接入项目", "ui:project", {}, "primary", canEdit()))}
+        ${card("交付路径", flow(run))}
+        ${trackedLinks()}
+        ${card("仓库任务", repoTable(run), link("查看证据", "delivery", "small"))}
+      </div>
+      <div class="stack">
+        ${card("模型接力", modelStatus(run), badge("离线演练"))}
+        ${card("最近动态", timeline(data.activity))}
+      </div>
+    </div>`;
+}
+
+function caseUI() {
+  return {esc, card, table, pre, badge, empty, btn, link, heading, time, canEdit, isOwner,
+    next, modelStatus, testTable, releaseInfo, timeline, repoTable, flow};
+}
+
+function requirementVersion(req, number) {
+  return req?.revisions.find((item) => item.number === Number(number ?? selectedVersion)) ?? req?.revisions.at(-1);
+}
+
+function requirements() {
+  const [, requested, version, ...route] = pathParts();
+  const req = requirement();
+  const actions = link("业务项目", "projects") +
+    btn("新建需求", "ui:create", {}, "primary", canEdit() && !!Object.keys(data.projects).length);
+  if (requested && !Object.hasOwn(data.requirements, requested)) {
+    return heading("需求中心", "需求不存在或超出当前范围", actions) + empty("可从需求中心选择当前空间的其他需求。");
+  }
+  if (!req) return heading("需求中心", entry("requirements")[2], actions) + card("需求列表",
+    empty("接入业务项目后，可以上传 Markdown、TXT、Word 或粘贴原文。"));
+  if (version && !req.revisions.some((item) => item.number === Number(version))) {
+    return heading(req.title, "需求版本不可用", link("返回需求概览", "requirements/" + encodeURIComponent(req.id))) +
+      empty("此版本未录入当前工作空间。");
+  }
+  const latest = req.revisions.at(-1);
+  const rev = requirementVersion(req, version);
+  const routeKey = encodeURIComponent(req.id);
+  const anchor = `requirements/${routeKey}/${rev.number}`;
+  const isCase = req.sample && (rev.number === 1 || rev.number === 2 && data.case_catalog);
+  const project = data.projects[req.project];
+  const run = Object.values(data.runs).find((item) => item.requirement === req.id && item.version === rev.number);
+  const canTrack = !req.sample && req.active === rev.number && project?.mode === "existing" && project.repos.every(
+    (repo) => (data.tracked_repositories ?? []).includes(repo.name) && repo.binding_status !== "Git 来源已变化");
+  const canStartCase = isCase && repositoryWritePermission(data, req.project, ["store-order", "stock-service"]);
+  const canStart = canEdit() && req.active === rev.number && (canStartCase || canTrack);
+  const start = run ? link(run.kind === "tracked" ? "打开真实交付" : "查看交付详情",
+    `delivery/${encodeURIComponent(run.key)}${isCase && rev.number === 2 ? "/AC-03" : ""}`, "primary") :
+    btn(isCase ? `启动 v${rev.number} 交付` : "启动真实交付", "start_delivery",
+      {requirement: req.id, version: rev.number}, "primary", canStart);
+  const revision = latest.status !== "draft" && canEdit() ?
+    btn("创建修订", "ui:revise", {requirement: req.id}) +
+    (req.sample && rev.number === 1 && req.revisions.length === 1
+      ? btn("添加过期券规则", "demo_revision") : "") : "";
+  const confirm = latest.status === "draft" && rev.number === latest.number ?
+    btn(`确认 v${rev.number}`, "confirm", {requirement: req.id, version: rev.number}, "primary", canEdit()) : "";
+  const versions = req.revisions.map((item) => link(`v${item.number} · ${labels[item.status][0]}`,
+    `requirements/${routeKey}/${item.number}`, rev.number === item.number ? "chosen small" : "small")).join("");
+  const generic = card("原始需求", rev.sections.map((section) =>
+    `<div class="rail-item"><h3>${esc(section.title)}</h3><p class="body-text">${esc(section.body)}</p></div>`).join("") +
+    `<details class="details"><summary>原始文档 · ${esc(rev.filename || "在线录入")}</summary>${pre(rev.source)}</details>` +
+    (rev.diff ? `<details class="details" open><summary>与前一版本对比</summary>${pre(rev.diff.join("\n"))}</details>` : ""));
+  const caseControls = {...caseUI(), canEdit: () => !!run && runPermission(data, run, "test", "test")};
+  const list = card("需求列表", Object.values(data.requirements).map((item) =>
+    `<div class="rail-item${item.id === req.id ? ' selected-requirement' : ''}">
+      <a href="#requirements/${encodeURIComponent(item.id)}"${item.id === req.id ? ' aria-current="true"' : ''}>${esc(item.title)}</a>
+      <p class="micro">${esc(item.id)} · ${item.active ? "有效 v" + item.active : "待确认"}</p></div>`).join(""));
+  return heading(req.title, `${req.id} · ${project?.name ?? ""} · 需求 v${rev.number}`, actions) +
+    `<div class="stack">
+      ${card("需求版本", `<div class="actions">${versions}</div><div class="actions lead">
+        ${isCase && rev.number === 2 ? link("对比 v1 和 v2", anchor + "/versions") +
+          link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${confirm}${start}</div>`,
+        badge(rev.status), req.active ? `当前已确认版本 v${req.active}` : "等待产品确认")}
+      <div class="requirement-summary"><div>${isCase ? caseRequirement(data, req, rev, run, route, casePreview, caseControls) : generic}</div>${list}</div>
+    </div>`;
+}
+
+function projects() {
+  const rows = Object.values(data.projects).flatMap((project) => project.repos.map((repo) => {
+    const snapshot = project.onboarding?.repos.find((item) => item.name === repo.name);
+    return [esc(project.name), project.mode === "new" ? "从模板创建" : "接入已有业务", esc(repo.name),
+      esc(snapshot?.branch || repo.branch), `<code class="mono">${esc(snapshot?.baseline?.slice(0, 12) || repo.baseline)}</code>`,
+      esc(snapshot?.gaps.join("、") || (project.id === "P-01" ? "历史需求和部署回执待归档" : "历史证据待登记"))];
+  }));
+  const remotes = data.remote_git_repositories ?? [];
+  const remoteRows = remotes.map(({repo, branch, commit}) => [
+    esc(repo), esc(branch), commit ? shortVersion(commit) : "待同步",
+    btn(commit ? "同步远程分支" : "首次同步", "sync_git_repository", {repo}, "small"),
+  ]);
+  return heading("业务项目", "管理仓库基线、模板与历史数据缺口。", link("返回需求中心", "requirements") +
+    btn("从模板创建", "ui:project", {mode: "new"}, "primary", canEdit()) +
+    btn("接入已有业务", "ui:project", {mode: "existing"}, "", canEdit())) +
+    (remoteRows.length ? card("远程 Git 仓库", table(["仓库", "分支", "当前同步提交", "操作"], remoteRows)) : "") +
+    card("业务基线", rows.length ? table(["项目", "接入方式", "仓库", "分支", "基线", "证据缺口"], rows)
+      : empty("当前工作空间还没有业务项目。"));
+}
+
+function testTable(tests) {
+  return table(["场景", "预期与实际", "结果"], tests.map((item) => [
+    `<strong>${esc(item.id)}</strong><small>${esc(item.title)}</small>`,
+    `<details><summary>查看对照</summary>${pre(JSON.stringify({预期: item.expected, 实际: item.observed}, null, 2))}</details>`,
+    badge(item.passed ? "verified" : "failed"),
+  ]));
+}
+
+function releaseInfo(run) {
+  const release = run.release;
+  if (!release) return empty("联调通过后可执行本地制品部署演练。");
+  return `<p class="lead">门店入口 ${badge(release.flag_open ? "已开启" : "关闭")}</p>
+    ${table(["服务", "实际回执", "状态"], Object.entries(release.services).map(([repo, item]) => [
+      esc(repo), `<span class="mono">${esc(item.commit?.slice(0, 12) || item.reason)}</span>
+      ${item.path ? `<small>${esc(item.path)}</small>` : ""}`, badge(item.state),
+    ]))}`;
+}
+
+function trackedLinks() {
+  const runs = Object.values(data.runs).filter((run) => run.kind === "tracked").reverse();
+  if (!runs.length) return "";
+  return card("真实工程交付", runs.map((run) =>
+    `<div class="rail-item"><h3>${esc(data.requirements[run.requirement].title)}</h3>
+      <p>${esc(run.requirement)} · v${run.version} · ${badge(run.status)}</p>
+      ${btn("查看真实交付", "ui:open_tracked", {key: run.key}, "small")}</div>`).join(""));
+}
+
+function templateSnapshot(template) {
+  if (!template) return "";
+  const nodes = Object.entries(template.nodes).map(([id, {value, source, conflict}]) => [
+    esc(templateNodeLabels[id] ?? id),
+    `<span class="body-text">${esc(id === "test_deploy_policy" ? testDeployPolicyLabels[value] ?? value : value)}</span>`,
+    (source === "project" ? "项目覆盖" : "模板继承") + (conflict ? " · " + badge("template_conflict") : ""),
+  ]);
+  return `<details class="details"><summary>冻结模板 · v${esc(template.version)}
+    · 项目修订 ${esc(template.project_revision)} · ${esc(templateModeLabels[template.mode])}</summary>
+    ${table(["模板节点", "生效值", "来源"], nodes)}
+    <p class="micro body-text">SHA-256 · <span class="mono">${esc(template.sha256)}</span></p></details>`;
+}
+
+function handoffCard(run) {
+  if (!runPermission(data, run, "test", "read")) return "";
+  const packages = (run.handoffs ?? []).slice().reverse();
+  const enabled = canEdit() && run.status !== "superseded";
+  const list = packages.map((item) => {
+    const snapshot = item.snapshot;
+    const repair = snapshot.repair;
+    const evidence = snapshot.verification.map((record) =>
+      `<li>${esc(record.repo)} · ${esc(record.commit.slice(0, 12))} · 退出码 ${record.returncode}</li>`).join("");
+    return `<div class="rail-item">
+      <div class="actions"><h3>交给${esc(item.target_role)}</h3>${badge("handoff_" + item.state)}</div>
+      <p class="body-text">${esc(item.next_step)}</p>
+      <p class="micro">${esc(snapshot.requirement.id)} · v${snapshot.requirement.number} · ${esc(item.created_by)} · ${esc(time(item.created_at))}</p>
+      ${item.accepted_by ? `<p>${esc(item.accepted_by)} 于 ${esc(time(item.accepted_at))} 接手</p>` : ""}
+      <details class="details"><summary>查看冻结的任务与证据</summary>
+        <p class="body-text">${esc(snapshot.requirement.source)}</p>
+        <ul>${snapshot.repositories.map((repo) => `<li>${esc(repo.repo)} · 基线 ${esc(repo.base.slice(0, 12))}
+          · 提交 ${esc(repo.commit?.slice(0, 12) || "未登记")}</li>`).join("")}</ul>
+        ${snapshot.commit_group ? `<p class="micro group-id">提交组 ${esc(snapshot.commit_group.id)}</p>` : ""}
+        ${repair ? `<p class="micro body-text">第 ${esc(repair.number)} 次修复 · Skill ${esc(repair.skill?.version)}
+          ${repair.failure ? ` · ${esc(repair.failure.suite)} · 退出码 ${esc(repair.failure.returncode)}` : ""}</p>
+          ${repair.prior_group?.id ? `<p class="micro group-id">失败提交组 ${esc(repair.prior_group.id)}</p>` : ""}` : ""}
+        ${snapshot.integration_review ? `<p class="micro">研发联调 · 退出码 ${esc(snapshot.integration_review.returncode)}</p>` : ""}
+        ${evidence ? `<ul>${evidence}</ul>` : '<p class="micro">冻结时尚无仓库测试回执。</p>'}
+        ${snapshot.knowledge?.length ? `<h3>固定的项目知识</h3>${knowledgeReferences(snapshot.knowledge, {esc})}` : ""}
+        ${templateSnapshot(snapshot.template)}</details>
+      <div class="actions">${btn("确认接手", "accept_handoff", {run: run.key, handoff: item.id}, "small",
+        enabled && item.state === "pending")}</div></div>`;
+  }).join("");
+  return card("原生交接包", list || empty("把当前需求、Git 提交与验收证据一并交给下一岗位。"),
+    btn("新建交接包", "ui:prepare_handoff", {run: run.key}, "small", enabled));
+}
+
+const externalModelScope = "每次外部请求发送冻结的需求、当前仓库及其 Git 基线，以及本仓列出的基线文件。仓库依赖与跨仓生成的源码留在本机。";
+const canAuthorizeExternalModel = () => data.actor.model_approval_eligible === true;
+
+function eligibleModels(destination) {
+  return data.models.filter((model) => model.destination === destination && model.configured && model.development_allowed !== false);
+}
+
+function modelRequestAddress(baseUrl) {
+  return baseUrl ? `${baseUrl.replace(/\/+$/, "")}/chat/completions` : "";
+}
+
+function modelLocation(model) {
+  if (model.transport === "managed-qwen" || /^(unix:|\/)/.test(model.endpoint ?? "")) {
+    return '<p class="micro">连接方式 · 本机套接字</p>';
+  }
+  return model.endpoint ? `<p class="micro">请求地址 · <code class="mono">${esc(modelRequestAddress(model.endpoint))}</code></p>` : "";
+}
+
+function modelDevelopmentAction(run) {
+  if (run.status === "superseded" || run.tasks.some((task) => task.change) || !run.tasks.length) return null;
+  if (!run.workflow) return "start_workflow";
+  const retryable = run.workflow.status === "blocked" && run.workflow.stages.some((step) =>
+    step.id === "development" && step.status === "failed" && !step.publication_pending);
+  return retryable ? "retry_workflow" : null;
+}
+
+function developmentCheckpoint(run) {
+  const flow = run.workflow;
+  if (!flow || flow.status !== "blocked" || flow.remote_authorization_expired || run.status === "superseded") return null;
+  const stage = flow.stages.find((step) => step.id === "development" && step.status === "failed" && !step.publication_pending);
+  return stage?.model_checkpoint ?? null;
+}
+
+function modelManifest(run, manifest) {
+  const repositories = manifest.repositories.map(({repo, base, requires, files}) => `
+    <div class="rail-item"><h3>${esc(repo)}</h3>
+    <p class="micro">基线提交 · <code class="mono">${esc(base)}</code></p>
+    ${requires?.length ? `<p class="micro body-text">上游依赖 · ${esc(requires.join("、"))}</p>` : ""}
+    ${table(["授权文件", "基线文件 SHA-256"], files.map(({path, sha256}) =>
+      [`<code class="mono">${esc(path)}</code>`, `<code class="mono">${esc(sha256)}</code>`]))}</div>`);
+  return `<div class="model-manifest"><p class="body-text">${esc(run.requirement)} · v${esc(manifest.version)}
+    · ${esc(data.projects[manifest.project]?.name || manifest.project)} · ${esc(manifest.run)}</p>
+    <p class="body-text">外部模型 · ${esc(manifest.model.label)} · ${esc(manifest.model.provider)} · ${esc(manifest.model.model)}</p>
+    ${modelLocation(manifest.model)}
+    <p class="micro">配置地址 · <code class="mono">${esc(manifest.model.endpoint)}</code></p>
+    <p class="micro">需求 SHA-256 · <code class="mono">${esc(manifest.requirement.sha256)}</code></p>
+    <p>${externalModelScope}</p>${repositories.join("")}</div>`;
+}
+
+function modelApprovalsCard(run) {
+  const records = run.model_approvals ?? [];
+  const mode = modelDevelopmentAction(run);
+  const canDraft = mode && eligibleModels("external").length && repositoryWritePermission(data,
+    data.requirements[run.requirement]?.project, run.tasks.map((task) => task.repo));
+  const canAuthorize = canAuthorizeExternalModel();
+  if (!canDraft && !records.length) return "";
+  const person = (item) => [item.name || item.id, item.at && time(item.at)].filter(Boolean).map(esc).join(" · ");
+  const history = [...records].reverse().map((record, index) => {
+    const {requested, decision, revoked, manifest} = record;
+    const pending = record.status === "awaiting_approval";
+    const approved = record.status === "approved";
+    const usable = record.usable !== false;
+    const self = requested?.id === data.actor.id;
+    const review = isOwner() && canAuthorize && pending && !self && run.status !== "superseded";
+    const payload = {run: run.key, approval: record.id};
+    return `<details class="details"${index === 0 || pending ? " open" : ""}>
+      <summary><span class="mono">${esc(record.id)}</span> · ${badge("model_approval_" + record.status)}
+        ${(pending || approved) && !usable ? badge("model_approval_unavailable") : ""}</summary>
+      ${requested ? `<p class="body-text">申请人 · ${person(requested)}</p>` : ""}
+      ${decision ? `<p class="body-text">处理人 · ${person(decision)}</p>` : ""}
+      ${decision?.note ? `<p class="body-text">审批说明 · ${esc(decision.note)}</p>` : ""}
+      ${revoked ? `<p class="body-text">撤销人 · ${person(revoked)}</p>` : ""}
+      ${revoked?.note ? `<p class="body-text">撤销说明 · ${esc(revoked.note)}</p>` : ""}
+      ${record.unavailable_reason ? `<p class="body-text">${esc(record.unavailable_reason)}</p>` : ""}
+      ${modelManifest(run, manifest)}
+      ${pending && self ? '<p class="micro">请由另一位工作空间负责人处理。</p>' : ""}
+      <div class="actions model-approval-actions">
+        ${btn("批准外部模型", "ui:approve_model_approval", payload, "primary small", review && usable)}
+        ${btn("驳回外部模型申请", "ui:reject_model_approval", payload, "small", review)}
+        ${btn(pending ? "撤回外部模型申请" : "撤销外部模型授权", "ui:revoke_model_approval", payload, "small",
+          isOwner() && (pending || approved))}
+        ${btn(mode === "retry_workflow" ? "使用此审批重试开发" : "使用此审批启动开发", "ui:run_model_approval", payload,
+          "primary small", isOwner() && mode && approved && usable)}
+      </div></details>`;
+  }).join("");
+  const credential = !canAuthorize && (canDraft || isOwner())
+    ? '<p class="micro">申请和审批需要服务端预先登记的工作空间账号。</p>' : "";
+  return card("外部模型审批", credential + (history || empty("授权范围和外部目的地将在提交后冻结，供另一位负责人核对。")),
+    btn("申请外部模型", "ui:request_model_approval", {run: run.key}, "small", canDraft && canAuthorize));
+}
+
+function workflowCard(run) {
+  const workflow = run.workflow;
+  if (!workflow) {
+    const owner = isOwner() && run.status !== "superseded";
+    const eligible = owner && modelDevelopmentAction(run);
+    const defaultModel = eligibleModels("local").find((item) => item.id === data.default_development_model);
+    const readiness = eligible ? `<p class="lead">${defaultModel
+      ? `默认开发模型 · ${esc(defaultModel.label)}（本机）。本地模型不可用时暂停开发。`
+      : "本地默认模型尚未配置。"}</p>` : "";
+    return card("岗位接力", empty("启用后，平台会按产品、业务系统开发、研发、测试的顺序派发和接单。") + readiness,
+      `<div class="actions">${btn("启动岗位接力", "start_workflow", {run: run.key}, "", owner)}
+      ${btn("启动模型开发", "ui:model_development", {run: run.key}, "primary", eligible && !!defaultModel)}</div>`);
+  }
+  const stages = (steps) => table(["岗位", "接单员工", "状态", "处理记录"], steps.map((step) => [
+    esc(step.role), step.assignee ? `${esc(step.assignee.name)}<small>${esc(time(step.accepted_at))}</small>` : "待接单",
+    badge("flow_" + step.status), esc(step.detail ?? step.title),
+  ]));
+  const history = [...workflow.history].reverse().map((round) => {
+    const development = round.stages.find((step) => step.id === "development");
+    const receipts = (development?.attempts ?? []).map((attempt) => attempt.receipt);
+    return `<details class="details"><summary>第 ${round.round} 轮 · ${badge("flow_" + round.status)}</summary>
+      ${stages(round.stages)}${developmentRecoveries([...receipts, development?.receipt])}</details>`;
+  }).join("");
+  const blockedStep = workflow.stages.find((step) => step.status === "failed");
+  const failed = blockedStep?.id;
+  const development = workflow.development;
+  const repair = workflow.repairs?.at(-1);
+  const repairing = !!repair && repair.status !== "passed";
+  const repairCanRetry = !repairing || repair.retryable === true;
+  const mayRetry = isOwner() && workflow.status === "blocked" && run.status !== "superseded"
+    && repairCanRetry && !workflow.remote_authorization_expired;
+  const retryDevelopment = failed === "development" && !blockedStep.publication_pending;
+  const retryFrozen = retryDevelopment && development?.model.destination === "local";
+  const checkpoint = developmentCheckpoint(run);
+  const handoffModels = eligibleModels("local").filter((item) => item.transport === "managed-qwen");
+  const retryLabel = blockedStep?.publication_pending ? (development?.remote_pr ? "恢复远程交付" : "恢复候选登记") :
+    {development: repairing ? "按原范围重试修复" : "重试模型开发", review: "重试研发联调", test: "重试仓库测试"}[failed];
+  const retry = btn(retryLabel, "retry_workflow", {run: run.key}, "small", mayRetry && (!retryDevelopment || retryFrozen)) +
+    btn("从检查点换模型继续", "ui:switch_development_model", {run: run.key}, "primary small",
+      mayRetry && !!checkpoint && handoffModels.length > 0) +
+    btn(retryFrozen ? "调整本地模型或文件" : "配置本地模型重试", "ui:model_retry", {run: run.key}, "small",
+      mayRetry && retryDevelopment && !repairing && !development?.remote_pr && eligibleModels("local").length > 0);
+  const model = development ? `<p class="lead body-text">开发模型 ${esc(development.model.label)} · ${esc(development.model.model)}</p>
+    ${modelLocation(development.model)}
+    ${development.model_approval ? `<p class="micro">外部模型审批 · <code class="mono">${esc(development.model_approval)}</code></p>` : ""}` : "";
+  const plan = development?.repositories ? table(["仓库", "依赖", "授权文件"], development.repositories.map((repo) => [
+    esc(repo.repo), esc(repo.requires.join("、") || "无"), esc(repo.paths.join("、")),
+  ])) : development ? `<p class="micro">授权文件 · ${esc(development.paths.join("、"))}</p>` : "";
+  const handoffs = workflow.stages.find((step) => step.id === "development")?.model_handoffs ?? [];
+  const checkpointView = checkpoint ? `<div class="rail-item"><h3>开发模型检查点</h3>
+    <p>下一仓 · ${esc(checkpoint.next_repository)}</p>
+    ${checkpoint.retained.length ? table(["已检查仓库", "固定候选提交"], checkpoint.retained.map((row) =>
+      [esc(row.repo), shortVersion(row.commit)])) : ""}</div>` : "";
+  const handoffView = handoffs.length ? table(["接棒时间", "原模型", "接任模型", "继续仓库"], handoffs.map((entry) =>
+    [esc(time(entry.at)), esc(entry.from_model.label), esc(entry.to_model.label), esc(entry.next_repository)])) : "";
+  return card("岗位接力", model + plan + checkpointView + handoffView + templateSnapshot(workflow.template) + stages(workflow.stages) + history,
+    `<div class="actions">${badge("flow_" + workflow.status)}${retry}</div>`,
+    `需求 v${run.version} · 第 ${workflow.round} 轮`);
+}
+
+function developmentRecovery(row) {
+  if (row?.patch_mode === "syntax_value_retry") {
+    return `<p class="micro">按语法诊断修复字典值 · 模型请求 <span class="mono">${esc(row.request || "未返回请求标识")}</span></p>`;
+  }
+  if (!row?.truncated_request) return "";
+  const tokens = row.truncation?.output_tokens;
+  return `<p class="micro">截断后补发 · 原请求 <span class="mono">${esc(row.truncated_request)}</span>
+    ${Number.isInteger(tokens) ? `（输出 ${esc(tokens)} token）` : ""}
+    · 补发请求 <span class="mono">${esc(row.request || "未返回请求标识")}</span></p>`;
+}
+
+function developmentRecoveries(receipts) {
+  return receipts.filter(Boolean).flatMap((receipt) => [...(receipt.repositories ?? []),
+    receipt.patch_retry?.model_receipt ?? receipt.model_receipt]).map(developmentRecovery).join("");
+}
+
+function developmentCard(run) {
+  const step = run.workflow?.stages.find((item) => item.id === "development");
+  const receipt = step?.receipt;
+  const history = developmentRecoveries((step?.attempts ?? []).map((attempt) => attempt.receipt));
+  if (!receipt) return history ? card("模型开发回执", history) : "";
+  const repositories = receipt.repositories ?? [receipt];
+  const rows = repositories.map((row) => {
+    const check = row.check;
+    const dependencies = Object.entries(row.dependencies ?? {});
+    return `<div class="rail-item">
+      ${row.repo ? `<h3>${esc(row.repo)}</h3>` : ""}
+      <p class="lead">${esc(row.provider)} · ${esc(row.model)}</p>
+      ${developmentRecovery(row) || `<p class="micro">模型请求 ${esc(row.request || "未返回请求标识")}</p>`}
+      <p>${esc(row.files.join("、"))}</p>
+      ${dependencies.length ? `<p class="micro">已检查的上游提交 · ${esc(dependencies.map(([repo, sha]) =>
+        repo + " " + sha.slice(0, 12)).join("、"))}</p>` : ""}
+      ${row.previous_commit ? `<p class="micro">${row.reused ? "重新检查并沿用提交" : "修复前提交"}
+        · <span class="mono">${esc(row.previous_commit)}</span></p>` : ""}
+      ${row.commit ? `<p class="mono">${esc(row.commit)}</p>` : ""}
+      <p>${badge(check.returncode === 0 ? "verified" : "failed")} · ${esc(check.suite)} · 退出码 ${esc(check.returncode)} · ${esc(check.elapsed_ms)} ms</p>
+      <details class="details"><summary>开发检查输出</summary>${pre(check.output)}</details></div>`;
+  }).join("");
+  const rejected = developmentRecovery(receipt.patch_retry?.model_receipt ?? receipt.model_receipt);
+  return card("模型开发回执", rows + rejected + history + (receipt.error ? `<p>${esc(receipt.error)}</p>` : ""));
+}
+
+function integrationCard(run) {
+  if (!run.commit_group) return "";
+  const group = run.commit_group;
+  const slots = [["研发联调", run.integration_review], ["测试联调", run.integration_validation]];
+  return card("跨仓联调", `<p class="mono group-id">${esc(group.id)}</p>${slots.map(([label, receipt]) =>
+    `<div class="rail-item"><h3>${esc(label)}</h3>${receipt ?
+      `<p>${badge(receipt.passed ? "verified" : "failed")} · ${esc(receipt.suite)} · 退出码 ${esc(receipt.returncode)}</p>
+      <details class="details"><summary>联调输出</summary>${pre(receipt.output)}</details>` : "<p>待执行</p>"}</div>`).join("")}`);
+}
+
+function remoteDeliveryCard(run) {
+  const workflow = run.workflow;
+  if (!workflow?.development?.remote_pr) return "";
+  const delivery = run.remote_delivery;
+  const events = workflow.stages.find((step) => step.id === "development")?.remote_events ?? [];
+  const checks = workflow.stages.filter((step) => step.remote_ci);
+  return card("远程 PR 与 CI", `
+    ${delivery ? `
+      <p class="mono group-id">${esc(delivery.group.id)}</p>
+      ${table(["仓库", "PR", "候选分支", "提交"], delivery.repositories.map((repo) =>
+        [esc(repo.repository), esc("#" + repo.pull), `<code>${esc(repo.branch)}</code>`, shortVersion(repo.commit)]))}
+    ` : ""}
+    ${events.length ? `
+      <details class="details"><summary>远端写入记录</summary>
+      ${table(["动作", "仓库", "提交", "结果"], events.map((item) => [
+        item.action === "push" ? "推送候选分支" : "创建 PR", esc(item.repo), shortVersion(item.commit),
+        item.status === "confirmed" ? "已确认" : "结果未确认",
+      ]))}</details>
+    ` : ""}
+    ${checks.map((step) => `<div class="rail-item"><h3>${esc(step.role)}岗核对</h3>
+      ${table(["仓库", "工作流与运行", "CI 提交", "结果"], step.remote_ci.repositories.flatMap((repo) =>
+        repo.runs.map((ci) => [esc(repo.repository), esc(ci.workflow_id + " / " + ci.id + " · 第 " + ci.run_attempt + " 次"),
+          shortVersion(ci.head_sha), ci.conclusion === "success" ? "通过" : esc(ci.conclusion)])))}</div>`).join("")}
+  `);
+}
+
+function repairGroup(group, label) {
+  return group ? `<div class="rail-item"><h3>${esc(label)}</h3>
+    <p class="mono group-id">${esc(group.id)}</p>
+    ${table(["仓库", "固定基线", "候选提交"], group.commits.map(({repo, base, commit}) =>
+      [esc(repo), shortVersion(base), shortVersion(commit)]))}</div>` : "";
+}
+
+function repairCard(run) {
+  const skill = run.workflow?.repair_skill;
+  const attempts = run.workflow?.repairs ?? [];
+  if (!skill && !attempts.length) return "";
+  const latest = attempts.at(-1);
+  const blocked = run.workflow.status === "blocked";
+  const exhausted = blocked && latest?.status === "failed" && skill && attempts.length >= skill.max_attempts;
+  const project = data.requirements[run.requirement].project;
+  const ledger = data.repair_skills?.[project];
+  const evidence = [...attempts].reverse().map((attempt, index) => {
+    const {failure, skill: frozenSkill, prior_group: prior, fixed_group: fixed} = attempt;
+    const outcome = attempt.error ?? attempt.detail;
+    return `<details class="details"${index === 0 ? " open" : ""}>
+      <summary>第 ${esc(attempt.number)} 次修复 · ${badge("repair_" + attempt.status)}</summary>
+      <div class="rail-item"><h3>${esc(repairStages[attempt.stage] ?? "跨仓联调")}失败回执</h3>
+        ${failure ? `<p>${esc(failure.suite)} · 退出码 ${esc(failure.returncode)}
+          ${failure.at ? ` · ${esc(time(failure.at))}` : ""}</p>
+          ${failure.script_sha256 ? `<p class="micro">固定联调脚本 SHA-256 · <span class="mono">${esc(failure.script_sha256)}</span></p>` : ""}
+          ${pre(failure.output || "联调检查未产生文本输出。")}` : ""}
+        ${frozenSkill?.version ? `<p class="micro">使用修复 Skill · <span class="mono">${esc(frozenSkill.version)}</span></p>` : ""}
+        ${outcome ? `<p class="body-text">${esc(outcome)}</p>` : ""}</div>
+      ${repairGroup(prior, "失败提交组")}
+      ${repairGroup(fixed, "修复提交组")}</details>`;
+  }).join("");
+  return card("联调自动修复",
+    (skill ? `<p>需求 v${esc(run.version)} · 修复 Skill <span class="mono">${esc(skill.version)}</span> ·
+      已使用 ${esc(attempts.length)}/${esc(skill.max_attempts)} 次自动修复</p>` : "") +
+    (exhausted ? '<p class="lead">已达到自动修复次数上限，请核对最后一次失败回执。</p>' : "") +
+    (evidence || empty("联调失败后，平台会在原需求和已授权文件范围内交回本机开发岗。")),
+    ledger ? link("查看修复 Skill", "capability/" + encodeURIComponent(project), "small") : "");
+}
+
+function testEnvironment(workspace, run) {
+  return workspace.test_environments?.[workspace.requirements[run.requirement]?.project];
+}
+
+function preproductionEnvironment(workspace, run) {
+  return workspace.preproduction_environments?.[workspace.requirements[run.requirement]?.project];
+}
+
+function shortVersion(sha) {
+  return `<span class="mono" title="${esc(sha)}">${esc(sha.slice(0, 12))}</span>`;
+}
+
+function deploymentChecks(title, receipt) {
+  if (!receipt) return `<div class="rail-item"><h3>${esc(title)}</h3><p>尚无验收回执</p></div>`;
+  const checks = (receipt.checks ?? []).map((check) => `<details class="details">
+    <summary>${esc(check.suite)} · ${check.returncode == null ? "未启动" : `退出码 ${esc(check.returncode)}`}
+    ${check.elapsed_ms == null ? "" : ` · ${esc(check.elapsed_ms)} ms`}</summary>
+    ${check.error ? `<p class="body-text">${esc(check.error)}</p>` : ""}${pre(check.output || "没有文本输出。")}</details>`).join("");
+  return `<div class="rail-item"><div class="actions"><h3>${esc(title)}</h3>${badge(receipt.passed ? "verified" : "failed")}</div>
+    ${receipt.at ? `<p class="micro">${esc(time(receipt.at))}</p>` : ""}
+    ${receipt.error ? `<p class="body-text">${esc(receipt.error)}</p>` : ""}${checks}</div>`;
+}
+
+function deploymentRollback(rollback, releases) {
+  const target = rollback.group ?? releases[rollback.target]?.group.id;
+  const targetLabel = `${target || "初始状态"}${rollback.target ? ` · ${rollback.target}` : ""}`;
+  return `<div class="rail-item"><div class="actions"><h3>自动回滚</h3>
+    ${badge(rollback.passed === true ? "verified" : rollback.passed === false ? "failed" : "test_deploy_rolling_back")}</div>
+    <p class="body-text">${rollback.passed ? "已恢复到" : "恢复目标"} · ${esc(targetLabel)}</p>
+    ${rollback.error ? `<p class="body-text">${esc(rollback.error)}</p>` : ""}
+    ${deploymentChecks("恢复后验收", rollback.receipt)}</div>`;
+}
+
+function deploymentRemoteEvidence(release) {
+  if (!release.remote_evidence) return "";
+  const phases = [["安装前复核", release.remote_preflight], ["环境验收确认前复核", release.remote_acceptance]];
+  return `<div class="rail-item"><h3>远程 PR 与 CI 证据</h3>
+    <p class="micro">双岗证据 SHA-256 · <span class="mono">${esc(release.remote_evidence.sha256)}</span></p>
+    ${release.test_remote_verification_sha256 ? `<p class="micro">来源测试部署复核 SHA-256 ·
+      <span class="mono">${esc(release.test_remote_verification_sha256)}</span></p>` : ""}
+    ${phases.map(([label, receipt]) => `<details class="details"><summary>${label} · ${receipt ? "已核验" : "无通过回执"}</summary>
+      ${receipt ? table(["仓库", "PR", "CI 运行", "固定提交"], receipt.repositories.flatMap((repo) =>
+        repo.runs.map((run) => [esc(repo.repository), esc("#" + repo.pull), esc(run.workflow_id + " / " + run.id + " · 第 " + run.run_attempt + " 次"),
+          shortVersion(run.head_sha)]))) : "<p>该阶段暂无已通过的远程回执。</p>"}</details>`).join("")}
+    </div>`;
+}
+
+function deploymentAttempt(release, releases, open, {
+  environment = "test", status = badge("test_deploy_" + release.status), extra = "",
+} = {}) {
+  const installed = new Map((release.installed ?? []).map((item) => [item.repo, item]));
+  const rollback = release.rollback ?? (release.status === "rolling_back" ? {target: release.previous} : null);
+  const canReplay = canEdit() && ["passed", "rolled_back", "failed", "rollback_failed"].includes(release.status);
+  const replay = btn("复盘此部署", "replay_release_skill", {run: release.run, environment, release: release.id}, "small", canReplay);
+  const triage = release.triage;
+  const rows = release.group.commits.map(({repo, base, commit}) => {
+    const item = installed.get(repo);
+    return [esc(repo), shortVersion(base), shortVersion(commit), item ? `${shortVersion(item.commit)}
+      <details class="details"><summary>查看安装回执</summary>
+        <small>安装时间 · ${esc(time(item.installed_at))}</small>
+        <small>安装基线 · ${shortVersion(item.base)}</small>
+        <small>制品 SHA-256 · <span class="mono">${esc(item.artifact_sha256)}</span></small>
+        <small>树 SHA-256 · <span class="mono">${esc(item.tree_sha256)}</span></small></details>` : "未记录"];
+  });
+  return `<details class="details"${open ? " open" : ""}>
+    <summary>${esc(time(release.created_at))} · ${status}</summary>
+    <p class="micro body-text">部署 ${esc(release.id)} · 提交组 ${esc(release.group.id)}</p>
+    ${release.approval ? `<p class="micro body-text">审批记录 · <code class="mono">${esc(release.approval)}</code></p>` : ""}
+    ${extra}
+    ${release.error ? `<p class="body-text">${esc(release.error)}</p>` : ""}
+    ${table(["仓库", "基线", "计划提交", "安装提交与回执"], rows)}
+    ${deploymentRemoteEvidence(release)}
+    ${deploymentChecks("自动验收", release.acceptance)}
+    ${rollback ? deploymentRollback(rollback, releases) : ""}
+    ${triage || replay ? `<div class="rail-item actions">
+      ${triage ? `<p class="body-text">首次研判 · ${esc(releaseDecisions[triage.decision] ?? triage.decision)}
+        · Skill <span class="mono">${esc(triage.version)}</span></p>` : ""}${replay}</div>` : ""}</details>`;
+}
+
+function testDeploymentCard(run) {
+  const group = run.commit_group;
+  if (!group || !runPermission(data, run, "test", "read")) return "";
+  const env = testEnvironment(data, run);
+  const releases = env?.releases ?? {};
+  const active = releases[env?.active];
+  const healthy = releases[env?.healthy];
+  const projectReleases = Object.values(releases);
+  const deploying = projectReleases.find((release) => ["queued", "installing", "accepting", "rolling_back"].includes(release.status));
+  const attempts = projectReleases.filter((release) => release.run === run.key)
+    .reverse().sort((a, b) => b.created_at.localeCompare(a.created_at));
+  const currentGroup = [active, healthy].some((release) => release?.group.id === group.id);
+  const lastAttempt = attempts.find((release) => release.group.id === group.id);
+  const eligible = run.test_deployment_eligible ?? (run.status === "tracked_verified" && run.integration_validation?.passed);
+  const ready = eligible && group.commits.length > 1 && !deploying && !currentGroup;
+  const approval = run.test_approval_required ? approvedTestRelease(run) : null;
+  const canDeploy = ready && runPermission(data, run, "test", "deploy") &&
+    (!run.test_approval_required || !!approval);
+  const payload = approval ? {run: run.key, approval: approval.id} : {run: run.key};
+  const deployLabel = lastAttempt?.status === "passed" ? "重新部署到测试环境" : lastAttempt ? "重试部署" : "部署到测试环境";
+  const deploy = btn(deployLabel, "deploy_test", payload, "primary small", canDeploy) ||
+    testApprovalRequest(data, run, caseUI(), ready);
+  return card("测试环境部署", `<div class="stack">
+    <div class="rail-item"><div class="actions"><h3>当前完整组</h3>${active ? badge("test_deploy_" + active.status) : ""}</div>
+      ${active ? `
+      <p class="mono">${esc(active.group.id)}</p>
+      ${table(["仓库", "基线", "当前提交"], active.group.commits.map(({repo, base, commit}) =>
+        [esc(repo), shortVersion(base), shortVersion(commit)]))}` : "<p>当前无完整部署。</p>"}
+      ${healthy && healthy.id !== active?.id ? `<p class="micro body-text">最近验收通过组 · ${esc(healthy.group.id)}</p>` : ""}
+      ${deploying && deploying.run !== run.key ? `<p>此项目正在处理另一项测试环境部署。${badge("test_deploy_" + deploying.status)}</p>` : ""}</div>
+    ${run.workflow?.test_deployment_error ? `<p class="body-text">自动部署未排队 · ${esc(run.workflow.test_deployment_error)}</p>` : ""}
+    <div><h3>本交付部署记录</h3>${attempts.length ? attempts.map((release, index) => deploymentAttempt(release, releases, index === 0)).join("") :
+      '<p class="lead">本交付暂无部署记录。</p>'}</div></div>`, deploy) + testApprovalCard(data, run, caseUI());
+}
+
+function preproductionBadge(status) {
+  const label = "preproduction_" + status;
+  return badge(Object.hasOwn(labels, label) ? label : "test_deploy_" + status);
+}
+
+function preproductionReview(run, release) {
+  const {requested, decision} = release;
+  const pending = release.status === "awaiting_approval";
+  const sourceObsolete = Object.hasOwn(run, "preproduction_source") && release.test_release !== run.preproduction_source;
+  const payload = {run: run.key, release: release.id};
+  const mayReview = runPermission(data, run, "preproduction", "approve");
+  const self = requested?.id === data.actor.id && requested?.kind !== "employee";
+  return `<p class="micro body-text">测试来源 · <span class="mono">${esc(release.test_release)}</span></p>
+    ${requested ? `<p class="body-text">申请人 · ${esc(requested.name || requested.id)} · ${esc(time(requested.at))}</p>` : ""}
+    ${decision ? `<p class="body-text">审批人 · ${esc(decision.name || decision.id)} · ${esc(time(decision.at))}
+      · ${decision.decision === "approved" ? "批准" : "驳回"}</p>
+      ${decision.note ? `<p class="body-text">审批说明 · ${esc(decision.note)}</p>` : ""}` : ""}
+    ${pending && sourceObsolete ? '<p class="body-text">测试来源已失效。</p>' : ""}
+    ${pending && mayReview && self ? '<p class="micro body-text">请由另一位有审批权限的成员处理。</p>' : ""}
+    ${pending && mayReview && !self ? `<div class="actions">
+      ${btn("批准并部署", "ui:approve_preproduction", payload, "primary small", !sourceObsolete)}
+      ${btn("驳回", "ui:reject_preproduction", payload, "small")}</div>` : ""}`;
+}
+
+function preproductionCard(run) {
+  if (!runPermission(data, run, "preproduction", "read")) return "";
+  const env = preproductionEnvironment(data, run);
+  const releases = env?.releases ?? {};
+  const active = releases[env?.active];
+  const healthy = releases[env?.healthy];
+  const source = run.preproduction_source;
+  const projectReleases = Object.values(releases);
+  const attempts = projectReleases.filter((release) => release.run === run.key)
+    .reverse().sort((a, b) => b.created_at.localeCompare(a.created_at));
+  const sourceInUse = projectReleases.some((release) => release.test_release === source && (
+    ["awaiting_approval", "queued", "installing", "accepting", "rolling_back"].includes(release.status) ||
+    (release.status === "passed" && [env?.active, env?.healthy].includes(release.id))));
+  const request = btn("申请预发布", "request_preproduction", {run: run.key}, "primary small",
+    runPermission(data, run, "preproduction", "request") && runPermission(data, run, "test", "read") && !!source && !sourceInUse);
+  return card("预发布晋级", `<div class="stack">
+    <div class="rail-item"><div class="actions"><h3>当前预发布组</h3>${active ? preproductionBadge(active.status) : ""}</div>
+      ${active ? `<p class="mono body-text">${esc(active.group.id)} · ${esc(active.id)}</p>
+        ${table(["仓库", "基线", "当前提交"], active.group.commits.map(({repo, base, commit}) =>
+          [esc(repo), shortVersion(base), shortVersion(commit)]))}` : "<p>当前无完整预发布组。</p>"}
+      ${healthy && healthy.id !== active?.id ? `<p class="micro body-text">最近验收通过组 · ${esc(healthy.group.id)}</p>` : ""}</div>
+    <div><h3>本交付晋级记录</h3>
+      ${source ? `<p class="micro body-text">当前可晋级的测试来源 · <span class="mono">${esc(source)}</span></p>` :
+        '<p class="micro body-text">当前暂无可晋级的测试验收记录。</p>'}
+      ${attempts.length ? attempts.map((release, index) =>
+        deploymentAttempt(release, releases, index === 0 || release.status === "awaiting_approval", {
+          environment: "preproduction",
+          status: preproductionBadge(release.status),
+          extra: preproductionReview(run, release),
+        })).join("") : '<p class="lead">本交付暂无晋级记录。</p>'}</div></div>`, request,
+    "审批后将已通过测试环境验收的提交组部署到本地隔离的预发布环境");
+}
+
+const traceCategories = {correction: "纠正", context: "补充上下文", progress: "请求推进"};
+const traceOperations = {start_workflow: "启动岗位接力", retry_workflow: "请求重试", switch_model: "模型接棒"};
+const traceStages = {development: "开发", review: "研发联调", test: "测试验收"};
+const traceOutcomes = {recorded: "已有回执", rejected: "补丁未采用", truncated: "响应截断", check_failed: "仓库预检未通过"};
+const frictionStatuses = {pending: "待复核", confirmed: "已确认", excluded: "已排除"};
+
+function traceEventLabel(event) {
+  if (event.kind === "operation") return traceOperations[event.action];
+  if (event.kind === "feedback") return traceCategories[event.category];
+  if (event.kind === "check") return traceStages[event.stage];
+  return "模型请求";
+}
+
+function traceReferenceLabel(event) {
+  const label = traceEventLabel(event);
+  if (event.kind === "check") {
+    const status = event.passed == null ? "暂无回执" : event.passed ? "通过" : "未通过";
+    const commit = Object.values(event.commits)[0];
+    const source = commit ? commit.slice(0, 10) : event.group?.slice(-10);
+    return [label, status, source, time(event.at), event.id.slice(-6)].filter(Boolean).join(" · ");
+  }
+  if (event.kind === "model") return [label, traceOutcomes[event.outcome], event.request, event.repo].filter(Boolean).join(" · ");
+  return [label, time(event.at)].filter(Boolean).join(" · ");
+}
+
+function traceEventDetails(event, references) {
+  if (event.kind === "feedback") {
+    const reference = references.get(event.reference);
+    const label = reference ? traceReferenceLabel(reference) : event.reference;
+    return `<p class="body-text">${esc(event.note)}</p>${label ? `<p class="micro body-text">关联 · ${esc(label)}</p>` : ""}`;
+  }
+  if (event.kind === "operation") return [traceStages[event.stage], event.checkpoint].filter(Boolean).map(value =>
+    `<p class="micro">${esc(value)}</p>`).join("");
+  if (event.kind === "check") {
+    const status = event.passed == null ? "暂无回执" : event.passed ? "verified" : "failed";
+    return `<p>${badge(status)}</p>${event.group ? `<p class="mono">${esc(event.group)}</p>` : ""}
+      ${Object.entries(event.commits).map(([repo, commit]) => `<p class="mono">${esc(repo)} · ${esc(commit)}</p>`).join("")}`;
+  }
+  return `<p class="micro body-text">${esc([event.repo, event.model, traceOutcomes[event.outcome]].filter(Boolean).join(" · "))}</p>
+    <p class="mono">${esc(event.request)}</p>${event.retry_of ? `<p class="micro mono">原请求 · ${esc(event.retry_of)}</p>` : ""}
+    ${event.commit ? `<p class="mono">${esc(event.commit)}</p>` : ""}
+    ${(event.knowledge_versions ?? []).map(item => `<p class="micro mono">知识 ${esc(item.id)} · v${esc(item.version)}</p>`).join("")}`;
+}
+
+function deliveryTraceCard(run) {
+  const trace = run.trace;
+  if (!trace) return "";
+  const references = new Map(trace.events.map(event => [event.id, event]));
+  const rows = trace.events.map(event => `<article class="rail-item">
+    <h3>${esc(traceEventLabel(event))}</h3>
+    <p class="micro body-text">${esc([event.actor.name, event.round ? `第 ${event.round} 轮` : "", time(event.at)].filter(Boolean).join(" · "))}</p>
+    ${traceEventDetails(event, references)}</article>`).join("");
+  const summary = `流程操作 ${trace.counts.operation} · 人工反馈 ${trace.counts.feedback} · 模型请求 ${trace.counts.model} · 检查 ${trace.counts.check}`;
+  const body = rows ? `<details class="details"><summary>查看交付轨迹${trace.truncated ? "（最近 100 条）" : ""}</summary>${rows}</details>`
+    : empty("暂无新记录。岗位操作、模型回执和人工反馈会显示在这里。");
+  return card("交付轨迹", body, btn("记录人工反馈", "ui:record_delivery_feedback", {run: run.key}, "small", canEdit()),
+    `需求 v${trace.version} · ${summary}`);
+}
+
+function deliveryFrictionCard(run) {
+  const board = run.friction;
+  if (!board) return "";
+  const rows = board.candidates.map((row, index) => {
+    const label = row.category === "progress" ? "重复请求推进" : traceCategories[row.category];
+    const history = row.history.map(review => `<div class="rail-item">
+      <p class="micro body-text">复核 ${esc(review.revision)} · ${esc(frictionStatuses[review.status])} · ${esc(review.actor.name)} · ${esc(time(review.at))}</p>
+      ${review.classification ? `<p class="micro">${esc(board.classifications[review.classification])}</p>` : ""}
+      <p class="body-text">${esc(review.reason)}</p>
+      ${review.knowledge ? '<p class="micro">已关联本轮固定知识的复发</p>' : ""}</div>`).join("");
+    const payload = {run: run.key, candidate: row.id};
+    const latest = row.history.at(-1);
+    const canPropose = latest?.status === "confirmed" && ["knowledge_missing", "knowledge_outdated"].includes(latest.classification);
+    return `<details class="details"${index === 0 && row.status === "pending" ? " open" : ""}>
+      <summary>${esc(label)} · ${esc(frictionStatuses[row.status])}${row.revision ? ` · 复核 ${esc(row.revision)}` : ""}</summary>
+      ${row.feedback.map(note => `<div class="rail-item"><p class="body-text">${esc(note.note)}</p>
+        <p class="micro body-text">${esc(note.actor.name)} · ${esc(time(note.at))}</p></div>`).join("")}
+      <div class="rail-item"><h3>关联回执</h3><p class="micro">${esc(traceEventLabel(row.reference))} · ${esc(time(row.reference.at))}</p>
+      ${traceEventDetails(row.reference)}</div>
+      ${history ? `<details class="details"><summary>${row.revision > row.history.length ? "查看最近 10 条复核记录" : "查看复核记录"}</summary>${history}</details>` : ""}
+      ${canEdit() ? `<div class="actions">
+        ${btn("确认摩擦", "ui:review_delivery_friction", {...payload, status: "confirmed"}, "small")}
+        ${btn("排除候选", "ui:review_delivery_friction", {...payload, status: "excluded"}, "small")}
+        ${canPropose ? btn("提交知识候选", "ui:propose_delivery_knowledge", {...payload, revision: row.revision}, "small") : ""}
+      </div>` : ""}
+    </details>`;
+  }).join("");
+  const summary = `需求 v${board.version} · 待复核 ${board.counts.pending} · 已确认 ${board.counts.confirmed} · 已排除 ${board.counts.excluded}`;
+  const body = rows || empty("暂无证据满足识别条件的反馈。");
+  return card("交付摩擦", body + (board.truncated ? '<p class="micro">优先显示待复核候选，本页显示前 60 条。</p>' : ""), "", summary);
+}
+
+function trackedDetails(run) {
+  const req = data.requirements[run.requirement];
+  const isCurrent = run.status !== "superseded";
+  const readTest = runPermission(data, run, "test", "read");
+  const validate = btn("运行仓库测试", "tracked_validate", {run: run.key}, "primary",
+    isCurrent && runPermission(data, run, "test", "test") && !run.workflow &&
+    run.tasks.every((task) => task.change));
+  const rows = run.tasks.map((task) => [
+    esc(task.repo), `<span class="mono">${esc(task.base.slice(0, 12))}</span>`,
+    task.change ? `<span class="mono">${esc(task.change.commit.slice(0, 12))}</span>
+       <small>${task.change.file_count} 个变更文件</small>` : "等待登记",
+    badge(task.status),
+    btn("登记提交", "ui:tracked_commit", {run: run.key, repo: task.repo}, "small",
+      isCurrent && !run.workflow?.development && repositoryWritePermission(data, req.project, [task.repo])) +
+      " " + btn("复制提交", "ui:copy_commit", {commit: task.change?.commit}, "small", !!task.change?.commit),
+  ]);
+  const evidence = run.validation?.map((record) =>
+    `<div class="rail-item"><h3>${esc(record.repo)} · ${esc(record.commit.slice(0, 12))}</h3>
+      <p>${badge(record.passed ? "verified" : "failed")} · ${esc(record.suite || "本地验收")} · 退出码 ${record.returncode} · ${esc(time(record.at))}</p>
+      <details class="details"><summary>测试输出</summary>${pre(record.output || "测试没有产生文本输出。")}</details></div>`).join("");
+  const change = run.tasks.filter((task) => task.change).map((task) =>
+    `<details class="details"><summary>${esc(task.repo)} · Git 差异</summary>
+      ${pre(task.change.diff)}
+      ${task.change.diff_truncated ? '<p class="micro">仅展示前 24,000 个字符。</p>' : ""}</details>`).join("");
+  return heading("交付中心", req.title, validate + btn("回到交付列表", "ui:close_tracked")) +
+    `<div class="stack">
+      ${card(`${run.id} · 需求 v${run.version}`, table(["仓库", "开发基线", "关联提交", "状态", "操作"], rows), badge(run.status),
+        "已登记本地仓库 · 测试在固定提交的独立快照上执行")}
+      ${deliveryTraceCard(run)}
+      ${deliveryFrictionCard(run)}
+      ${improvementCard(run, {esc, btn, card, time, canEdit: canEdit()})}
+      ${knowledgeEvolutionCard(run, {esc, btn, card, empty, time, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}
+      ${readTest ? workflowCard(run) + repairCard(run) + developmentCard(run) + integrationCard(run) + remoteDeliveryCard(run) : ""}
+      ${modelApprovalsCard(run)}
+      ${testDeploymentCard(run)}
+      ${preproductionCard(run)}
+      <div class="grid-two">${card("实际代码差异", change || empty("登记 Git 提交后可查看实际代码差异。"))}
+      ${readTest ? card("本地测试回执", evidence || empty(run.validation_error || "登记提交后可运行仓库预设测试。")) : ""}</div>
+      ${handoffCard(run)}
+      ${trackedLinks()}</div>`;
+}
+
+function delivery() {
+  const [, key, focusedCase] = pathParts();
+  const selected = data.runs[key];
+  if (selected?.kind === "tracked") return trackedDetails(selected);
+  if (key && !selected) return unavailableDelivery();
+  const run = selected ?? caseRun();
+  const req = data.requirements["REQ-042"];
+  const status = next(run, req);
+  const tracked = trackedLinks();
+  if (!run) return heading("交付中心", entry("delivery")[2], status.button ?? "") +
+    `<div class="stack">${tracked}${card(req?.title ?? "尚无演练交付", empty(status.detail))}</div>`;
+  return caseDelivery(data, run, caseUI(), focusedCase) + (key ? "" : `<div class="lead">${tracked}</div>`);
+}
+
+function unavailableDelivery() {
+  return heading("交付中心", "交付证据不存在或超出当前范围", link("返回交付中心", "delivery"));
+}
+
+function task() {
+  const [, key, id, scenario] = pathParts();
+  const run = data.runs[key];
+  return run && run.kind !== "tracked" ? caseTask(data, run, id, scenario, caseUI()) : unavailableDelivery();
+}
+
+function release() {
+  const [, key, scenario] = pathParts();
+  const run = data.runs[key];
+  return run && run.kind !== "tracked" && runPermission(data, run, "test", "read")
+    ? caseRelease(data, run, scenario, caseUI()) : unavailableDelivery();
+}
+
+function knowledge() {
+  return caseKnowledge(data, knowledgeResult, {...caseUI(), scope: knowledgeScope(data, knowledgeFilters),
+    pending: knowledgePending, error: knowledgeError});
+}
+
+async function loadKnowledge(filters = knowledgeFilters) {
+  const request = ++knowledgeRequest;
+  knowledgeFilters = knowledgeScope(data, filters);
+  knowledgeResult = null;
+  knowledgeError = "";
+  knowledgePending = !!knowledgeFilters.project;
+  render();
+  if (!knowledgePending) return;
+  try {
+    const result = await api("/api/knowledge?" + knowledgeQueryString(knowledgeFilters));
+    if (request === knowledgeRequest) knowledgeResult = result;
+  } catch (error) {
+    if (request === knowledgeRequest) knowledgeError = error.message;
+  } finally {
+    if (request === knowledgeRequest) {
+      knowledgePending = false;
+      if (currentPage() === "knowledge") render();
+    }
+  }
+}
+
+function employees() {
+  const deliveries = Object.values(data.runs).filter((run) => run.workflow);
+  const roles = ["产品", "业务系统开发", "研发", "测试"];
+  const configured = roles.every((role) => data.agents.some((person) => person.role === role));
+  const configure = btn("配置默认岗位", "configure_employees", {}, "primary", isOwner() && !configured);
+  return heading("AI 员工", entry("employees")[2], configure + link("查看能力中心", "capability")) +
+    (data.agents.length ? `<div class="grid-two">${data.agents.map((person) => {
+      const tasks = deliveries.flatMap((run) => run.workflow.stages.filter((step) =>
+        step.assignee?.name === person.name && step.assignee.role === person.role).map((step) =>
+        `<li><a href="#delivery/${encodeURIComponent(run.key)}">${esc(data.requirements[run.requirement].title)}</a>
+          · v${run.version} · ${badge("flow_" + step.status)}</li>`));
+      return card(person.name, `<div class="rail-item"><h3>Soul</h3><p>${esc(person.soul)}</p></div>
+        <div class="rail-item"><h3>岗位 Skill</h3><p>${esc(person.skill)}</p></div>
+        <div class="rail-item"><h3>岗位任务</h3>
+          ${tasks.length ? `<ul>${tasks.join("")}</ul>` : "<p>暂无接单记录。</p>"}</div>
+        <div class="rail-item"><h3>自主探索</h3><p>按命名空间策略使用交付证据和探索预算。</p></div>`, badge(person.role));
+    }).join("")}</div>` : card("员工目录", empty("当前命名空间暂无 AI 员工。")));
+}
+
+function releaseSkillEvaluation(evaluation) {
+  const {cases} = evaluation;
+  return `<div class="rail-item"><div class="actions"><h3>独立评测</h3>${badge(evaluation.eligible ? "verified" : "rejected")}</div>
+    <p>基线 ${esc(evaluation.baseline_passed)}/${cases.length} · 候选 ${esc(evaluation.candidate_passed)}/${cases.length}</p>
+    ${table(["场景", "基线", "候选", "预期", "候选结果"], cases.map(({title, baseline, candidate, expected}) => [
+      esc(title), esc(releaseDecisions[baseline] ?? baseline), esc(releaseDecisions[candidate] ?? candidate),
+      esc(releaseDecisions[expected] ?? expected), badge(candidate === expected ? "verified" : "failed"),
+    ]))}</div>`;
+}
+
+function releaseSkillVersion(version, evaluation, project, activeVersion, open) {
+  const {id, base_version: base, status, rules, source} = version;
+  const canActivate = isOwner() && ["review", "rolled_back"].includes(status) && evaluation?.eligible && base === activeVersion;
+  return `<details class="details"${open ? " open" : ""}>
+    <summary><span class="mono">${esc(id)}</span> · ${badge(status)}</summary>
+    <div class="rail-item">
+      <p>${base ? `基于 <span class="mono">${esc(base)}</span> · ` : ""}${rules?.length
+        ? `规则 · ${esc(rules.map((rule) => releaseDecisions[rule] ?? rule).join("、"))}` : "默认研判 · 人工核对"}</p>
+      ${source ? `<h3>候选来源</h3><p class="body-text">${esc(releaseEnvironments[source.environment] ?? source.environment)}
+        · <span class="mono">${esc(source.release)}</span> · 提交组 <span class="mono">${esc(source.group)}</span></p>
+        <p class="body-text">${esc(releaseDecisions[source.signal] ?? source.signal)} · ${esc(source.employee)}
+          ${source.at ? `· ${esc(time(source.at))}` : ""}</p>
+        ${source.run ? `<a href="#delivery/${encodeURIComponent(source.run)}">查看来源交付</a>` : ""}` : ""}
+    </div>
+    ${version.artifact_sha256 && evaluation?.suite_sha256 && source?.receipt_sha256 ? `<details class="details">
+      <summary>核对证据摘要</summary><p class="body-text">Skill 制品 · <span class="mono">${esc(version.artifact_sha256)}</span></p>
+      <p class="body-text">固定场景集 · <span class="mono">${esc(evaluation.suite_sha256)}</span></p>
+      <p class="body-text">来源回执 · <span class="mono">${esc(source.receipt_sha256)}</span></p></details>` : ""}
+    ${evaluation ? releaseSkillEvaluation(evaluation) : ""}
+    ${canActivate ? `<div class="rail-item">${btn("批准并启用此版本", "activate_release_skill", {project, version: id}, "primary small")}</div>` : ""}
+  </details>`;
+}
+
+function selectedCapabilityProject(workspace) {
+  const projects = Object.values(workspace.projects);
+  return projects.find(({id}) => id === pathParts()[1]) ??
+    projects.find(({id}) => workspace.release_skills?.[id] || workspace.repair_skills?.[id]) ?? projects[0];
+}
+
+function capabilityProjectSelector(selected) {
+  const projects = Object.values(data.projects);
+  return selected ? `<div class="form"><label>能力项目
+      <select id="release-skill-project">${projects.map(({id, name}) =>
+        `<option value="${esc(id)}"${id === selected.id ? " selected" : ""}>${esc(name)}</option>`).join("")}</select>
+    </label></div>` : "";
+}
+
+function releaseSkillCard(project) {
+  if (!project) return card("发布复盘 Skill", empty("登记项目后可查看发布复盘记录。"));
+  const ledger = data.release_skills?.[project];
+  const activeVersion = ledger?.active_version ?? "baseline";
+  const automatic = ledger?.policy === "automatic";
+  const versions = Object.values(ledger?.versions ?? {}).filter(({id}) => id !== "baseline")
+    .reverse().sort((a, b) => (b.created_at ?? b.source?.at ?? "").localeCompare(a.created_at ?? a.source?.at ?? ""));
+  const replay = ledger?.last_replay;
+  const replayEnvironments = replay?.environment === "test" ? data.test_environments : data.preproduction_environments;
+  const replayRun = replayEnvironments?.[project]?.releases?.[replay?.release]?.run;
+  const policy = btn(automatic ? "切换为人工审批" : "允许自动启用", "set_release_skill_policy",
+    {project, policy: automatic ? "review" : "automatic"}, "small", isOwner());
+  const rollback = btn("回退 Skill 版本", "rollback_release_skill", {project, version: activeVersion}, "small",
+    isOwner() && activeVersion !== "baseline");
+  return card("发布复盘 Skill", `<div class="rail-item actions"><p>生效版本 · <span class="mono">${esc(activeVersion)}</span></p>
+      ${badge(automatic ? "自动启用" : "人工审批")}${policy}${rollback}</div>
+    ${replay ? `<div class="rail-item"><h3>最近复盘</h3>
+      <p class="body-text">${esc(releaseDecisions[replay.decision] ?? replay.decision)} · Skill <span class="mono">${esc(replay.version)}</span></p>
+      <p class="body-text">${esc(releaseEnvironments[replay.environment] ?? replay.environment)}
+        · <span class="mono">${esc(replay.release)}</span> · 提交组 <span class="mono">${esc(replay.group)}</span>
+        ${replay.at ? `· ${esc(time(replay.at))}` : ""}</p>
+      ${replayRun ? `<a href="#delivery/${encodeURIComponent(replayRun)}">查看复盘交付</a>` : ""}</div>` : ""}
+    ${versions.length ? `<div class="rail-item"><h3>版本与评测</h3>${versions.map((version, index) =>
+      releaseSkillVersion(version, ledger.evaluations?.[version.evaluation], project, activeVersion, index === 0)).join("")}</div>` :
+      empty("可在交付中心复盘已结束的测试或预发布部署。")}`, "", "从测试与预发布的部署回执生成研判建议");
+}
+
+function repairSkillRegression(record) {
+  const names = {diagnostic: "诊断修复方案", expected: "期望值修复方案", scoped: "表达式修复方案"};
+  const details = Object.entries(record.details ?? {});
+  return `<div class="rail-item">
+    <div class="actions"><h4>${esc(record.title)}</h4>
+      ${badge(record.passed === false ? record.verdict === "inconclusive" ? "结果未确认" : "未达标" : "通过")}</div>
+    <p>${esc(record.requirement)} · v${esc(record.version)}</p>
+    ${record.reason ? `<p>${esc(repairComparisonReasons[record.reason] ?? repairComparisonVerdicts[record.verdict])}</p>` : ""}
+    ${table(["方案", "结果", "修复轮数", "耗时（秒）"], Object.entries(record.arms ?? {}).map(([name, arm]) =>
+      [esc(names[name] ?? name), esc(repairComparisonOutcomes[arm.outcome] ?? "未记录"), esc(arm.attempts),
+       esc(Number.isFinite(arm.elapsed_ms) ? (arm.elapsed_ms / 1000).toFixed(3) : "—")]))}
+    ${details.length ? `<ul>${details.map(([name, detail]) =>
+      `<li>${esc(names[name] ?? name)} · ${esc(detail)}</li>`).join("")}</ul>` : ""}
+    <a href="#delivery/${encodeURIComponent(record.run)}">查看回归交付</a>
+    <details class="details"><summary>回归证据摘要</summary>
+      <p>失败提交组 · <span class="mono">${esc(record.prior_group)}</span></p>
+      ${record.passed !== false && record.fixed_group ? `<p>通过提交组 · <span class="mono">${esc(record.fixed_group)}</span></p>` : ""}
+      <p>固定检查点 SHA-256 · <span class="mono">${esc(record.checkpoint_sha256)}</span></p>
+      <p>失败回执 SHA-256 · <span class="mono">${esc(record.receipt_sha256)}</span></p>
+      <p>联调脚本 SHA-256 · <span class="mono">${esc(record.contract_sha256)}</span></p>
+      <p>完整对照报告 SHA-256 · <span class="mono">${esc(record.comparison)}</span></p>
+    </details>
+    </div>`;
+}
+
+function repairSkillVersion(version, project, active, open, block) {
+  const {id, source, evaluation, status} = version;
+  const regressions = Object.values(version.regressions ?? {});
+  const attempts = Object.values(version.unsuccessful_regressions ?? {}).reverse();
+  const awaitingRegression = ["expected_field", "scoped_expression"].includes(version.strategy) && !regressions.length;
+  const reviewable = ["review", "rolled_back"].includes(status);
+  const exploration = data.repair_explorations?.[project];
+  const budgetFull = exploration?.enabled && exploration.used_in_window >= exploration.daily_limit;
+  const cases = Object.values(data.repair_skills[project]?.known_cases ?? {});
+  const required = reviewable && !block && evaluation?.eligible && version.base_version === active;
+  const jobs = Object.values(exploration?.jobs ?? {}).reverse();
+  const known = (required || version.known_regressions ? cases : []).map(item => {
+    const result = version.known_regressions?.[item.id];
+    const pending = jobs.find(job => job.known_regression?.candidate === id && job.known_regression?.case === item.id
+      && ["queued", "running"].includes(job.status));
+    const queued = budgetFull ? "等待评测额度" : pending?.trigger === "automatic" ? "已自动排队" : "已排队";
+    const status = pending ? pending.status === "queued" ? queued : "复测中" :
+      !item.available ? "原始回执不可复核" : result ? result.passed ? "复测通过" : "复测未通过" : "待复测";
+    return {item, result, pending, status};
+  });
+  const approve = isOwner() && required && !awaitingRegression
+    && known.every(({item, result, pending}) => item.available && result?.passed && !pending && result.plan.current === active);
+  return `<details class="details"${open ? " open" : ""}>
+    <summary><span class="mono">${esc(id)}</span> · ${badge(status)}</summary>
+    <div class="rail-item"><h3>${esc(repairStrategies[version.strategy] ?? version.strategy)}</h3>
+      <p>基于 <span class="mono">${esc(version.base_version)}</span></p>
+      ${version.guidance?.length ? `<ul>${version.guidance.map((item) => `<li class="body-text">${esc(item)}</li>`).join("")}</ul>` : ""}</div>
+    ${source ? `<div class="rail-item"><h3>验证来源</h3>
+      <p>${esc(source.requirement)} · v${esc(source.version)} · 第 ${esc(source.attempt)} 次修复</p>
+      <p>失败提交组 · <span class="mono">${esc(source.prior_group)}</span></p>
+      <p>通过提交组 · <span class="mono">${esc(source.fixed_group)}</span></p>
+      ${source.run ? `<a href="#delivery/${encodeURIComponent(source.run)}">查看来源交付</a>` : ""}
+      ${source.receipt_sha256 ? `<details class="details"><summary>证据摘要</summary>
+        <p>失败回执 · <span class="mono">${esc(source.receipt_sha256)}</span></p>
+        ${source.verified_sha256 ? `<p>通过回执 · <span class="mono">${esc(source.verified_sha256)}</span></p>` : ""}
+        ${version.artifact_sha256 ? `<p>Skill 制品 · <span class="mono">${esc(version.artifact_sha256)}</span></p>` : ""}</details>` : ""}</div>` : ""}
+    ${evaluation?.checks?.length ? `<div class="rail-item"><h3>评测依据</h3>
+      ${table(["检查", "结果"], evaluation.checks.map(({title, passed}) =>
+        [esc(title), badge(passed ? "verified" : "failed")]))}</div>` : ""}
+    ${awaitingRegression && reviewable ? `<p class="rail-item">等待登记独立回归证据</p>` : ""}
+    ${regressions.length || attempts.length ? `<div class="rail-item"><h3>独立回归</h3>
+      ${[...regressions, ...attempts].map(repairSkillRegression).join("")}</div>` : ""}
+    ${known.length ? `<div class="rail-item"><h3>已知退化复测</h3>
+      ${required && !exploration?.enabled && known.some(({result}) => !result?.passed) ? "<p>开启项目自主评测后，后台会安排尚未尝试的归档复测。</p>" : ""}
+      ${known.map(({item, result, pending, status}) => `<div class="rail-item actions">
+        <a href="#delivery/${encodeURIComponent(item.run)}">${esc(data.runs[item.run]?.requirement ?? item.run)}</a>
+        ${badge(status)}
+        ${result ? `<span class="micro mono" title="完整复测报告 SHA-256">${esc(result.id)}</span>` : ""}
+        ${required && item.available && !result?.passed && !pending && exploration?.enabled && isOwner()
+          ? btn("复跑归档案例", "request_known_skill_regression", {project, version: id, case: item.id}, "small") : ""}
+        </div>`).join("")}</div>` : ""}
+    ${block ? `<div class="rail-item">
+      <p>制品已登记退化，禁止再次启用</p>
+      <p>${esc(repairComparisonReasons[block.reason] ?? "复验发现退化")}</p>
+      <a href="#delivery/${encodeURIComponent(block.run)}">查看退化来源交付</a>
+      <details class="details"><summary>退化证据摘要</summary>
+        <p>复验报告 SHA-256 · <span class="mono">${esc(block.revalidation)}</span></p>
+        ${block.failure_group ? `<p>失败提交组 · <span class="mono">${esc(block.failure_group)}</span></p>` : ""}
+        ${block.receipt_sha256 ? `<p>失败回执 SHA-256 · <span class="mono">${esc(block.receipt_sha256)}</span></p>` : ""}
+      </details>
+    </div>` : ""}
+    ${approve ? `<div class="rail-item">${btn("批准并启用修复 Skill", "approve_repair_skill", {project, version: id}, "primary small")}</div>` : ""}
+    </details>`;
+}
+
+function repairSkillComparison(record, versions, open) {
+  const checkpoint = record.checkpoint ?? {};
+  const conclusion = repairComparisonReasons[record.reason] ?? repairComparisonVerdicts[record.verdict] ?? "结果待确认";
+  const expected = !!record.arms?.expected;
+  const diagnostic = !!record.arms?.diagnostic;
+  const scoped = !!record.arms?.scoped;
+  const labels = scoped ? [["v1", "v1"], ["scoped", "表达式修复方案"]] :
+    expected ? [["diagnostic", "诊断修复方案"], ["expected", "期望值修复方案"]] :
+    diagnostic ? [["v1", "v1"], ["diagnostic", "诊断修复方案"]] : [["baseline", "基线"], ["v1", "v1"]];
+  const title = scoped || expected || diagnostic ? labels.map(([, name]) => name).join(" 与 ") : "";
+  const rows = labels.map(([id, label]) => {
+    const arm = record.arms?.[id] ?? {};
+    return [
+      esc(label), esc(repairComparisonOutcomes[arm.outcome] ?? "未记录"),
+      esc(Number.isInteger(arm.attempts) ? arm.attempts : "—"),
+      esc(Number.isFinite(arm.elapsed_ms) ? (arm.elapsed_ms / 1000).toFixed(3) : "—"),
+    ];
+  });
+  const candidate = record.candidate && versions[record.candidate]?.status === "review" ? record.candidate : null;
+  return `<details class="details"${open ? " open" : ""}>
+    <summary><span>${title ? `${esc(title)} · ` : ""}${esc(conclusion)}</span>${record.created_at ? ` · ${esc(time(record.created_at))}` : ""}</summary>
+    ${table(["Skill", "结果", "修复轮数", "耗时（秒）"], rows)}
+    <p class="micro">单次耗时差只作记录。</p>
+    ${checkpoint.group?.id ? `<p>共同失败组 · <span class="mono">${esc(checkpoint.group.id)}</span></p>` : ""}
+    ${checkpoint.receipt_sha256 ? `<p>失败回执 SHA-256 · <span class="mono">${esc(checkpoint.receipt_sha256)}</span></p>` : ""}
+    ${record.run ? `<p><a href="#delivery/${encodeURIComponent(record.run)}">查看对照来源交付</a></p>` : ""}
+    ${record.blocked_by ? "<p>候选制品已登记退化，本次未生成待审批版本</p>" :
+      candidate ? `<p>待审批版本 · ${esc(candidate)}</p>` : ""}
+    </details>`;
+}
+
+function repairSkillCard(project) {
+  if (!project) return "";
+  const ledger = data.repair_skills?.[project];
+  const active = ledger?.active ?? "baseline";
+  const versions = Object.values(ledger?.versions ?? {}).filter(({id}) => id !== "baseline")
+    .sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""));
+  const comparisons = Object.values(ledger?.comparisons ?? {})
+    .sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""));
+  const history = ledger?.history ?? [];
+  const rollback = btn("回退修复 Skill", "rollback_repair_skill", {project, version: active}, "small", isOwner() && active !== "baseline");
+  return card("联调修复 Skill", `<div class="rail-item actions"><p>生效版本 · <span class="mono">${esc(active)}</span></p>
+      ${badge("人工审批")}${rollback}</div>
+      ${versions.length ? versions.map((version, index) => repairSkillVersion(version, project, active, index === 0,
+        ledger.activation_blocks?.[version.artifact_sha256])).join("") :
+        empty("本机修复通过研发和测试的独立联调后，平台会根据回执生成待审批的更新。")}
+      ${comparisons.length ? `<div class="rail-item"><h3>${comparisons.some((record) => record.arms?.diagnostic || record.arms?.scoped) ? "修复方案对照" : "基线与 v1 对照"}</h3>
+        ${comparisons.map((record, index) => repairSkillComparison(record, ledger.versions ?? {}, index === 0)).join("")}</div>` : ""}
+      ${history.length ? `<details class="details"><summary>版本操作记录</summary>${[...history].reverse().map((row) =>
+        `<div class="rail-item"><p>${[row.event, row.version, row.actor?.name ?? row.actor,
+          row.at && time(row.at)].filter(Boolean).map(esc).join(" · ")}</p></div>`).join("")}</details>` : ""}`,
+    "", "更新经审批后用于新的本机开发任务");
+}
+
+function repairExplorationCard(project) {
+  if (!project) return "";
+  const ledger = data.repair_explorations?.[project];
+  if (!ledger && !isOwner()) return "";
+  const budgetFull = ledger?.enabled && ledger.used_in_window >= ledger.daily_limit;
+  const states = {queued: budgetFull ? "等待评测额度" : "排队中", running: "评测中",
+    completed: "已登记", failed: "执行失败", cancelled: "已取消"};
+  const variants = {v1: "当前 v1", diagnostic: "诊断修复", expected: "期望值修复", scoped: "表达式修复"};
+  const skills = data.repair_skills?.[project];
+  const activation = (skills?.history ?? []).findLastIndex((record) =>
+    record.version === skills.active && ["批准并启用", "回退"].includes(record.event)) + 1;
+  const rows = Object.values(ledger?.jobs ?? {}).reverse().map((job) => {
+    const plan = job.revalidation;
+    const archived = job.known_regression;
+    const evidence = skills?.revalidations?.[job.comparison];
+    const labels = plan ? {previous: `上一批准版本 ${plan.previous_version}`, active: `当前版本 ${plan.active_version}`} :
+      archived ? {current: `当前版本 ${archived.current}`, candidate: `候选版本 ${archived.candidate}`} : variants;
+    const fallbackBlocked = skills?.activation_blocks?.[plan?.previous_sha256];
+    const mayRollback = isOwner() && evidence?.verdict === "regressed" && !evidence.resolved_at
+      && skills?.active === plan?.active_version && activation === plan?.activation && !fallbackBlocked;
+    return `
+    <div class="rail-item"><div class="actions"><h3><a href="#delivery/${encodeURIComponent(job.run)}">${esc(job.requirement)} · v${esc(job.version)}</a></h3>
+      ${badge(states[job.status])}</div>
+      <p>${plan ? "已启用版本复验" : archived ? "已知退化复测" : job.regression_for ? `${esc(job.regression_for)} 独立回归` : "方案对照"}
+        · ${job.order.map((name) => esc(labels[name] ?? name)).join(" / ")}
+        ${job.trigger === "automatic" ? "· 自动安排" : ""}</p>
+      <p class="micro mono">${esc(job.group)}</p>
+      ${job.arms ? table(["方案", "结果", "轮次", "耗时（秒）"], Object.entries(job.arms).map(([name, arm]) => [
+        esc(labels[name] ?? name), esc(repairComparisonOutcomes[arm.outcome]), esc(arm.attempts), esc((arm.elapsed_ms / 1000).toFixed(3)),
+      ])) : ""}
+      ${job.verdict ? `<p>${esc(repairComparisonReasons[job.reason] ?? repairComparisonVerdicts[job.verdict])}</p>` : ""}
+      ${plan && job.verdict === "regressed" ? badge("发现退化") : ""}
+      ${evidence?.resolved_at ? `<p>已依据本次复验回退至 ${esc(plan.previous_version)} · ${esc(time(evidence.resolved_at))}</p>` : ""}
+      ${fallbackBlocked && evidence?.verdict === "regressed" && !evidence.resolved_at
+        && skills?.active === plan.active_version && activation === plan.activation ? "<p>上一版本制品已登记退化，无法回退至该版本</p>" : ""}
+      ${mayRollback ? btn("审查回退", "ui:revalidation_rollback",
+        {project, version: plan.active_version, revalidation: evidence.id}, "small") : ""}
+      ${job.pending_version ? `<p>待审批版本 · ${esc(job.pending_version)}</p>` : ""}
+      ${job.status === "completed" && job.blocked_by ? "<p>候选制品已登记退化，本次未生成待审批版本</p>" : ""}
+      ${job.regression_registered ? "<p>独立回归证据已登记</p>" : ""}
+      ${job.regression_registered === false ? "<p>独立回归未达标，结果已登记</p>" : ""}
+      ${archived && job.status === "completed" ? badge(job.known_passed ? "复测通过" : "复测未通过") : ""}
+      ${job.detail && !job.verdict ? `<p>${esc(job.detail)}</p>` : ""}</div>`;
+  }).join("");
+  return card("联调修复自主评测", `<p>${ledger?.enabled ? `近 24 小时已用 ${esc(ledger.used_in_window ?? 0)} / ${esc(ledger.daily_limit)} 次` : "未启用"}</p>
+      ${rows || empty("符合条件的首份联调失败会进入隔离评测队列。")}`,
+    btn("配置自主评测", "ui:repair_exploration_policy", {project}, "small", isOwner()));
+}
+
+function projectTemplate(project, workspace = data) {
+  return workspace.project_templates?.[project] ?? workspace.template;
+}
+
+function projectTemplateNodes(template) {
+  return template.nodes ?? {integration_review: {
+    id: "integration_review", label: templateNodeLabels.integration_review, kind: "text",
+    latest: template.global, inherited: template.global, effective: template.effective,
+    override: template.override, conflict: template.conflict,
+  }};
+}
+
+function projectTemplateVersions(template) {
+  return (template.versions ?? [{version: template.version}, ...(template.history ?? [])])
+    .slice().sort((a, b) => b.version - a.version);
+}
+
+function projectTemplateCard() {
+  const template = projectTemplate(templateProject);
+  const title = "跨服务需求模板";
+  if (!template) return card(title, empty("当前没有可用模板。"));
+  const projects = Object.values(data.projects);
+  const activeProject = data.projects[template.project];
+  const nodes = projectTemplateNodes(template);
+  const node = nodes[templateNode] ?? nodes.integration_review ?? Object.values(nodes)[0];
+  const versions = projectTemplateVersions(template);
+  const inheritedVersion = template.inherited_version ?? template.version;
+  const referenceArgs = {project: template.project, version: template.version, project_revision: template.project_revision};
+  const nodeArgs = {...referenceArgs, node: node.id};
+  const canEditNode = !!activeProject && (node.id === "test_deploy_policy" ? isOwner() : canEdit());
+  const nodeValue = (value) => esc(node.options?.find((option) => option.value === value)?.label ?? value);
+  const reference = `<div class="rail-item"><div class="actions">
+    ${badge(templateModeLabels[template.mode ?? "following"])}
+    ${btn("更改模板版本", "ui:set_template_reference", referenceArgs, "small", isOwner() && !!activeProject && !!template.versions)}</div>
+    <p>全局最新 v${esc(template.version)} · 项目继承 v${esc(inheritedVersion)}</p>
+    ${template.project_revision != null ? `<p class="micro">项目修订 ${esc(template.project_revision)}</p>` : ""}</div>`;
+  const history = template.project_history ?? [];
+  return card(title, `<div class="form template-selectors">
+    ${projects.length ? `<div><label for="template-project">项目</label><select id="template-project">${projects.map(({id, name}) =>
+        `<option value="${esc(id)}"${id === template.project ? " selected" : ""}>${esc(name)}</option>`).join("")}</select></div>` : ""}
+      <div><label for="template-node">模板节点</label><select id="template-node">${Object.values(nodes).map(({id, label, conflict}) =>
+        `<option value="${esc(id)}"${id === node.id ? " selected" : ""}>${esc(label)}${conflict ? "（有冲突）" : ""}</option>`).join("")}
+      </select></div></div>${reference}
+    <div class="rail-item"><h3>继承值 · v${esc(inheritedVersion)}</h3><p class="body-text">${nodeValue(node.inherited)}</p>
+      ${node.latest != null && node.latest !== node.inherited ? `<p class="micro body-text">全局最新值 · ${nodeValue(node.latest)}</p>` : ""}</div>
+    <div class="rail-item"><div class="actions"><h3>项目生效值</h3>${badge(node.override ? "项目覆盖" : "模板继承")}</div>
+      <p class="body-text">${nodeValue(node.effective)}</p>
+      ${node.override ? `<p class="micro body-text">覆盖基准 · v${esc(node.override.base_version)}
+        ${node.override.base_value != null ? `· ${nodeValue(node.override.base_value)}` : ""}</p>` : ""}
+      ${node.conflict ? '<p class="micro">继承值已变化，项目覆盖仍然生效。</p>' : ""}</div>
+    <div class="actions lead">
+      ${btn("编辑项目覆盖", "ui:template_override", nodeArgs, "small", canEditNode)}
+      ${btn("更新全局节点", "ui:publish_template", nodeArgs, "small", isOwner() && !!activeProject)}
+      ${btn("采用全局值", "resolve_template", {choice: "global", ...nodeArgs}, "small", canEditNode && !!node.override)}
+      ${btn("保留项目值", "resolve_template", {choice: "project", ...nodeArgs}, "small", canEditNode && !!node.conflict)}</div>
+    <details class="details"><summary>全局版本记录</summary>${versions.map((item) =>
+      `<div class="rail-item"><h3>v${esc(item.version)}${item.version === template.version ? " · 最新" : ""}</h3>
+        <p class="micro body-text">${[templateNodeLabels[item.changed_node] ?? item.changed_node, item.published_by, item.at && time(item.at)]
+          .filter(Boolean).map(esc).join(" · ")}</p></div>`).join("")}</details>
+    ${activeProject && template.project_history ? `<details class="details"><summary>项目变更记录</summary>
+      ${history.length ? [...history].reverse().map((item) => `<div class="rail-item"><h3>${esc(item.event)}</h3>
+        <p class="micro body-text">${[item.version != null && `v${item.version}`, templateNodeLabels[item.node] ?? item.node, item.actor,
+          item.at && time(item.at)].filter(Boolean).map(esc).join(" · ")}</p></div>`).join("") : empty("该项目暂无模板变更。")}</details>` : ""}`,
+    Object.values(nodes).some(({conflict}) => conflict) ? badge("template_conflict") : "", "工作空间母版与项目节点覆盖");
+}
+
+function caseSkillCard() {
+  const skill = data.evolution;
+  const evaluation = skill?.evaluation;
+  const run = Object.values(data.runs).find((item) => item.version === 2 && item.kind !== "tracked");
+  const evaluate = btn("执行独立评测", "evaluate_skill", {}, "primary", !!skill && !evaluation && canEdit());
+  const promote = btn("批准并启用", "promote_skill", {}, "primary", !!evaluation?.eligible &&
+    ["review", "rolled_back"].includes(skill.status) && isOwner());
+  const rollback = btn("回退至基线", "rollback_skill", {}, "", skill?.status === "active" && isOwner());
+  const useSkill = btn("运行对账样例", "run_skill", {run: run?.key}, "", !!run && !!evaluation && canEdit());
+  const details = evaluation ? table(["场景", "基线", "候选", "结果"], evaluation.cases.map((item) => [
+    `<strong>${esc(item.title)}</strong><small>${esc(item.suite)}</small>`, esc(item.baseline.join("、") || "无差异"),
+    esc(item.candidate.join("、") || "无差异"), badge(JSON.stringify(item.candidate) === JSON.stringify(item.expected) ? "verified" : "failed"),
+  ])) : "";
+  return card("跨服务状态对账", skill ? `<p>${esc(skill.finding)}</p><p class="lead">${esc(skill.hypothesis)}</p>
+      <p class="micro">${esc(skill.exploration)} · ${esc(skill.employee)} · ${esc(skill.source)} · 启用版本 ${esc(skill.active_version)}</p>
+      ${evaluation ? `<p class="lead">基线 ${evaluation.baseline_passed}/${evaluation.cases.length} · 候选 ${evaluation.candidate_passed}/${evaluation.cases.length}</p>${details}` : ""}
+      ${skill.last_run ? `<p class="lead">最近运行 · ${esc(skill.last_run.mode)} · ${esc(skill.last_run.findings.join("、") || "转人工核对")}</p>` : ""}
+      <div class="actions lead">${evaluate}${promote}${useSkill}${rollback}
+        ${run ? link("查看触发场景 AC-06", `requirements/${encodeURIComponent(run.requirement)}/${run.version}/scenarios/AC-06`, "small") : ""}
+        ${currentPage() === "capability" ? link("查看 Skill 证据", "skill/SK-017", "small") : ""}</div>` :
+      empty("集成验证发现 AC-06 的对账需求后，会自动生成 Skill 候选。"), skill ? badge(skill.status) : badge("等待案例证据"));
+}
+
+function skill() {
+  if (pathParts()[1] !== data.evolution?.id) return heading("能力中心", "Skill 不存在或超出当前范围", link("返回能力中心", "capability"));
+  return heading("SK-017 · 跨服务状态对账", "从 AC-06 运行证据生成，按当前空间策略评测和启用。",
+    link("返回能力中心", "capability")) + caseSkillCard();
+}
+
+function capability() {
+  const selected = selectedCapabilityProject(data);
+  return heading("能力中心", entry("capability")[2], capabilityProjectSelector(selected)) +
+    `<div class="stack">${repairSkillCard(selected?.id)}${repairExplorationCard(selected?.id)}${releaseSkillCard(selected?.id)}
+    ${knowledgeEvolutionIndex(data, selected?.id, {esc, card})}
+    ${prReviewPolicyCard(selected?.id, data, {esc, card, btn, isOwner: isOwner()})}
+    <div class="grid-two">${caseSkillCard()}${projectTemplateCard()}</div></div>`;
+}
+
+function modelSettingsCard() {
+  const rows = data.models.map((model) => {
+    const local = model.destination === "local";
+    const development = model.configured && model.development_allowed !== false;
+    return `<div class="rail-item"><div class="actions"><h3>${esc(model.label)}</h3>
+      ${badge(local ? "本机" : "外部")}${model.id === data.default_development_model ? badge("默认开发模型") : ""}</div>
+      <p class="body-text">${esc(model.name)} · ${model.configured ? "已配置" : "待配置"}</p>
+      ${model.development_allowed !== false ? modelLocation(model) : ""}
+      ${model.development_allowed === false ? '<p class="micro">目的地无法固定，开发调用已禁用。</p>' : ""}
+      ${!local && development ? `<p class="micro">开发前须审批本次外发范围。</p>` : ""}
+      ${btn("测试连接", "model_probe", {model: model.id}, "small", isOwner() && model.configured && model.provider !== "codex")}</div>`;
+  }).join("");
+  return card("模型连接", `<p>真实交付默认使用本地开发模型。外部模型按交付版本单独审批。</p>
+    ${rows || empty("当前工作空间暂无已登记模型。")}`);
+}
+
+function settings() {
+  const projects = Object.values(data.projects);
+  const project = data.projects[policyProject] ?? projects[0];
+  const activePolicy = project ? data.skill_policies?.[project.id] ?? data.auto_promote : data.auto_promote;
+  return heading("平台设置", entry("settings")[2]) + `<div class="stack">
+  ${projectAccessCard(data, accessSelection, caseUI())}<div class="grid-two"><div class="stack">
+    ${maintenanceCard(data, caseUI())}
+    ${modelSettingsCard()}
+  </div><div class="stack">
+    ${card("项目 Skill 启用策略", project ? `<label class="form">业务项目
+      <select id="skill-policy-project">${projects.map((item) => `<option value="${esc(item.id)}"${item.id === project.id ? " selected" : ""}>${esc(item.name)}</option>`).join("")}</select></label>
+      <p class="lead">评测通过时 ${badge(activePolicy ? "自动启用" : "人工审批")}</p>
+      ${btn(activePolicy ? "切换为人工审批" : "允许自动启用", "set_policy",
+        {auto_promote: !activePolicy, project: project.id}, "small", isOwner())}` :
+      empty("登记业务项目后可以配置项目 Skill 启用方式。"))}
+    ${card("本地研发执行", `<p class="lead">真实交付使用已绑定的 Git 仓库和预设测试，交接包保存在当前工作空间。</p>`)}
+  </div></div></div>`;
+}
+
+function render() {
+  if (!data) return;
+  const page = currentPage();
+  const view = {home: dashboard, requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings}[page];
+  const section = parentViews[page] ?? page;
+  const space = data.maintenance?.name ?? data.workspace;
+  app.innerHTML = `<div class="shell"><aside class="sidebar">
+    <a class="brand" href="#home"><span class="mark" aria-hidden="true">AI</span>研发平台</a>
+    <div class="scope"><span class="scope-mark" aria-hidden="true">${esc(space.slice(0, 1))}</span><div><strong>${esc(space)}</strong><small>${esc(data.workspace)}</small></div></div>
+    <div class="nav-group">工作区</div>
+    <nav class="nav" aria-label="工作区">${Object.entries(views).map(([id, [name, symbol]]) =>
+      `<a href="#${id}" class="${id === section ? "active" : ""}" ${id === section ? 'aria-current="page"' : ""}><span class="nav-glyph" aria-hidden="true">${symbol}</span>${name}</a>`).join("")}</nav>
+    <div class="identity"><span class="avatar" aria-hidden="true">${esc(data.actor.name.slice(0, 1))}</span>
+      <div><strong>${esc(data.actor.name)}</strong><small>${esc(data.actor.role)}</small></div></div>
+    </aside><main class="main"><header class="top"><div class="crumb"><span>工作区</span><span aria-hidden="true">/</span><strong>${entry(page)[0]}</strong></div>
+      <div class="actions">${badge("本地研发环境")} ${btn("新建需求", "ui:create", {}, "small", canEdit() && !!Object.keys(data.projects).length)}</div>
+    </header><div class="content">${view()}</div></main></div><dialog class="dialog" aria-labelledby="dialog-title" id="dialog"></dialog>`;
+  app.setAttribute("aria-busy", "false");
+}
+
+function dialog(title, action, body, payload, submit = "保存") {
+  const panel = document.getElementById("dialog");
+  panel.classList.remove("impact-panel");
+  panel.innerHTML = `<div class="inner"><header class="card-head"><h2 id="dialog-title">${esc(title)}</h2></header>
+    <form class="form" data-form="action" data-verb="${esc(action)}" data-payload="${esc(JSON.stringify(payload))}">${body}
+    <div class="actions">${btn("取消", "ui:close")}<button class="btn primary" type="submit">${esc(submit)}</button></div></form></div>`;
+  panel.showModal();
+}
+function evidenceDialog(title, body) {
+  const panel = document.getElementById("dialog");
+  panel.classList.add("impact-panel");
+  panel.innerHTML = `<div class="inner stack"><header class="card-head"><h2 id="dialog-title">${esc(title)}</h2>
+    ${btn("关闭", "ui:close")}</header>${body}</div>`;
+  if (!panel.open) panel.showModal();
+}
+
+function modelScopeFields(run, frozen) {
+  const multi = run.tasks.length > 1;
+  const paths = multi ? frozen?.repositories?.flatMap((entry) => entry.paths.map((path) => `${entry.repo}:${path}`)) : frozen?.paths;
+  const edges = frozen?.repositories?.flatMap((entry) => entry.requires.map((upstream) => `${entry.repo}:${upstream}`));
+  const hint = multi ? "每行填 仓库:文件路径" : "每行一个现有仓库文件";
+  return `<p class="body-text">交付仓库 · ${esc(run.tasks.map((task) => task.repo).join("、"))}</p>
+    <label>授权文件<textarea name="source_paths" maxlength="${multi ? 16000 : 3000}" required placeholder="${hint}">${esc(paths?.join("\n"))}</textarea></label>
+    ${multi ? `<label>仓库依赖<textarea name="dependencies" maxlength="4000" placeholder="每行填 下游仓库:上游仓库">${esc(edges?.join("\n"))}</textarea></label>` : ""}`;
+}
+
+function modelLaunchOptions(run, retry) {
+  if (retry) return {fields: "", payload: {run: run.key}};
+  const project = data.requirements[run.requirement]?.project;
+  const template = data.project_templates?.[project];
+  const policy = template?.nodes?.test_deploy_policy?.effective;
+  const freeze = template?.inherited_version != null && template.project_revision != null
+    ? {template_version: template.inherited_version, template_project_revision: template.project_revision} : null;
+  const deploy = run.tasks.length > 1 ? `<label class="checkbox"><input type="checkbox" name="deploy_to_test"${policy === "manual" ? "" : " checked"}>
+    联调通过后自动部署到测试环境</label>` : "";
+  const remotes = data.remote_git_repositories ?? [];
+  const publish = run.tasks.every((task) => remotes.some((item) => item.repo === task.repo
+    && item.id === task.git_source?.id && item.publication_ready)) ?
+    '<label class="checkbox"><input type="checkbox" name="publish_pull_requests">推送候选分支并创建远程 PR</label>' : "";
+  return {payload: {run: run.key, ...freeze}, fields: deploy + publish + (freeze ? `<p class="micro">启动时冻结模板 v${esc(freeze.template_version)}
+    · 项目修订 ${esc(freeze.template_project_revision)}</p>` : "")};
+}
+
+function modelDialog(name, payload) {
+  const actions = ["ui:model_development", "ui:model_retry", "ui:request_model_approval", "ui:approve_model_approval",
+    "ui:reject_model_approval", "ui:revoke_model_approval", "ui:run_model_approval", "ui:switch_development_model"];
+  if (!actions.includes(name)) return false;
+  const run = data.runs[payload.run];
+  if (!run) return true;
+  const mode = modelDevelopmentAction(run);
+  const frozen = run.workflow?.development;
+  if (name === "ui:switch_development_model") {
+    const checkpoint = developmentCheckpoint(run);
+    if (!isOwner() || !checkpoint) return true;
+    const models = eligibleModels("local").filter((item) => item.transport === "managed-qwen");
+    if (!models.length) return true;
+    dialog("从检查点换模型继续", "switch_development_model",
+      `<p>从 ${esc(checkpoint.next_repository)} 继续。已检查提交会按原 Git SHA 复核，需求版本和文件授权保持固定。</p>
+      <label>接任本机模型<select name="development_model" required><option value="">选择模型</option>
+      ${models.map((model) => `<option value="${esc(model.id)}">${esc(model.label)}</option>`).join("")}</select></label>`,
+      {run: run.key, checkpoint: checkpoint.id}, "继续开发");
+    return true;
+  }
+  if (name === "ui:model_development" || name === "ui:model_retry") {
+    const retry = name === "ui:model_retry";
+    if (!isOwner() || mode !== (retry ? "retry_workflow" : "start_workflow")) return true;
+    const models = eligibleModels("local");
+    const defaultModel = models.find((model) => model.id === data.default_development_model);
+    const selected = models.find((model) => model.id === frozen?.model.id) ?? defaultModel;
+    if (!models.length || (!retry && !defaultModel)) {
+      notify("本地默认模型尚未配置。", true);
+      return true;
+    }
+    const options = models.map((model) => `<option value="${esc(!retry && model === defaultModel ? "default" : model.id)}"${model === selected ? " selected" : ""}>
+      ${esc(model.label)}${model === defaultModel ? "（默认 · 本机）" : "（本机）"}</option>`).join("");
+    const launch = modelLaunchOptions(run, retry);
+    dialog(retry ? "重试模型开发" : "启动模型开发", mode,
+      `<label>开发模型<select name="development_model" required>${selected ? "" : '<option value="">选择本地模型</option>'}${options}</select></label>
+      ${modelScopeFields(run, frozen)}
+      <p>本地模型会收到已确认的需求及所列源码文件。${run.tasks.length > 1 ? "下游仓库还可读取已通过检查且获授权的上游变更。" : ""}本地模型不可用时暂停开发。</p>
+      ${launch.fields}`, launch.payload, retry ? "重试" : "启动");
+    return true;
+  }
+  if (name === "ui:request_model_approval") {
+    const models = eligibleModels("external");
+    if (!mode || !canAuthorizeExternalModel() || !models.length || !repositoryWritePermission(data, data.requirements[run.requirement]?.project,
+      run.tasks.map((task) => task.repo))) return true;
+    dialog("申请外部模型", "request_model_approval", `<label>外部模型<select name="development_model" id="external-model-request" required>
+      ${models.map((model) => `<option value="${esc(model.id)}" data-endpoint="${esc(modelRequestAddress(model.endpoint))}">${esc(model.label)} · ${esc(model.name)}</option>`).join("")}</select></label>
+      <p class="micro" aria-live="polite">请求地址 · <code class="mono" id="external-model-endpoint">${esc(modelRequestAddress(models[0].endpoint))}</code></p>
+      ${modelScopeFields(run, frozen)}<p>${externalModelScope} 提交申请后由另一位工作空间负责人核对，执行前需手动选用审批。</p>`,
+    payload, "提交审批");
+    return true;
+  }
+  const record = run.model_approvals?.find((item) => item.id === payload.approval);
+  if (!record || !isOwner()) return true;
+  const {manifest} = record;
+  if (name === "ui:run_model_approval") {
+    if (!mode || record.status !== "approved" || record.usable === false) return true;
+    const retry = mode === "retry_workflow";
+    const launch = modelLaunchOptions(run, retry);
+    const multi = run.tasks.length > 1;
+    const paths = manifest.repositories.flatMap(({repo, files}) => files.map(({path}) => multi ? `${repo}:${path}` : path));
+    const dependencies = manifest.repositories.flatMap(({repo, requires}) => requires.map((upstream) => `${repo}:${upstream}`));
+    dialog(retry ? "使用此审批重试开发" : "使用此审批启动开发", mode, modelManifest(run, manifest) + launch.fields,
+      {...launch.payload, development_model: manifest.model.id, model_approval: record.id, source_paths: paths.join("\n"),
+        ...(multi ? {dependencies: dependencies.join("\n")} : {})}, retry ? "重试" : "启动");
+    return true;
+  }
+  const revoke = name === "ui:revoke_model_approval";
+  const approve = name === "ui:approve_model_approval";
+  const pending = record.status === "awaiting_approval";
+  if (revoke && !pending && record.status !== "approved") return true;
+  if (!revoke && (!canAuthorizeExternalModel() || !pending || record.requested?.id === data.actor.id || run.status === "superseded" ||
+      (approve && record.usable === false))) return true;
+  const title = revoke ? (pending ? "撤回外部模型申请" : "撤销外部模型授权") : approve ? "批准外部模型" : "驳回外部模型申请";
+  dialog(title, name.slice(3), modelManifest(run, manifest) +
+    '<label>审批说明（可选）<textarea class="compact" name="note" maxlength="500"></textarea></label>',
+  payload, revoke ? "确认撤销" : approve ? "确认批准" : "确认驳回");
+  return true;
+}
+
+function projectPreview(result) {
+  const rows = result.repos.map((repo) => [esc(repo.name), esc(repo.branch), esc(repo.baseline || "待接入"), esc(repo.gaps.join("、"))]);
+  dialog("核对业务基线", "create_project", `<p>${esc(result.name)} · 模板 ${esc(result.template.id)} v${result.template.version}</p>
+    ${table(["仓库", "分支", "固定基线", "证据缺口"], rows)}
+    <details class="details"><summary>查看继承的模板节点</summary>
+    ${result.template.nodes.map((node) => `<p>${esc(node.label)} · ${esc(node.options?.find((item) => item.value === node.inherited)?.label || node.inherited)}</p>`).join("")}</details>`,
+    {name: result.name, mode: result.mode, repos: result.repos.map((repo) => repo.name).join(","),
+      template_version: result.template.version,
+      baseline_commits: Object.fromEntries(result.repos.map((repo) => [repo.name, repo.baseline])),
+      git_sources: Object.fromEntries(result.repos.map((repo) => [repo.name, repo.git_source ?? null]))},
+    result.mode === "new" ? "确认创建" : "确认接入");
+}
+
+const upload = `<label>需求文档<input type="file" name="document" accept=".md,.txt,.docx"></label>
+  <label>需求原文<textarea name="source" maxlength="20000" placeholder="也可以直接粘贴需求原文"></textarea></label>`;
+
+async function action(name, payload, button) {
+  if (busy) return;
+  busy = true;
+  if (button) button.disabled = true;
+  let result;
+  try {
+    ({result} = await api("/api/actions", {action: name, payload}));
+    if (name === "preview_case_context") {
+      evidenceDialog(`模型 ${result.model} · 续跑上下文`,
+        `<p>前序窗口已使用 ${result.used_window}% · 当前输入 ${result.characters}/${result.budget} 字符</p>
+        <p>保留 ${esc(result.included.join("、"))}</p>
+        ${result.excluded.length ? `<p>按需回查 ${esc(result.excluded.join("、"))}</p>` : ""}${pre(result.summary)}`);
+      return;
+    }
+    if (name === "preview_project") {
+      projectPreview(result);
+      return;
+    }
+    if (name === "preview_case") {
+      casePreview = {...result, run: payload.run};
+      render();
+      notify(result.result.passed ? "试跑通过，提交组合已固定" : "试跑未通过");
+      return;
+    }
+    if (name === "create_requirement") {
+      selectedRequirement = result.id;
+      selectedVersion = null;
+      location.hash = "requirements/" + encodeURIComponent(result.id);
+    }
+    if (name === "confirm") selectedVersion = result.number;
+    if (currentPage() === "requirements" && ["demo_revision", "revise"].includes(name)) {
+      const id = name === "demo_revision" ? "REQ-042" : payload.requirement;
+      location.hash = `requirements/${encodeURIComponent(id)}/${result.number}/${name === "demo_revision" ? "versions" : "overview"}`;
+    }
+    if (name === "start_delivery") {
+      selectedRun = result.key;
+      if (result.kind === "tracked" || currentPage() === "requirements") {
+        location.hash = `delivery/${encodeURIComponent(result.key)}${result.kind !== "tracked" && result.version === 2 ? "/AC-03" : ""}`;
+      }
+    }
+    data = await api("/api/workspace");
+    if (name === "replay_release_skill") location.hash = "capability/" + encodeURIComponent(result.project);
+    render();
+    if (result?.access_token) showMaintenanceToken(result, {esc, btn});
+    const success = {sync_git_repository: "已同步 Git 分支并固定提交",
+      record_delivery_feedback: "人工反馈已保存",
+      review_delivery_friction: "摩擦复核已保存",
+      route_delivery_improvement: "研判结果已保存", resolve_delivery_improvement: "改进子任务已处理",
+      set_pr_review_automation: "本机研判策略已保存", retry_pr_review_automation: "评论已重新排队",
+      propose_delivery_knowledge: "知识候选已保存", evaluate_delivery_knowledge: "独立校验已完成",
+      approve_delivery_knowledge: "知识版本已生效", reject_delivery_knowledge: "知识候选已驳回",
+      rollback_delivery_knowledge: "知识版本已回退",
+      set_access_grant: "项目授权已保存", revoke_access_grant: "项目授权已撤销",
+      set_test_approval_policy: "测试发布审批策略已保存", request_test_approval: "测试发布申请已提交",
+      approve_test_approval: "测试发布已批准", reject_test_approval: "测试发布已驳回",
+      request_model_approval: "外部模型审批申请已提交", approve_model_approval: "外部模型已批准",
+      reject_model_approval: "外部模型申请已驳回", revoke_model_approval: "外部模型授权已撤销",
+      approve_repair_skill: "联调修复 Skill 已启用", rollback_repair_skill: "联调修复 Skill 已回退",
+      set_repair_exploration_policy: "自主评测策略已保存", request_known_skill_regression: "已知退化复测已入队"};
+    const obsolete = name === "approve_test_approval" && result?.status === "obsolete";
+    notify(name === "model_probe" ? `连接成功 · ${result.response}` :
+      obsolete ? "提交组已变化，请重新申请测试发布" : success[name] ?? "操作已保存", obsolete);
+  } catch (error) {
+    if (result?.access_token) {
+      showMaintenanceToken(result, {esc, btn});
+      notify("令牌已签发，页面暂时无法刷新", true);
+      return;
+    }
+    if (error.status === 401) {
+      await boot();
+      notify(error.message, true);
+      return;
+    }
+    const refreshOnConflict = ["accept_handoff", "activate_release_skill", "rollback_release_skill",
+      "approve_repair_skill", "rollback_repair_skill",
+      "template_override", "publish_template", "resolve_template", "set_template_reference",
+      "request_test_approval", "approve_test_approval", "reject_test_approval",
+      "request_model_approval", "approve_model_approval", "reject_model_approval", "revoke_model_approval",
+      "deploy", "retry_release", "deploy_test", "request_preproduction", "approve_preproduction", "reject_preproduction",
+      "retry_workflow", "switch_development_model", "review_delivery_friction", "set_pr_review_automation",
+      "retry_pr_review_automation"].includes(name)
+      || name.endsWith("_delivery_knowledge") || name.endsWith("_delivery_improvement")
+      || (name === "start_workflow" && (payload.template_version != null || payload.development_model != null));
+    if ([403, 404].includes(error.status) || refreshOnConflict && error.status === 409) {
+      try {
+        data = await api("/api/workspace");
+        if (currentPage() === "knowledge") await loadKnowledge();
+        else render();
+      } catch {
+        // Keep the existing screen available if refresh also fails.
+      }
+    }
+    notify(error.message, true);
+  } finally {
+    busy = false;
+    if (button) button.disabled = false;
+  }
+}
+
+app.addEventListener("click", async (event) => {
+  const target = event.target.closest("[data-action]");
+  if (!target) return;
+  const name = target.dataset.action;
+  const payload = JSON.parse(target.dataset.payload || "{}");
+  if (!name.startsWith("ui:")) return action(name, payload, target);
+  if (handleMaintenanceDialog(name, payload, data, {esc, btn, dialog, notify})) return;
+  if (accessDialog(name, payload, data, {esc, dialog})) return;
+  if (modelDialog(name, payload)) return;
+  if (name === "ui:record_delivery_feedback") {
+    const trace = data.runs[payload.run]?.trace;
+    if (!trace || !canEdit()) return;
+    const references = trace.events.filter(event => event.kind !== "feedback").map(event => {
+      const label = traceReferenceLabel(event);
+      return `<option value="${esc(event.id)}">${esc(label.slice(0, 100))}</option>`;
+    }).join("");
+    dialog("记录人工反馈", "record_delivery_feedback",
+      `<label>反馈类型<select name="category" required>${Object.entries(traceCategories).map(([key, label]) =>
+        `<option value="${esc(key)}">${esc(label)}</option>`).join("")}</select></label>
+       ${references ? `<label>关联记录<select name="reference"><option value="">不选关联记录</option>${references}</select></label>` : ""}
+       <label>反馈说明<textarea name="note" maxlength="400" required></textarea></label>`,
+      {...payload, submission: crypto.randomUUID()});
+    return;
+  }
+  if (name === "ui:route_delivery_improvement" || name === "ui:resolve_delivery_improvement") {
+    return improvementDialog(name === "ui:route_delivery_improvement", payload, {dialog, esc, run: data.runs[payload.run]});
+  }
+  if (name === "ui:set_pr_review_automation") {
+    return prReviewPolicyDialog(data.pr_review_policies?.[payload.project], payload, {dialog, esc});
+  }
+  if (name.startsWith("ui:") && name.endsWith("_delivery_knowledge")) {
+    return knowledgeEvolutionDialog(name.slice(3), payload, data.runs[payload.run], {esc, dialog});
+  }
+  if (name === "ui:review_delivery_friction") {
+    const board = data.runs[payload.run]?.friction;
+    const row = board?.candidates.find(item => item.id === payload.candidate);
+    if (!row || !canEdit()) return;
+    const confirmed = payload.status === "confirmed";
+    const latest = row.history.at(-1);
+    const references = (data.runs[payload.run].knowledge_evolution?.snapshot ?? []).map(item =>
+      `<option value="${esc(item.id)}"${latest?.knowledge === item.id ? " selected" : ""}>${esc(item.title)} v${esc(item.version)}</option>`).join("");
+    const options = Object.entries(board.classifications).map(([id, label]) =>
+      `<option value="${esc(id)}"${id === latest?.classification ? " selected" : ""}>${esc(label)}</option>`).join("");
+    dialog(confirmed ? "确认摩擦" : "排除摩擦候选", "review_delivery_friction",
+      `${confirmed ? `<label>问题分类<select name="classification" required><option value="">请选择</option>${options}</select></label>` : ""}
+       ${confirmed && references ? `<label>关联复发的知识<select name="knowledge"><option value="">无关联</option>${references}</select></label>` : ""}
+       <label>复核依据<textarea name="reason" maxlength="400" required></textarea></label>`,
+      {...payload, revision: row.revision});
+    return;
+  }
+  if (name === "ui:revalidation_rollback") {
+    const evidence = data.repair_skills?.[payload.project]?.revalidations?.[payload.revalidation];
+    if (!isOwner() || !evidence || evidence.resolved_at) return;
+    dialog("确认 Skill 回退", "rollback_repair_skill",
+      `<p>将 ${esc(evidence.plan.active_version)} 回退到已批准的 ${esc(evidence.plan.previous_version)}。</p>
+       <p>${esc(repairComparisonReasons[evidence.reason] ?? repairComparisonVerdicts[evidence.verdict])}</p>`,
+      payload, "确认回退");
+    return;
+  }
+  if (name === "ui:repair_exploration_policy") {
+    const policy = data.repair_explorations?.[payload.project];
+    dialog("配置自主评测", "set_repair_exploration_policy",
+      `<label>自动评测<select name="enabled">
+        <option value="false"${policy?.enabled ? "" : " selected"}>关闭</option>
+        <option value="true"${policy?.enabled ? " selected" : ""}>启用</option>
+      </select></label>
+      <label>每 24 小时的评测次数上限<input type="number" name="daily_limit" min="1" max="5" value="${esc(policy?.daily_limit ?? 1)}" required></label>
+      <p>实验使用离线本机模型。通过评测的更新进入 Skill 审批。</p>`, payload);
+    return;
+  }
+  if (name === "ui:case_context") return action("preview_case_context", payload, target);
+  if (name === "ui:case_impact") {
+    const req = requirement();
+    const rev = requirementVersion(req, pathParts()[2]);
+    const run = Object.values(data.runs).find((item) => item.requirement === req.id && item.version === rev.number);
+    return evidenceDialog("版本影响 · 仓库、评审与场景", requirementImpact(data, req, rev, run, caseUI()));
+  }
+  if (name === "ui:copy_commit") {
+    try {
+      await navigator.clipboard.writeText(payload.commit);
+    } catch {
+      return notify("无法复制 Git 提交号", true);
+    }
+    return notify("已复制完整 Git 提交号");
+  }
+  if (name === "ui:close") document.getElementById("dialog").close();
+  if (name === "ui:version") { selectedVersion = payload.version; render(); }
+  if (name === "ui:requirement") { selectedRequirement = payload.id; selectedVersion = null; render(); }
+  if (name === "ui:run") { selectedRun = payload.key; render(); }
+  if (name === "ui:open_tracked") { location.hash = "delivery/" + payload.key; render(); }
+  if (name === "ui:close_tracked") { selectedRun = null; location.hash = "delivery"; render(); }
+  if (name === "ui:approve_test_approval" || name === "ui:reject_test_approval") {
+    const approve = name === "ui:approve_test_approval";
+    dialog(approve ? "批准测试发布" : "驳回测试发布", name.slice(3),
+      `<p class="body-text">测试发布申请 · ${esc(payload.approval)}</p>
+      <label>审批说明（可选）<textarea class="compact" name="note" maxlength="500"></textarea></label>`,
+      payload, approve ? "确认批准" : "确认驳回");
+  }
+  if (name === "ui:approve_preproduction" || name === "ui:reject_preproduction") {
+    const approve = name === "ui:approve_preproduction";
+    dialog(approve ? "批准预发布晋级" : "驳回预发布申请", name.slice(3),
+      `<p class="body-text">晋级记录 · ${esc(payload.release)}</p>
+      <label>审批说明（可选）<textarea class="compact" name="note" maxlength="500"></textarea></label>`,
+      payload, approve ? "批准并部署" : "驳回");
+  }
+  if (name === "ui:prepare_handoff") dialog("新建交接包", "prepare_handoff",
+    '<label>接手岗位<select name="target_role"><option>产品</option><option>业务系统开发</option><option>研发</option><option>测试</option><option>发布</option></select></label>' +
+    '<label>下一步<textarea name="next_step" maxlength="500" required></textarea></label>', payload);
+  if (name === "ui:tracked_commit") dialog("登记真实 Git 提交", "tracked_commit",
+    '<label>完整提交标识<input name="commit" pattern="[a-f0-9]{40}" minlength="40" maxlength="40" required></label>',
+    payload);
+  if (name === "ui:project") {
+    const mode = payload.mode === "new" ? "new" : "existing";
+    dialog(mode === "new" ? "从模板创建" : "接入已有业务", "preview_project",
+      `<label>项目名称<input name="name" required maxlength="100"></label>
+        <label>仓库名称<input name="repos" required maxlength="600" placeholder="store-order,stock-service,promotion-service"></label>`,
+      {mode}, "预览基线");
+  }
+  if (name === "ui:create") dialog("新建需求", "create_requirement", `<label>需求标题<input name="title" required maxlength="150"></label>
+    <label>业务项目<select name="project" required>${Object.values(data.projects).map((item) =>
+      `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join("")}</select></label>${upload}`, {});
+  if (name === "ui:revise") dialog("创建需求修订", "revise", upload, payload);
+  if (name === "ui:template_override" || name === "ui:publish_template") {
+    const verb = name.slice(3);
+    const node = projectTemplateNodes(projectTemplate(payload.project))[payload.node];
+    const override = verb === "template_override";
+    const fieldLabel = node.id === "integration_review" ? "联调检查要求" : node.label;
+    const value = override ? node.effective : node.latest ?? node.inherited;
+    const input = node.kind === "choice" ? `<select name="text" required>${node.options.map((option) =>
+      `<option value="${esc(option.value)}"${option.value === value ? " selected" : ""}>${esc(option.label)}</option>`).join("")}</select>`
+      : `<textarea class="compact" name="text" maxlength="500" required>${esc(value)}</textarea>`;
+    dialog(override ? "编辑项目覆盖" : "更新全局节点", verb, `<label>${esc(fieldLabel)}${input}</label>`, payload);
+  }
+  if (name === "ui:set_template_reference") {
+    const template = projectTemplate(payload.project);
+    const pinned = template.mode === "pinned";
+    dialog("更改模板版本", "set_template_reference", `<label>项目模板版本
+      <select name="reference_version"><option value=""${pinned ? "" : " selected"}>跟随最新（当前 v${esc(template.version)}）</option>
+        ${projectTemplateVersions(template).map(({version}) =>
+          `<option value="${esc(version)}"${pinned && version === template.inherited_version ? " selected" : ""}>固定 v${esc(version)}</option>`).join("")}
+      </select></label>`, payload);
+  }
+});
+
+app.addEventListener("submit", async (event) => {
+  const form = event.target;
+  if (!form.matches("[data-form]")) return;
+  event.preventDefault();
+  const fields = new FormData(form);
+  if (form.dataset.form === "knowledge") {
+    await loadKnowledge(Object.fromEntries(fields));
+    return;
+  }
+  if (form.dataset.form === "login") {
+    try {
+      await api("/api/session", {token: fields.get("token")});
+      selectedRequirement = "REQ-042";
+      selectedRun = selectedVersion = templateProject = policyProject = casePreview = null;
+      accessSelection = {};
+      knowledgeFilters = {};
+      knowledgeResult = null;
+      knowledgeRequest++;
+      await boot();
+    }
+    catch (error) { notify(error.message, true); }
+    return;
+  }
+  const stored = JSON.parse(form.dataset.payload || "{}");
+  if (form.dataset.form === "access") return action(form.dataset.verb, grantPayload(stored, fields), form.querySelector("button[type=submit]"));
+  const payload = {...stored, ...Object.fromEntries(fields)};
+  if (form.dataset.verb === "evaluate_delivery_knowledge") {
+    const [requirement, version] = payload.fixture.split(":");
+    delete payload.fixture;
+    Object.assign(payload, {requirement, version: Number(version)});
+  }
+  const deploy = form.querySelector('input[type="checkbox"][name="deploy_to_test"]');
+  if (deploy) payload.deploy_to_test = deploy.checked;
+  const publish = form.querySelector('input[type="checkbox"][name="publish_pull_requests"]');
+  if (publish) payload.publish_pull_requests = publish.checked;
+  if (form.dataset.verb === "set_template_reference") {
+    payload.mode = payload.reference_version ? "pinned" : "following";
+    if (payload.mode === "following") delete payload.reference_version;
+  }
+  if (["set_repair_exploration_policy", "set_pr_review_automation"].includes(form.dataset.verb)) {
+    payload.enabled = payload.enabled === "true";
+    payload.daily_limit = Number(payload.daily_limit);
+  }
+  const file = fields.get("document");
+  delete payload.document;
+  try {
+    if (file?.size) {
+      if (file.size > 1_048_576) throw new Error("请选择 1 MB 以内的文档");
+      payload.filename = file.name;
+      if (file.name.toLowerCase().endsWith(".docx")) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let binary = "";
+        for (let start = 0; start < bytes.length; start += 8192) {
+          binary += String.fromCharCode(...bytes.subarray(start, start + 8192));
+        }
+        payload.docx = btoa(binary);
+      } else {
+        payload.source = await file.text();
+      }
+    }
+    await action(form.dataset.verb, payload, form.querySelector("button[type=submit]"));
+  } catch (error) { notify(error.message, true); }
+});
+
+app.addEventListener("change", (event) => {
+  updateRepositoryAccess(event.target);
+  if (event.target.id === "external-model-request") {
+    document.getElementById("external-model-endpoint").textContent = event.target.selectedOptions[0]?.dataset.endpoint ?? "";
+  }
+  if (event.target.hasAttribute("data-knowledge-scope")) {
+    const filters = Object.fromEntries(new FormData(event.target.form));
+    if (event.target.name === "project") {
+      filters.requirement = "";
+      filters.repo = "";
+    }
+    filters.version = "";
+    filters.compare_version = "";
+    void loadKnowledge(filters);
+  }
+  if (event.target.hasAttribute("data-knowledge-environment")) {
+    const filters = Object.fromEntries(new FormData(event.target.form));
+    filters.compare_version = "";
+    void loadKnowledge(filters);
+  }
+  const accessField = {"access-project": "project", "access-kind": "kind", "access-subject": "subject"}[event.target.id];
+  if (accessField) {
+    accessSelection[accessField] = event.target.value;
+    if (accessField === "kind") accessSelection.subject = null;
+    render();
+    document.getElementById(event.target.id)?.focus();
+  }
+  if (event.target.id === "release-skill-project") {
+    location.hash = "capability/" + encodeURIComponent(event.target.value);
+  }
+  if (event.target.id === "skill-policy-project") {
+    policyProject = event.target.value;
+    render();
+    document.getElementById("skill-policy-project").focus();
+  }
+  if (event.target.id === "template-project") {
+    templateProject = event.target.value;
+    templateNode = "integration_review";
+    render();
+    document.getElementById("template-project").focus();
+  }
+  if (event.target.id === "template-node") {
+    templateNode = event.target.value;
+    render();
+    document.getElementById("template-node").focus();
+  }
+});
+function visibleWorkflowRuns(workspace) {
+  if (currentPage() === "employees") return Object.values(workspace.runs).filter((run) => run.workflow);
+  if (currentPage() === "capability") {
+    const project = selectedCapabilityProject(workspace);
+    return [workspace.projects, project?.id, workspace.release_skills?.[project?.id], workspace.repair_skills?.[project?.id],
+      workspace.repair_explorations?.[project?.id], workspace.pr_review_policies?.[project?.id],
+      Object.values(workspace.runs).filter(run => workspace.requirements[run.requirement]?.project === project?.id)
+        .map(run => run.improvement),
+      projectTemplate(templateProject, workspace)];
+  }
+  const page = currentPage();
+  if (!["delivery", "release", "home"].includes(page)) return [];
+  const key = page === "home" ? null : pathParts()[1];
+  const run = key ? workspace.runs[key] : Object.values(workspace.runs)
+    .filter((item) => item.kind !== "tracked").sort((a, b) => b.version - a.version)[0];
+  if (!run) return [];
+  return run.kind === "tracked"
+    ? [run, run.commit_group ? testEnvironment(workspace, run) : null, preproductionEnvironment(workspace, run)]
+    : [run];
+}
+
+function effectiveScope(workspace) {
+  return [workspace.actor.role, workspace.access?.effective, Object.keys(workspace.projects)];
+}
+
+async function refreshWorkflows() {
+  if (!data || busy || refreshingWorkflow || document.hidden) return;
+  const scoped = data.actor.role !== "owner";
+  if (!scoped && document.querySelector("dialog[open]")) return;
+  const original = data;
+  const route = location.hash;
+  const visible = visibleWorkflowRuns(original);
+  if (!scoped && currentPage() !== "employees" && !visible.length) return;
+  refreshingWorkflow = true;
+  try {
+    const updated = await api("/api/workspace");
+    if (busy || data !== original || location.hash !== route) return;
+    const scopeChanged = scoped && JSON.stringify(effectiveScope(original)) !== JSON.stringify(effectiveScope(updated));
+    if (scopeChanged) {
+      data = updated;
+      casePreview = null;
+      if (currentPage() === "knowledge") await loadKnowledge();
+      else render();
+    } else if (!document.querySelector("dialog[open]") &&
+        JSON.stringify(visible) !== JSON.stringify(visibleWorkflowRuns(updated))) {
+      const expanded = new Set([...document.querySelectorAll("[data-improvement-child][open]")]
+        .map(element => element.dataset.improvementChild));
+      data = updated;
+      render();
+      for (const element of document.querySelectorAll("[data-improvement-child]")) {
+        if (expanded.has(element.dataset.improvementChild)) element.open = true;
+      }
+    }
+  } catch (error) {
+    if (error.status === 401 && !busy && data === original && location.hash === route) await boot();
+  } finally {
+    refreshingWorkflow = false;
+  }
+}
+
+window.addEventListener("hashchange", () => {
+  if (!data) return;
+  if (currentPage() === "knowledge") void loadKnowledge();
+  else render();
+});
+window.setInterval(refreshWorkflows, 1000);
+async function boot() {
+  try {
+    data = await api("/api/workspace");
+    if (currentPage() === "knowledge") await loadKnowledge();
+    else render();
+  } catch (error) {
+    data = null;
+    app.innerHTML = error.status === 401
+      ? `<main class="loading">${card("登录 AI 研发平台", '<form class="form" data-form="login"><label>访问令牌<input type="password" name="token" required></label><button class="btn primary" type="submit">进入工作台</button></form>')}</main>`
+      : `<main class="loading">${empty(error.message)}</main>`;
+    app.setAttribute("aria-busy", "false");
+  }
+}
+boot();

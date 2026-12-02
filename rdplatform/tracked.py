@@ -1,0 +1,585 @@
+"""Read-only Git evidence and operator-authorized verification for real projects."""
+
+import errno
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from time import monotonic
+
+from .checks import isolated_command
+from .coordination import commit_group
+from . import remote_git
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+from . import delivery_knowledge
+from .domain import PlatformError, activity, entity, now, text
+from .git_workspace import GitWorkspace, segment
+
+
+_SHA = re.compile(r"[0-9a-f]{40}\Z")
+
+
+@dataclass(frozen=True)
+class RepoBinding:
+    path: Path
+    test_command: tuple[str, ...]
+    suite: str = "本地验收"
+    protected_paths: tuple[str, ...] = ()
+    remote: remote_git.Remote | None = None
+
+
+@dataclass(frozen=True)
+class IntegrationBinding:
+    repository: str
+    script: str
+    suite: str
+
+
+def default_integrations():
+    return {("store-demo", frozenset(("ai-rd-platform", "ai-rd-acceptance"))): IntegrationBinding(
+        "ai-rd-acceptance", "check_integration.py", "验收回执与独立审计契约",
+    )}
+
+
+def configured_integrations(repos):
+    entries = json.loads(os.environ.get("AI_RD_GIT_INTEGRATIONS_JSON", "[]"))
+    if not isinstance(entries, list) or len(entries) > 100:
+        raise ValueError("远程联调须配置最多 100 个仓库组")
+    results = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"workspace", "repositories", "script_repo", "script", "suite"}:
+            raise ValueError("远程联调配置字段不合法")
+        workspace = segment(entry["workspace"])
+        names = entry["repositories"]
+        if not isinstance(names, list) or not 2 <= len(names) <= 8:
+            raise ValueError("远程联调配置须绑定 2 至 8 个仓库")
+        aliases = frozenset(segment(name) for name in names)
+        source, script, suite = (entry[field] for field in ("script_repo", "script", "suite"))
+        key = workspace, aliases
+        if (key in results or len(aliases) != len(names) or segment(source) not in aliases
+                or any((workspace, name) not in repos for name in aliases)
+                or not isinstance(script, str) or not re.fullmatch(r"[a-zA-Z0-9_./-]{1,180}\.py", script)
+                or any(part in {"", ".", ".."} for part in script.split("/"))
+                or not isinstance(suite, str) or not suite.strip()):
+            raise ValueError("远程联调仓库、固定脚本或验收名称不合法")
+        results[key] = IntegrationBinding(source, script, suite)
+    return results
+
+
+def default_bindings():
+    source = Path(__file__).resolve().parent.parent
+    if not (source / ".git").exists():
+        return {}
+    bindings = {("store-demo", "ai-rd-platform"): RepoBinding(
+        source,
+        (sys.executable, "-B", "-m", "unittest",
+         "tests.test_cases", "tests.test_platform", "tests.test_tracked", "-v"),
+        "业务场景、平台领域和 Git 交付", ("tests/",),
+    )}
+    acceptance = os.environ.get("AI_RD_ACCEPTANCE_REPO")
+    if acceptance:
+        path = Path(acceptance).resolve()
+        if not (path / ".git").exists():
+            raise ValueError("独立验收仓必须是已初始化的本地 Git 仓库")
+        bindings[("store-demo", "ai-rd-acceptance")] = RepoBinding(
+            path, (sys.executable, "-B", "-m", "unittest", "discover", "-v"),
+            "独立验收工具回归", ("tests/", "check_integration.py"),
+        )
+    return bindings
+
+
+class TrackedDelivery:
+    def __init__(self, repos, locks, integrations=None):
+        self.repos = repos
+        self.integrations = integrations if integrations is not None else {}
+        self.locks = locks
+        self.locks.mkdir(mode=0o700, exist_ok=True)
+
+    @contextmanager
+    def validation_slot(self, workspace, key):
+        identifier = sha256(f"{workspace}/{key}".encode()).hexdigest()
+        with (self.locks / identifier).open("a+b") as handle:
+            try:
+                if os.name == "nt":
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                yield None
+            else:
+                # The child keeps the POSIX lock even if the server exits during a test.
+                yield (handle.fileno(),) if os.name != "nt" else ()
+
+    def names(self, workspace):
+        return sorted(name for (scope, name), binding in self.repos.items()
+                      if scope == workspace and (not binding.remote or remote_git.current(binding.path)))
+
+    def remote_repositories(self, workspace):
+        return [{"repo": name, **binding.remote.source(), "commit": remote_git.current(binding.path),
+                 "publication_ready": binding.remote.publication is not None}
+                for (scope, name), binding in sorted(self.repos.items()) if scope == workspace and binding.remote]
+
+    @contextmanager
+    def sync_remote(self, workspace, repo):
+        binding = self.repos.get((workspace, repo))
+        if not binding or not binding.remote:
+            raise PlatformError("没有这个已登记的远程 Git 仓库", 404)
+        with self.validation_slot(workspace, f"git-sync/{repo}") as slot:
+            if slot is None:
+                raise PlatformError("这个仓库正在同步，请稍后重试", 409)
+            with remote_git.fetch(binding.path, binding.remote) as commit:
+                yield binding, commit
+
+    def _repository(self, workspace, repo):
+        binding = self.repos.get((workspace, repo))
+        if binding is None:
+            raise PlatformError("此仓库需要先由管理员登记到本地执行范围")
+        if binding.remote:
+            if not remote_git.current(binding.path):
+                raise PlatformError("请先同步这个远程 Git 仓库", 409)
+            if self._git(binding, "rev-parse", "--is-bare-repository").stdout.strip() != "true":
+                raise PlatformError("远程 Git 镜像必须使用独立裸仓", 409)
+            return binding
+        actual = GitWorkspace.git(binding.path, "rev-parse", "--show-toplevel").stdout.strip()
+        if Path(actual).resolve() != binding.path.resolve():
+            raise PlatformError("配置位置与 Git 仓库根目录不一致")
+        return binding
+
+    @staticmethod
+    def _git(binding, *args, check=True):
+        return GitWorkspace.git(binding.path, *args, check=check)
+
+    def _check_commit(self, binding, value, ceiling):
+        if not isinstance(value, str) or not _SHA.fullmatch(value):
+            raise PlatformError("请提供完整的 Git 提交标识", 400)
+        exists = self._git(binding, "cat-file", "-t", value, check=False)
+        if exists.returncode or exists.stdout.strip() != "commit":
+            raise PlatformError("提交不存在于该仓库")
+        if self._git(binding, "merge-base", "--is-ancestor", value, ceiling, check=False).returncode:
+            raise PlatformError("提交超出了当前分支的历史")
+        return value
+
+    def _head(self, binding):
+        if binding.remote:
+            return remote_git.current(binding.path)
+        return self._git(binding, "rev-parse", "--verify", "HEAD").stdout.strip()
+
+    @staticmethod
+    def require_source(binding, task):
+        source = binding.remote.source() if binding.remote else None
+        if task.get("git_source") != source:
+            raise PlatformError("交付固定的 Git 来源已变化", 409)
+
+    def start(self, state, req, payload):
+        version = req["active"]
+        if version is None or type(payload.get("version")) is not int or payload["version"] != version:
+            raise PlatformError("请使用当前已确认的需求版本启动交付")
+        key = f"{req['id'].lower()}-v{version}"
+        if key in state["runs"]:
+            return state["runs"][key]
+        project = entity(state["projects"], req["project"], "项目")
+        if project["mode"] != "existing":
+            raise PlatformError("只有登记已有业务的项目可以使用本地仓库交付")
+        names = [item["name"] for item in project["repos"]]
+        baselines = payload.get("baselines", {})
+        if not isinstance(baselines, dict) or set(baselines) - set(names):
+            raise PlatformError("基线必须与当前项目的登记仓库匹配", 400)
+        tasks = []
+        for index, project_repo in enumerate(project["repos"], 1):
+            repo = project_repo["name"]
+            binding = self._repository(state["workspace"], repo)
+            self.require_source(binding, project_repo)
+            head = self._head(binding)
+            base = self._check_commit(binding, baselines.get(repo, head), head)
+            tasks.append({"id": f"T-{index:02}", "repo": repo, "base": base, "status": "pending",
+                          "change": None, **({"git_source": binding.remote.source()} if binding.remote else {})})
+        run = {"id": f"D-{req['id'].removeprefix('REQ-')}", "key": key, "kind": "tracked",
+               "requirement": req["id"], "version": version, "status": "tracked_started",
+               "tasks": tasks, "validation": None, "validation_history": [],
+               "evidence_revision": 0, "code_revision": 0, "created": now()}
+        run["knowledge_snapshot"] = delivery_knowledge.freeze(state, run)
+        state["runs"][key] = run
+        activity(state, "真实 Git 交付已启动", f"{req['title']} · v{version} · 基线已固定", key)
+        return run
+
+    @staticmethod
+    def find(state, key, *, current=True):
+        run = entity(state["runs"], key, "交付")
+        if run.get("kind") != "tracked":
+            raise PlatformError("此操作适用于已登记仓库的交付")
+        if current and run["status"] == "superseded":
+            raise PlatformError("该轮交付已归档")
+        return run
+
+    def record(self, state, payload):
+        run = self.find(state, payload.get("run"))
+        repo = text(payload, "repo", 64)
+        task = next((item for item in run["tasks"] if item["repo"] == repo), None)
+        if task is None:
+            raise PlatformError("当前交付未绑定这个仓库", 404)
+        binding = self._repository(state["workspace"], repo)
+        self.require_source(binding, task)
+        tip = self._head(binding)
+        commit = self._check_commit(binding, payload.get("commit"), tip)
+        base = task["base"]
+        if commit == base or self._git(binding, "merge-base", "--is-ancestor", base, commit, check=False).returncode:
+            raise PlatformError("变更必须是在交付基线之后的提交")
+        if task["change"] and task["change"]["commit"] == commit:
+            return run
+        result = self._record_change(state, run, task, binding, commit)
+        if binding.remote:
+            task["change"]["upstream_tip"] = tip
+        return result
+
+    def record_candidates(self, state, run, receipts):
+        by_repo = {receipt["repo"]: receipt for receipt in receipts}
+        if len(by_repo) != len(receipts) or by_repo.keys() != {task["repo"] for task in run["tasks"]}:
+            raise PlatformError("候选回执未覆盖整个仓库组")
+        planned = []
+        for task in run["tasks"]:
+            repo = task["repo"]
+            receipt = by_repo[repo]
+            binding = self._repository(state["workspace"], repo)
+            self.require_source(binding, task)
+            commit, base = receipt["commit"], task["base"]
+            if (receipt["base"] != base or receipt["check"]["returncode"] != 0 or not _SHA.fullmatch(commit)
+                    or self._git(binding, "rev-parse", f"{commit}^").stdout.strip() != base):
+                raise PlatformError("候选提交与冻结基线或检查回执不一致")
+            ref = f"refs/ai-rd/{state['workspace']}/{run['key']}/{commit}"
+            existing = self._git(binding, "rev-parse", "--verify", ref, check=False)
+            if not existing.returncode and existing.stdout.strip() != commit:
+                raise PlatformError("候选 Git 引用已有不同的提交")
+            planned.append((task, binding, commit, ref, bool(existing.returncode)))
+
+        created = []
+        try:
+            for task, binding, commit, ref, new in planned:
+                if new:
+                    self._git(binding, "update-ref", ref, commit, "0" * 40)
+                    created.append((binding, ref, commit))
+                self._record_change(state, run, task, binding, commit)
+                task["change"].update(candidate_ref=ref, review="自动开发候选提交")
+        except Exception:
+            for binding, ref, commit in reversed(created):
+                self._git(binding, "update-ref", "-d", ref, commit, check=False)
+            raise
+        if len(planned) > 1:
+            run["commit_group"] = commit_group(state["workspace"], run["key"], run["tasks"])
+
+    def discard_unpublished(self, workspace, run, publication):
+        recorded = {(task["repo"], task["change"].get("candidate_ref"))
+                    for task in run["tasks"] if task.get("change")}
+        for receipt in publication["repositories"]:
+            repo, commit = receipt["repo"], receipt["commit"]
+            ref = f"refs/ai-rd/{workspace}/{run['key']}/{commit}"
+            binding = self.repos.get((workspace, repo))
+            if (repo, ref) in recorded or not binding:
+                continue
+            marker = "HEAD" if binding.remote else ".git"
+            if not (binding.path / marker).exists():
+                continue
+            existing = self._git(binding, "rev-parse", "--verify", ref, check=False)
+            if not existing.returncode and existing.stdout.strip() == commit:
+                self._git(binding, "update-ref", "--no-deref", "-d", ref, commit)
+
+    def _record_change(self, state, run, task, binding, commit):
+        base, repo = task["base"], task["repo"]
+        files = self._git(binding, "diff", "--no-ext-diff", "--name-only", base, commit).stdout.splitlines()
+        diff = self._git(binding, "diff", "--no-ext-diff", "--no-textconv", "--no-color", base, commit).stdout
+        task["change"] = {"repo": repo, "base": base, "commit": commit, "review": "Git 提交",
+                          "files": files[:100], "file_count": len(files), "diff": diff[:24_000],
+                          "diff_truncated": len(diff) > 24_000}
+        task["status"] = "ready_for_tests"
+        run["status"] = "tracked_ready" if all(task["change"] for task in run["tasks"]) else "tracked_started"
+        run["validation"] = None
+        run.pop("validation_error", None)
+        run["evidence_revision"] = run.get("evidence_revision", 0) + 1
+        run["code_revision"] = run.get("code_revision", 0) + 1
+        activity(state, "已关联真实提交", f"{repo} · {commit[:12]} · {len(files)} 个文件", run["key"])
+        return run
+
+    @staticmethod
+    def _require_current(is_current):
+        if is_current is not None and not is_current():
+            raise PlatformError("需求版本或员工授权已变化，已停止执行仓库检查")
+
+    def verify(self, workspace, run, *, lock_fds=(), is_current=None):
+        bindings = []
+        for task in run["tasks"]:
+            self._require_current(is_current)
+            if not task["change"]:
+                raise PlatformError("请先关联所有仓库的提交")
+            binding = self._repository(workspace, task["repo"])
+            self._require_test_input(binding, task)
+            if not binding.test_command:
+                raise PlatformError("该仓库尚未配置本地测试方案")
+            bindings.append((task, binding))
+        results = []
+        plan = {item["repo"]: item for item in run.get("repositories", [])}
+        commits = {item["repo"]: item["change"]["commit"] for item, _ in bindings}
+        for task, binding in bindings:
+            self._require_current(is_current)
+            commit = task["change"]["commit"]
+            self._require_test_input(binding, task)
+            dependency_names = plan.get(task["repo"], {}).get("requires", [])
+            dependencies = {name: commits[name] for name in dependency_names}
+            code, log, elapsed_ms = self.check_candidate(
+                workspace, task["repo"], commit, dependencies, lock_fds,
+                isolated=bool(binding.remote or task["change"].get("candidate_ref")))
+            self._require_current(is_current)
+            self._require_test_input(binding, task)
+            results.append({"repo": task["repo"], "commit": commit, "returncode": code,
+                            "passed": code == 0, "output": log, "input": "git_archive", "suite": binding.suite,
+                            "at": now(), "elapsed_ms": elapsed_ms, "elapsed_source": "monotonic", "output_sha256": sha256(log.encode('utf-8')).hexdigest(), "output_bytes": len(log.encode('utf-8')), "output_lines": log.count('\n') + (1 if log and not log.endswith('\n') else 0)})
+        return results
+
+    def check_candidate(self, workspace, repo, commit, dependencies, lock_fds, *, isolated=True):
+        binding = self._repository(workspace, repo)
+        if not dependencies:
+            with self.snapshot(binding, commit) as target:
+                return self.check_snapshot(binding, target, lock_fds, isolated=isolated)
+        with self.group_snapshot(workspace, {**dependencies, repo: commit}) as root:
+            return self.check_snapshot(binding, root / repo, lock_fds, isolated=isolated, boundary=root,
+                                       manifest=root / "manifest.json")
+
+    def integration_config(self, workspace, tasks):
+        key = workspace, frozenset(task["repo"] for task in tasks)
+        preset = self.integrations.get(key)
+        if not preset:
+            raise PlatformError("服务器尚未配置此仓库组的跨仓联调脚本", 400)
+        task = next(task for task in tasks if task["repo"] == preset.repository)
+        binding = self._repository(workspace, preset.repository)
+        self.require_source(binding, task)
+        _, source = self.original_file(binding, task["base"], preset.script)
+        return {"repo": preset.repository, "base": task["base"], "script": preset.script,
+                "suite": preset.suite, "sha256": sha256(source).hexdigest()}
+
+    def integrate(self, workspace, run, lock_fds, *, is_current=None):
+        self._require_current(is_current)
+        tasks = run["tasks"]
+        expected = commit_group(workspace, run["key"], tasks)
+        if run.get("commit_group") != expected:
+            raise PlatformError("提交组与当前交付证据不一致")
+        config = self.integration_config(workspace, tasks)
+        if run.get("integration") != config:
+            raise PlatformError("固定联调脚本或预设已变化")
+        binding = self._repository(workspace, config["repo"])
+        _, script = self.original_file(binding, config["base"], config["script"])
+        if sha256(script).hexdigest() != config["sha256"]:
+            raise PlatformError("联调脚本与冻结版本不一致")
+        for task in tasks:
+            self._require_current(is_current)
+            self._require_test_input(self._repository(workspace, task["repo"]), task)
+        repo_commits = {item["repo"]: item["commit"] for item in expected["commits"]}
+        self._require_current(is_current)
+        with self.group_snapshot(workspace, repo_commits, group=expected["id"]) as root:
+            driver = root / "_integration_driver.py"
+            driver.write_bytes(script)
+            command = (sys.executable, "-B", str(driver), str(root / "manifest.json"))
+            check = RepoBinding(root, command, config["suite"])
+            self._require_current(is_current)
+            code, output, elapsed = self.check_snapshot(check, root, lock_fds, isolated=True)
+        for task in tasks:
+            self._require_current(is_current)
+            self._require_test_input(self._repository(workspace, task["repo"]), task)
+        receipt = {"group": expected["id"], "commits": expected["commits"], "suite": config["suite"],
+                "script_sha256": config["sha256"], "passed": code == 0, "returncode": code,
+                "output": output, "elapsed_ms": elapsed, "at": now()}
+        if code != 0:
+            receipt["failure_kind"] = self._integration_failure(code, output, expected["id"])
+        return receipt
+
+    @staticmethod
+    def _integration_failure(code, output, group):
+        if code != 1 or not (lines := output.strip().splitlines()):
+            return "execution"
+        line = lines[-1]
+        if line in {"AssertionError"} or line.startswith("AssertionError:"):
+            return "contract" if any(item.startswith("Traceback (most recent call last):") for item in lines) else "execution"
+        try:
+            result = json.loads(line)
+        except ValueError:
+            return "execution"
+        if (isinstance(result, dict) and result.get("group") == group and result.get("passed") is False
+                and result.get("failure_kind") == "contract" and isinstance(result.get("error"), str)
+                and result["error"].strip()):
+            return "contract"
+        return "execution"
+
+    def _require_test_input(self, binding, task):
+        self.require_source(binding, task)
+        change = task["change"]
+        ref = change.get("candidate_ref")
+        if ref:
+            result = self._git(binding, "rev-parse", "--verify", ref, check=False)
+            if result.returncode or result.stdout.strip() != change["commit"]:
+                raise PlatformError("候选提交的固定 Git 引用已变化")
+        elif binding.remote:
+            tip = change.get("upstream_tip")
+            saved = self._git(binding, "rev-parse", "--verify", remote_git.pin(tip), check=False)
+            if saved.returncode or saved.stdout.strip() != tip:
+                raise PlatformError("远程提交的固定 Git 引用已变化", 409)
+            self._check_commit(binding, change["commit"], tip)
+        else:
+            self._require_clean_commit(binding, change["commit"])
+
+    @contextmanager
+    def snapshot(self, binding, commit):
+        with tempfile.TemporaryDirectory(prefix="rd-git-test-", ignore_cleanup_errors=True) as scratch:
+            root = Path(scratch).resolve()
+            target = root / "source"
+            self._extract(binding, commit, root / "source.zip", target)
+            yield target
+
+    @contextmanager
+    def group_snapshot(self, workspace, commits, *, group=None):
+        with tempfile.TemporaryDirectory(prefix="rd-git-group-", ignore_cleanup_errors=True) as scratch:
+            root = Path(scratch).resolve()
+            target = root / "source"
+            manifest = {"group": group, "repositories": {}}
+            for repo, commit in commits.items():
+                binding = self._repository(workspace, repo)
+                self._extract(binding, commit, root / f"{repo}.zip", target / repo)
+                manifest["repositories"][repo] = {"path": repo, "commit": commit}
+            (target / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            yield target
+
+    def _extract(self, binding, commit, archive_path, target):
+        self._git(binding, "archive", "--format=zip", f"--output={archive_path}", commit)
+        self.unpack(archive_path, target)
+
+    @staticmethod
+    def unpack(archive_path, target):
+        with zipfile.ZipFile(archive_path) as archive:
+            entries = archive.infolist()
+            if len(entries) > 1500 or sum(info.file_size for info in entries) > 32 * 1024 * 1024:
+                raise PlatformError("提交快照超出本地测试范围")
+            for info in entries:
+                path = Path(info.filename)
+                if (path.is_absolute() or "\\" in info.filename or ".." in path.parts
+                        or any(part.casefold() == ".git" for part in path.parts)
+                        or stat.S_ISLNK(info.external_attr >> 16)):
+                    raise PlatformError("提交快照包含受限路径")
+            target.mkdir(parents=True, exist_ok=True)
+            archive.extractall(target)
+            for info in entries:
+                if not info.is_dir() and (info.external_attr >> 16) & 0o111:
+                    extracted = target / info.filename
+                    extracted.chmod(extracted.stat().st_mode | 0o111)
+
+    def check_snapshot(self, binding, target, lock_fds, *, isolated=False, boundary=None, manifest=None, scratch=None):
+        env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "TMPDIR") if key in os.environ}
+        env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
+        command = binding.test_command
+        if manifest:
+            env["AI_RD_REPO_MANIFEST"] = str(manifest)
+        if isolated:
+            boundary = boundary or target
+            scratch = scratch or boundary.parent / "checks"
+            scratch.mkdir(exist_ok=True)
+            git_dir = "/Library/Developer/CommandLineTools/usr/bin"
+            env.update(TMPDIR=str(scratch), HOME=str(scratch), PATH=f"{git_dir}:/usr/bin:/bin:/usr/sbin:/sbin",
+                       GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+            command = isolated_command(command, boundary, scratch)
+        started = monotonic()
+        with tempfile.TemporaryFile() as output:
+            try:
+                with subprocess.Popen(command, cwd=target, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                                      stderr=subprocess.STDOUT, pass_fds=lock_fds,
+                                      start_new_session=isolated) as process:
+                    try:
+                        code = process.wait(timeout=45)
+                    except subprocess.TimeoutExpired:
+                        code = 124
+                        if not isolated:
+                            process.kill()
+                    finally:
+                        if isolated:
+                            try:
+                                os.killpg(process.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+            except OSError:
+                raise PlatformError("仓库预设检查进程无法启动")
+            output.seek(0, os.SEEK_END)
+            output.seek(max(0, output.tell() - 12_000))
+            log = output.read().decode("utf-8", errors="replace")
+        return code, log, round((monotonic() - started) * 1000)
+
+    def original_file(self, binding, base, path, *, maximum=None):
+        entry = self._git(binding, "ls-tree", base, "--", path).stdout
+        fields = entry.split(maxsplit=1)
+        if not fields or fields[0] not in {"100644", "100755"}:
+            raise PlatformError("模型只能改动基线中的普通文件")
+        blob = f"{base}:{path}"
+        if maximum is not None and int(self._git(binding, "cat-file", "-s", blob).stdout) > maximum:
+            raise PlatformError("单仓文件超过模型输入上限", 400)
+        return fields[0], GitWorkspace.git(binding.path, "cat-file", "blob", blob, binary=True).stdout
+
+    def commit_candidate(self, binding, base, root, changed, key):
+        index = root.parent / "candidate.index"
+        GitWorkspace.git(binding.path, "read-tree", base, index=index)
+        for path in changed:
+            mode, _ = self.original_file(binding, base, path)
+            blob = GitWorkspace.git(binding.path, "hash-object", "-w", "--stdin",
+                                    data=(root / path).read_bytes()).stdout.decode().strip()
+            GitWorkspace.git(binding.path, "update-index", "--cacheinfo", mode, blob, path, index=index)
+        tree = GitWorkspace.git(binding.path, "write-tree", index=index).stdout.strip()
+        return self._git(binding, "commit-tree", tree, "-p", base, "-m", f"AI development: {key}").stdout.strip()
+
+    def checked_checkpoint_candidate(self, workspace, key, task, receipt, paths, *, pin=False):
+        binding = self._repository(workspace, task["repo"])
+        self.require_source(binding, task)
+        commit, base = receipt["commit"], task["base"]
+        if (not _SHA.fullmatch(commit) or receipt["base"] != base or receipt["check"]["returncode"] != 0
+                or self._git(binding, "rev-list", "--parents", "-n", "1", commit).stdout.split() != [commit, base]):
+            raise PlatformError("模型接棒的候选提交与原基线或检查回执不一致", 409)
+        changed = self._git(binding, "diff", "--no-ext-diff", "--no-renames", "--name-only", base, commit).stdout.splitlines()
+        if not changed or set(changed) != set(receipt["files"]) or set(changed) - set(paths):
+            raise PlatformError("模型接棒的候选提交超出原文件范围", 409)
+        ref = f"refs/ai-rd-checkpoints/{workspace}/{key}/{commit}"
+        if pin:
+            self._git(binding, "update-ref", "--no-deref", ref, commit)
+        if self._git(binding, "rev-parse", "--verify", ref, check=False).stdout.strip() != commit:
+            raise PlatformError("模型接棒的固定候选已变化", 409)
+        return binding
+
+    def _require_clean_commit(self, binding, commit):
+        if self._head(binding) != commit:
+            raise PlatformError("工作区 HEAD 与待验收提交不一致")
+        if self._git(binding, "status", "--porcelain", "--untracked-files=normal").stdout.strip():
+            raise PlatformError("工作区存在未提交变更，请先提交再验收")
+
+    def finish(self, state, run, results, *, actor=None, integration=None):
+        run["validation"] = results
+        run.pop("validation_error", None)
+        run["evidence_revision"] = run.get("evidence_revision", 0) + 1
+        run["validation_history"] = [*run["validation_history"][-9:], results]
+        if integration is not None:
+            run["integration_validation"] = integration
+            run["integration_history"] = [*run.get("integration_history", [])[-9:], integration]
+        joint_passed = not run.get("commit_group") or (integration is not None and integration["passed"])
+        passed = all(result["passed"] for result in results) and joint_passed
+        run["status"] = "tracked_verified" if passed else "tracked_failed"
+        for task, result in zip(run["tasks"], results, strict=True):
+            task["status"] = "verified" if result["passed"] else "failed"
+        activity(state, "真实工程验收通过" if passed else "真实工程验收失败",
+                 f"{sum(result['passed'] for result in results)}/{len(results)} 个仓库测试通过", run["key"], actor=actor)
+        return run

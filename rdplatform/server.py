@@ -1,0 +1,319 @@
+import argparse
+import hashlib
+import json
+import logging
+import os
+import secrets
+import threading
+import time
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
+
+from . import improvement_events, knowledge, maintenance
+from .domain import Actor, PlatformError
+from .git_workspace import segment
+from .platform import Platform
+
+
+WEB = Path(__file__).resolve().parent.parent / "web"
+STATIC = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/case-delivery.css": ("case-delivery.css", "text/css; charset=utf-8"),
+    "/case-delivery.js": ("case-delivery.js", "text/javascript; charset=utf-8"),
+    "/case-requirement.js": ("case-requirement.js", "text/javascript; charset=utf-8"),
+    "/case-knowledge.js": ("case-knowledge.js", "text/javascript; charset=utf-8"),
+    "/knowledge-evolution.js": ("knowledge-evolution.js", "text/javascript; charset=utf-8"),
+    "/improvement-events.js": ("improvement-events.js", "text/javascript; charset=utf-8"),
+    "/maintenance.js": ("maintenance.js", "text/javascript; charset=utf-8"),
+    "/access.js": ("access.js", "text/javascript; charset=utf-8"),
+}
+DEMO = Actor("本地演示管理员", "store-demo", "owner")
+LOGGER = logging.getLogger(__name__)
+
+
+def _digest(token):
+    return hashlib.sha256(token.encode()).digest()
+
+
+def build_server(platform, port, actors, demo_token=None):
+    event_sources = improvement_events.configured_sources()
+    auth = {_digest(token): actor for token, actor in actors.items()}
+    maintenance.register_bootstrap(platform.store, actors)
+    sessions = {}
+    lock = threading.Lock()
+
+    def issue(actor):
+        token = secrets.token_urlsafe(36)
+        current = time.monotonic()
+        with lock:
+            for key in [key for key, (_, expires) in sessions.items() if expires <= current]:
+                sessions.pop(key)
+            if len(sessions) >= 512:
+                sessions.pop(next(iter(sessions)))
+            sessions[_digest(token)] = actor, current + 8 * 60 * 60
+        return token
+
+    def known_session(token):
+        with lock:
+            value = sessions.get(_digest(token))
+            return value[0] if value and value[1] > time.monotonic() else None
+
+    def authenticate(token):
+        if not isinstance(token, str) or not token or len(token) > 512:
+            return None
+        if configured := auth.get(_digest(token)):
+            return maintenance.resolve_actor(platform.store, configured)
+        return maintenance.lookup_actor(platform.store, token)
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.settimeout(15)
+            super().setup()
+
+        def log_message(self, format, *args):
+            LOGGER.debug("%s - %s", self.address_string(), format % args)
+
+        def _check_host(self):
+            address = self.headers.get("Host", "")
+            allowed = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
+            if self.server.server_port == 80:
+                allowed.update({"127.0.0.1", "localhost"})
+            if address not in allowed:
+                raise PlatformError("本地服务仅接受回环域名", 403)
+
+        def _session(self):
+            current = self.headers.get("Authorization", "")
+            if current.startswith("Bearer "):
+                actor = authenticate(current[7:])
+            else:
+                if self.command == "POST":
+                    self._same_origin()
+                actor = known_session(self._cookie_token())
+                if actor:
+                    actor = maintenance.resolve_actor(platform.store, actor)
+            if not actor:
+                raise PlatformError("需要有效会话", 401)
+            return actor
+
+        def _same_origin(self):
+            if self.headers.get("Origin") != "http://" + self.headers["Host"]:
+                raise PlatformError("浏览器写入须来自工作台", 403)
+
+        def _cookie_name(self):
+            return f"rd_session_{self.server.server_port}"
+
+        def _cookie_token(self):
+            cookie = SimpleCookie()
+            try:
+                cookie.load(self.headers.get("Cookie", ""))
+            except CookieError:
+                return ""
+            name = self._cookie_name()
+            return cookie[name].value if name in cookie else ""
+
+        def _send(self, status, content, mime, token=None, *, attachment=False):
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+            if attachment:
+                self.send_header("Content-Disposition", 'attachment; filename="business-knowledge.html"')
+            if token:
+                name = self._cookie_name()
+                cookie = SimpleCookie({name: token})
+                attributes = cookie[name]
+                attributes["max-age"] = 8 * 60 * 60
+                attributes["httponly"] = True
+                attributes["samesite"] = "Strict"
+                attributes["path"] = "/"
+                self.send_header("Set-Cookie", attributes.OutputString())
+            self.end_headers()
+            self.wfile.write(content)
+
+        def _json(self, status, value, token=None):
+            self._send(status, json.dumps(value, ensure_ascii=False).encode(),
+                       "application/json; charset=utf-8", token)
+
+        def _read_body(self):
+            if self.headers.get_content_type() != "application/json":
+                raise PlatformError("需要 application/json", 415)
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+            except ValueError as error:
+                raise PlatformError("请求长度格式无效", 400) from error
+            if not 1 <= size <= 1_450_000:
+                raise PlatformError("请求体为空或超出大小限制", 413)
+            return self.rfile.read(size)
+
+        @staticmethod
+        def _read_json_body(body):
+            try:
+                value = json.loads(body)
+            except (UnicodeError, ValueError) as error:
+                raise PlatformError("JSON 请求不合法", 400) from error
+            if not isinstance(value, dict):
+                raise PlatformError("JSON 请求须为对象", 400)
+            return value
+
+        def _read_json(self):
+            return self._read_json_body(self._read_body())
+
+        def do_GET(self):
+            try:
+                self._check_host()
+                location = urlsplit(self.path)
+                path = location.path
+                if path == "/api/workspace":
+                    self._json(200, platform.view(self._session()))
+                elif path in {"/api/knowledge", "/api/knowledge/export"}:
+                    actor = self._session()
+                    try:
+                        pairs = parse_qsl(location.query, keep_blank_values=True, max_num_fields=10)
+                    except ValueError as error:
+                        raise PlatformError("查询范围格式不合法", 400) from error
+                    params = dict(pairs)
+                    if len(params) != len(pairs):
+                        raise PlatformError("查询范围含重复字段", 400)
+                    if path.endswith("/export"):
+                        content = knowledge.export_html(platform, actor, params, origin="http://" + self.headers["Host"])
+                        self._send(200, content.encode(), "text/html; charset=utf-8", attachment=True)
+                    else:
+                        self._json(200, knowledge.query(platform, actor, params))
+                elif path in STATIC:
+                    filename, mime = STATIC[path]
+                    token = None
+                    if path == "/" and demo_token and not known_session(self._cookie_token()):
+                        demo = authenticate(demo_token)
+                        if demo:
+                            token = issue(demo)
+                    self._send(200, (WEB / filename).read_bytes(), mime, token)
+                elif path == "/health":
+                    self._json(200, {"status": "ok", "execution": "local_scenario"})
+                else:
+                    raise PlatformError("找不到页面", 404)
+            except PlatformError as error:
+                self._json(error.status, {"error": str(error)})
+            except Exception:
+                LOGGER.exception("Request failed")
+                self._json(500, {"error": "操作未能完成，请查看本地服务日志"})
+
+        def do_POST(self):
+            try:
+                self._check_host()
+                path = urlsplit(self.path).path
+                if path == "/api/session":
+                    self._same_origin()
+                    token = self._read_json().get("token")
+                    actor = authenticate(token)
+                    if not actor:
+                        raise PlatformError("会话令牌无效", 401)
+                    self._json(200, {"status": "ok"}, issue(actor))
+                elif path == "/api/actions":
+                    actor = self._session()
+                    body = self._read_json()
+                    result = platform.apply(actor, body.get("action"), body.get("payload", {}))
+                    self._json(200, {"result": result})
+                elif path.startswith("/api/improvement/webhooks/"):
+                    scope = event_sources.get(path.removeprefix("/api/improvement/webhooks/"))
+                    if not scope:
+                        raise PlatformError("找不到接口", 404)
+                    raw = self._read_body()
+                    improvement_events.authenticate(scope, raw, self.headers.get("X-Hub-Signature-256"))
+                    result = platform.receive_improvement_event(
+                        scope, self.headers.get("X-GitHub-Event"), self._read_json_body(raw))
+                    self._json(202, {"status": result})
+                else:
+                    raise PlatformError("找不到接口", 404)
+            except PlatformError as error:
+                self._json(error.status, {"error": str(error)})
+            except Exception:
+                LOGGER.exception("Request failed")
+                self._json(500, {"error": "操作未能完成，请查看本地服务日志"})
+
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+def _configured_actors():
+    entries = json.loads(os.environ.get("AI_RD_USERS_JSON", "[]"))
+    if not isinstance(entries, list):
+        raise ValueError("AI_RD_USERS_JSON 需要 JSON 数组")
+    actors = {}
+    identities = set()
+    for entry in entries:
+        token_env = entry["token_env"]
+        token = os.environ.get(token_env, "")
+        if not token or token in actors or entry["role"] not in {"owner", "editor", "viewer"}:
+            raise ValueError("用户令牌缺失、重复或角色无效")
+        name = entry["name"]
+        principal = entry.get("id", "user-" + hashlib.sha256(token_env.encode()).hexdigest()[:20])
+        if not all(isinstance(item, str) and item.strip() and len(item) <= 120 for item in (name, principal)):
+            raise ValueError("用户名称和身份标识须为非空文本")
+        actor = Actor(name.strip(), segment(entry["workspace"]), entry["role"], principal.strip())
+        key = actor.workspace, actor.identity
+        if key in identities:
+            raise ValueError("同一工作空间的用户身份标识需要唯一")
+        identities.add(key)
+        actors[token] = actor
+    return actors
+
+
+def main():
+    parser = argparse.ArgumentParser(description="AI 研发平台本地工作台")
+    parser.add_argument("--port", type=int, default=8789)
+    parser.add_argument("--data-dir", type=Path, default=Path(".data"))
+    parser.add_argument("--no-demo-login", action="store_true")
+    parser.add_argument("--scenario", action="store_true", help="运行门店订单验收案例并退出")
+    args = parser.parse_args()
+    platform = Platform(args.data_dir)
+    if args.scenario:
+        data = platform.start_scenario(DEMO)
+        run, skill = data["runs"]["req-042-v2"], data["evolution"]
+        print(json.dumps({"delivery": run["status"], "models": [i["model"] for i in run["model_history"]],
+                          "acceptance": sum(test["passed"] for test in run["tests"]),
+                          "release": run["release"]["status"], "flag_open": run["release"]["flag_open"],
+                          "skill": skill["status"], "eval": skill["evaluation"]["candidate_passed"]},
+                         ensure_ascii=False))
+        return
+    actors = _configured_actors()
+    token = secrets.token_urlsafe(36) if not args.no_demo_login and not actors else None
+    if token:
+        actors[token] = DEMO
+    with build_server(platform, args.port, actors, token) as server:
+        stopped = threading.Event()
+        worker = threading.Thread(target=platform.dispatch.serve, args=(stopped,), daemon=True)
+        deployment_worker = threading.Thread(target=platform.test_deployments.serve, args=(stopped,), daemon=True)
+        worker.start()
+        deployment_worker.start()
+        preproduction_worker = threading.Thread(target=platform.preproduction.serve, args=(stopped,), daemon=True)
+        preproduction_worker.start()
+        evolution_worker = threading.Thread(target=platform.release_evolution.serve, args=(stopped,), daemon=True)
+        evolution_worker.start()
+        repair_worker = threading.Thread(target=platform.repair_exploration.serve, args=(stopped,), daemon=True)
+        repair_worker.start()
+        review_worker = threading.Thread(target=platform.pr_review_automation.serve, args=(stopped,), daemon=True)
+        review_worker.start()
+        print(f"Local: http://127.0.0.1:{server.server_port}/", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stopped.set()
+            worker.join(timeout=1)
+            deployment_worker.join(timeout=1)
+            preproduction_worker.join(timeout=1)
+            evolution_worker.join(timeout=1)
+            repair_worker.join(timeout=1)
+            review_worker.join(timeout=1)
+
+
+if __name__ == "__main__":
+    main()

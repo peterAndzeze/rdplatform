@@ -1,0 +1,944 @@
+"""Project-scoped dispatch for the local Git delivery workflow."""
+
+import logging
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
+from subprocess import SubprocessError
+from threading import Event, Thread
+from time import time
+from uuid import uuid4
+
+from . import access, delivery_trace, handoff, improvement_events, model_approvals, remote_pr, repair_exploration, repair_skills
+from .development import model_descriptor
+from .domain import Actor, DEFAULT_EMPLOYEES, PlatformError, activity, now
+from .models import is_local
+
+LOGGER = logging.getLogger(__name__)
+LEASE_SECONDS = 15
+CI_RECHECK_SECONDS = 5
+STAGES = (
+    ("product", "产品", "冻结本轮需求版本和验收范围"),
+    ("development", "业务系统开发", "接手研发任务，等待绑定仓库的实际提交"),
+    ("review", "研发", "核对已登记提交的仓库和变更范围"),
+    ("test", "测试", "从固定提交的独立快照运行仓库预设测试"),
+)
+
+
+def configure_employees(state, actor):
+    roles = {employee["role"] for employee in state["agents"]}
+    added = [dict(employee) for employee in DEFAULT_EMPLOYEES if employee["role"] not in roles]
+    state["agents"].extend(added)
+    if added:
+        activity(state, "岗位小队已配置", "、".join(employee["role"] for employee in added), actor=actor)
+    return state["agents"]
+
+
+def _stages(definition):
+    return [{**step, "status": "queued"} for step in definition]
+
+
+def start(run, state, actor, development=None, *, test_deploy=False, template=None, repair_authority=None):
+    if run.get("workflow"):
+        return public(run["workflow"])
+    definition = [{"id": key, "role": role, "title": title} for key, role, title in STAGES]
+    workflow = {"id": "WF-" + uuid4().hex, "version": 1, "round": 1, "status": "active",
+                "definition": definition, "stages": _stages(definition), "history": [], "code_revision": None,
+                "started_by": actor.identity, "started_at": now()}
+    if template:
+        workflow["template"] = template
+    if development:
+        workflow["development"] = development
+        if development.get("remote_pr"):
+            workflow["remote_authority"] = repair_authority
+        if repair_authority and development.get("repositories") and development["model"].get("transport") == "managed-qwen":
+            workflow.update(repair_authority=repair_authority, repairs=[],
+                            repair_skill=repair_skills.snapshot(state, access.project_for_run(state, run)))
+    if test_deploy:
+        workflow["deploy_to_test"] = True
+    run["workflow"] = workflow
+    _reset_validation(run)
+    activity(state, "原生岗位接力已启用", f"{run['id']} · 需求 v{run['version']}", run["key"], actor=actor)
+    delivery_trace.operation(state, run, actor, "start_workflow")
+    return public(workflow)
+
+
+def retry(run, state, actor, development=None, *, checkpoint=None):
+    workflow = run.get("workflow")
+    if not workflow or workflow["status"] != "blocked":
+        raise PlatformError("请在自动接力阻塞时重试")
+    step = next(stage for stage in workflow["stages"] if stage["status"] == "failed")
+    if repairs := workflow.get("repairs"):
+        repair = repairs[-1]
+        if development or not repair.get("retryable"):
+            raise PlatformError("联调修复必须沿用仍有效的模型和文件授权", 403)
+        repair.update(status="queued" if step["id"] == "development" else "rechecking", retryable=False)
+        repair.pop("error", None)
+        repair.pop("completed_at", None)
+    if step["id"] == "test":
+        _reset_validation(run)
+    else:
+        attempt = {"detail": step["detail"], "ended_at": step.get("completed_at"),
+                   "receipt": step.pop("receipt", None)}
+        if step["id"] == "development":
+            attempt["configuration"] = workflow["development"]
+            if development:
+                if step.get("publication"):
+                    raise PlatformError("已有通过检查的固定候选，须按同一组提交恢复登记")
+                workflow["development"] = development
+        else:
+            _reset_validation(run)
+            run.pop("integration_review", None)
+        step.setdefault("attempts", []).append(attempt)
+    step.pop("completed_at", None)
+    step.pop("model_checkpoint", None)
+    step.pop("resume_model_checkpoint", None)
+    step.update(status="waiting_retry", detail="已请求岗位重试")
+    workflow["status"] = "active"
+    activity(state, "岗位重试已排队", f"{run['id']} · {step['role']}", run["key"], actor=actor)
+    delivery_trace.operation(state, run, actor, "switch_model" if checkpoint else "retry_workflow",
+                             stage=step["id"], checkpoint=checkpoint)
+    return public(workflow)
+
+
+def switch_model(db, state, run, actor, payload, development):
+    flow = run.get("workflow") or {}
+    step = next((row for row in flow.get("stages", ()) if row["id"] == "development"), {})
+    checkpoint = step.get("model_checkpoint")
+    if (flow.get("status") != "blocked" or step.get("status") != "failed" or step.get("publication")
+            or not checkpoint or checkpoint["id"] != payload.get("checkpoint") or flow.get("repairs")):
+        raise PlatformError("该模型检查点不可继续，请刷新交付记录", 409)
+    if payload.keys() - {"run", "checkpoint", "development_model"}:
+        raise PlatformError("接棒必须沿用已冻结的仓库、文件及发布范围", 400)
+    if not checkpoint_authorized(db, state, run, step) or not remote_authorized(db, state, run):
+        raise PlatformError("原开发授权已变化，不能从旧检查点继续", 403)
+    identifier = payload.get("development_model")
+    model = development.models.get(identifier) if isinstance(identifier, str) else None
+    if (not is_local(model) or model.get("runtime") != "managed-qwen"
+            or state["workspace"] not in model["workspaces"]):
+        raise PlatformError("请选择当前空间授权的受管本机模型", 403)
+    previous = flow["development"]
+    configuration = {**previous, "model": model_descriptor(model)}
+    development.check_current_scope(state["workspace"], run["tasks"], configuration)
+    if previous.get("remote_pr") and previous["remote_pr"] != remote_pr.plan(development.tracked, state["workspace"], run["tasks"]):
+        raise PlatformError("远程 PR 或 CI 冻结配置已变化", 409)
+    model_approvals.require(db, state, run, configuration, development.models)
+    retry(run, state, actor, configuration, checkpoint=checkpoint["id"])
+    step["model_checkpoint"] = {**checkpoint, "continuation_authority": access.subject(
+        db, state, actor, access.project_for_run(state, run))}
+    step["resume_model_checkpoint"] = True
+    step.setdefault("model_handoffs", []).append({"checkpoint": checkpoint["id"], "at": now(),
+        "from_model": previous["model"], "to_model": configuration["model"], "actor": actor.identity,
+        "retained": checkpoint["retained"], "next_repository": checkpoint["next_repository"]})
+    activity(state, "开发模型接棒已排队", f"{previous['model']['label']} → {model['label']}", run["key"], actor=actor)
+    return public(flow)
+
+
+def _reset_validation(run):
+    run.pop("integration_validation", None)
+    if run["validation"] is not None or "validation_error" in run:
+        run["validation"] = None
+        run.pop("validation_error", None)
+        run["evidence_revision"] = run.get("evidence_revision", 0) + 1
+        run["status"] = "tracked_ready"
+        for task in run["tasks"]:
+            task["status"] = "ready_for_tests"
+
+
+def public(workflow):
+    def without_leases(stages):
+        public_stages = []
+        for step in stages:
+            row = {key: value for key, value in step.items()
+                   if key not in {"lease", "publication", "model_checkpoint", "resume_model_checkpoint"}}
+            if step.get("publication"):
+                row["publication_pending"] = True
+            if checkpoint := step.get("model_checkpoint"):
+                row["model_checkpoint"] = {key: checkpoint[key] for key in ("id", "retained", "next_repository", "created_at")}
+            public_stages.append(row)
+        return public_stages
+
+    result = {key: value for key, value in workflow.items()
+              if key not in {"repair_authority", "remote_authority", "remote_employee", "repairs"}}
+    if "repairs" in workflow:
+        result["repairs"] = [{key: value for key, value in row.items() if key != "authorization"}
+                             for row in workflow["repairs"]]
+    return {**result, "stages": without_leases(workflow["stages"]),
+            "history": [{**old, "stages": without_leases(old["stages"])} for old in workflow["history"]]}
+
+
+def archive(run):
+    if run.get("workflow"):
+        workflow = run["workflow"]
+        workflow["status"] = "superseded"
+        if repair := _active_repair(workflow):
+            repair.update(status="failed", retryable=False, error="原需求版本已归档", completed_at=now())
+        for step in workflow["stages"]:
+            if step["status"] != "completed":
+                step.pop("lease", None)
+                step["status"] = "superseded"
+
+
+def _new_round(workflow):
+    stages = workflow["stages"]
+    for step in stages:
+        if step.pop("lease", None):
+            step["status"] = "superseded"
+    outcome = "superseded" if workflow["status"] == "active" else workflow["status"]
+    workflow["history"].append({"round": workflow["round"], "status": outcome, "stages": stages})
+    workflow.update(round=workflow["round"] + 1, status="active", stages=_stages(workflow["definition"]), code_revision=None)
+    workflow["stages"][0] = deepcopy(stages[0])
+
+
+def _active_repair(flow):
+    repairs = flow.get("repairs", [])
+    if repairs and repairs[-1]["status"] in {"queued", "developing", "rechecking"}:
+        return repairs[-1]
+
+
+def _repair_authorized(db, state, run, repair):
+    project = access.project_for_run(state, run)
+    repos = access.repositories(run)
+    expected = repair.get("fixed_group", repair["prior_group"])
+    return (run.get("commit_group") == expected
+            and access.execution_allowed(db, state, run["workflow"]["repair_authority"], project,
+                                         repos=repos, write_repos=repos)
+            and access.execution_allowed(db, state, repair["authorization"], project, repos=repos, write_repos=repos))
+
+
+def remote_authorized(db, state, run):
+    flow = run["workflow"]
+    if not (flow.get("development") or {}).get("remote_pr"):
+        return True
+    project, repos = access.project_for_run(state, run), access.repositories(run)
+    author = flow.get("remote_authority")
+    employee = flow.get("remote_employee")
+    return bool(author and access.execution_allowed(db, state, author, project, repos=repos, write_repos=repos)
+                and (not employee or access.execution_allowed(db, state, employee, project, repos=repos, write_repos=repos)))
+
+
+def _actor(employee, workspace):
+    return Actor(employee["name"], workspace, "editor", employee["id"])
+
+
+def _stage_allowed(state, run, step, employee):
+    if not employee or employee["role"] != step["role"]:
+        return False
+    repos = access.repositories(run)
+    scope = {"environment": "test", "permission": "test"} if step["id"] == "test" else {}
+    if step["id"] == "development" and run["workflow"].get("development"):
+        scope["write_repos"] = repos
+    return access.employee_allowed(state, employee, access.project_for_run(state, run), repos=repos, **scope)
+
+
+def _eligible(state, run, step):
+    for employee in state["agents"]:
+        if _stage_allowed(state, run, step, employee):
+            return {"id": access.employee_id(employee), "name": employee["name"], "role": employee["role"]}
+    return None
+
+
+def _assignment_authorized(state, run, step, authorization):
+    assignee = step.get("assignee")
+    return bool(authorization and _stage_allowed(state, run, step, assignee)
+                and authorization.get("employee") == assignee["id"]
+                and authorization.get("access_generation") == access.grant_generation(
+                    state, access.project_for_run(state, run), "employee", assignee["id"]))
+
+
+def checkpoint_authorized(db, state, run, step):
+    checkpoint = step.get("model_checkpoint")
+    if not checkpoint:
+        return True
+    flow = run["workflow"]
+    project, repos = access.project_for_run(state, run), access.repositories(run)
+    people = [flow["repair_authority"]]
+    if authority := checkpoint.get("continuation_authority"):
+        people.append(authority)
+    return (checkpoint["round"] == flow["round"] and checkpoint["evidence_revision"] == run.get("evidence_revision", 0)
+            and _assignment_authorized(state, run, step, checkpoint["authorization"])
+            and all(access.execution_allowed(db, state, person, project, repos=repos, write_repos=repos)
+                    for person in people))
+
+
+@dataclass(frozen=True)
+class StageJob:
+    workspace: str
+    run: str
+    round: int
+    lease: str
+    evidence_revision: int
+    snapshot: dict
+    stage: str
+
+
+class Dispatcher:
+    def __init__(self, store, tracked, development, test_deployments=None):
+        self.store = store
+        self.tracked = tracked
+        self.development = development
+        self.test_deployments = test_deployments
+
+    def advance(self):
+        """Persist a state change before handing off execution to a worker."""
+        with self.store.transaction() as db:
+            for workspace in self.store.workspaces(db):
+                state = self.store.load(db, workspace)
+                for run in state["runs"].values():
+                    if run["status"] == "superseded" or not run.get("workflow"):
+                        continue
+                    changed, job = self._advance_run(db, state, run)
+                    if changed:
+                        self.store.save(db, workspace, state)
+                        return changed, job
+        return False, None
+
+    def _advance_run(self, db, state, run):
+        flow = run["workflow"]
+        repair = _active_repair(flow)
+        if flow["status"] == "active" and not remote_authorized(db, state, run):
+            step = next(step for step in flow["stages"] if step["status"] != "completed")
+            publication = step.pop("publication", None)
+            if publication:
+                self.tracked.discard_unpublished(state["workspace"], run, publication)
+            step.pop("lease", None)
+            flow["remote_authorization_expired"] = True
+            detail = "远程交付授权已变化，旧任务已停止"
+            if repair:
+                repair.update(status="failed", error=detail, retryable=False, completed_at=now())
+            self._block(state, run, step, detail,
+                        Actor("岗位调度器", state["workspace"], "editor", principal="native-dispatcher"))
+            return True, None
+        if repair and not _repair_authorized(db, state, run, repair):
+            step = next(step for step in flow["stages"] if step["status"] != "completed")
+            publication = step.pop("publication", None)
+            if publication:
+                self.tracked.discard_unpublished(state["workspace"], run, publication)
+            step.pop("lease", None)
+            detail = "联调修复的项目权限或固定提交组已变化，已停止旧任务"
+            repair.update(status="failed", error=detail, retryable=False, completed_at=now())
+            actor = Actor("岗位调度器", state["workspace"], "editor", principal="native-dispatcher")
+            self._block(state, run, step, detail, actor)
+            return True, None
+        for step in flow["stages"]:
+            publication = step.get("publication")
+            if not publication:
+                continue
+            try:
+                self._model_authority(db, state, run)
+                self.development.check_current_scope(state["workspace"], run["tasks"], flow["development"], repair=bool(repair))
+                authorized = _assignment_authorized(state, run, step, publication.get("authorization"))
+            except PlatformError:
+                authorized = False
+            if not authorized:
+                self.tracked.discard_unpublished(state["workspace"], run, publication)
+                step.pop("publication")
+                step.pop("lease", None)
+                activity(state, "已撤销待登记的候选提交", run["id"], run["key"])
+                return True, None
+        current_code = run.get("code_revision", 0)
+        if flow["code_revision"] is not None and flow["code_revision"] != current_code:
+            _new_round(flow)
+            activity(state, "提交变化后重新接力", f"{run['id']} · 第 {flow['round']} 轮", run["key"])
+            return True, None
+        if flow["status"] != "active":
+            return False, None
+
+        index, step = next((i, step) for i, step in enumerate(flow["stages"]) if step["status"] != "completed")
+        if step.get("resume_model_checkpoint") and not checkpoint_authorized(db, state, run, step):
+            step.pop("lease", None)
+            self._block(state, run, step, "模型接棒的原授权已变化，已停止开发任务",
+                        Actor("岗位调度器", state["workspace"], "editor", principal="native-dispatcher"))
+            return True, None
+        status = step["status"]
+        if status == "waiting_ci" and step.get("retry_at", 0) > time():
+            return False, None
+        if _assignment_authorized(state, run, step, step.get("lease")) and step["lease"]["until"] > time():
+            return False, None
+        step.pop("lease", None)
+        reassigned = False
+        if not _stage_allowed(state, run, step, step.get("assignee")):
+            if repair and step["id"] == "development":
+                employee = {key: repair["authorization"][key] for key in ("id", "name", "role")}
+            else:
+                employee = _eligible(state, run, step)
+            if employee is None:
+                if status != "waiting_employee":
+                    for field in ("assignee", "handoff", "accepted_at"):
+                        step.pop(field, None)
+                    step.update(status="waiting_employee", detail="等待具备当前项目、仓库及所需环境权限的同岗位 AI 员工")
+                    return True, None
+                return False, None
+            self._accept(state, run, index, step, employee)
+            reassigned = True
+
+        if status == "waiting_evidence":
+            completed, job = self._complete_development(state, run, step)
+            return completed or reassigned, job
+
+        if step["id"] == "product":
+            req = state["requirements"][run["requirement"]]
+            revision = next(item for item in req["revisions"] if item["number"] == run["version"])
+            self._complete(state, run, step, f"已冻结 {req['id']} v{run['version']}，关联 {len(revision['sections'])} 个需求章节")
+            return True, None
+        if step["id"] == "development":
+            if flow.get("development"):
+                return True, self._lease(state, run, step)
+            step.update(status="waiting_evidence", detail="等待开发执行端提交并登记 Git 证据")
+            return True, None
+        if step["id"] == "review":
+            if run.get("commit_group") or (flow.get("development") or {}).get("remote_pr"):
+                return True, self._lease(state, run, step)
+            files = sum(task["change"]["file_count"] for task in run["tasks"])
+            self._complete(state, run, step, f"已核对 {len(run['tasks'])} 个仓库的基线和提交，变更 {files} 个文件")
+            return True, None
+        return True, self._lease(state, run, step)
+
+    @staticmethod
+    def _accept(state, run, index, step, employee):
+        workspace = state["workspace"]
+        flow = run["workflow"]
+        sender = Actor("岗位调度器", workspace, "editor", principal="native-dispatcher")
+        repair = _active_repair(flow) if step["id"] == "development" else None
+        if index:
+            previous = flow["stages"][index - 1]
+            if repair:
+                previous = next(item for item in flow["history"][-1]["stages"] if item["id"] == repair["stage"])
+            prior = previous.get("assignee")
+            if _stage_allowed(state, run, previous, prior):
+                sender = _actor(prior, workspace)
+        next_step = "依据固定联调失败回执修复原需求并重新提交" if repair else step["title"]
+        packet = handoff.prepare_handoff(state, run, {"target_role": step["role"], "next_step": next_step}, sender)
+        receiver = _actor(employee, workspace)
+        handoff.accept_handoff(state, run, {"handoff": packet["id"]}, receiver)
+        step.update(assignee=employee, handoff=packet["id"], accepted_at=now())
+        activity(state, "AI 员工自动接单", f"{employee['name']} · {step['role']}", run["key"], actor=receiver)
+
+    def _complete_development(self, state, run, step):
+        if not all(task["change"] for task in run["tasks"]):
+            return False, None
+        run["workflow"]["code_revision"] = run.get("code_revision", 0)
+        self._complete(state, run, step, f"已登记开发执行端的 {len(run['tasks'])} 个 Git 提交")
+        return True, None
+
+    @staticmethod
+    def _complete(state, run, step, detail):
+        step.update(status="completed", detail=detail, completed_at=now())
+        activity(state, "岗位阶段已完成", f"{step['role']} · {detail}",
+                 run["key"], actor=_actor(step["assignee"], state["workspace"]))
+
+    @staticmethod
+    def _lease(state, run, step):
+        token = uuid4().hex
+        stage = step["id"]
+        running, detail = {
+            "review": ("integrating", "研发岗正在联调固定提交组"),
+            "test": ("testing", "正在执行固定提交测试"),
+            "development": ("developing", "正在调用真实模型并检查代码"),
+        }[stage]
+        if step.get("publication"):
+            running, detail = "publishing", "正在登记已通过检查的固定候选"
+        resumed = step["status"] == running
+        employee = step["assignee"]["id"]
+        generation = access.grant_generation(state, access.project_for_run(state, run), "employee", employee)
+        lease = {"token": token, "until": time() + LEASE_SECONDS, "employee": employee, "access_generation": generation}
+        flow = run["workflow"]
+        if stage == "development" and (flow.get("development") or {}).get("remote_pr"):
+            flow.setdefault("remote_employee", {"id": employee, "generation": generation, "kind": "employee"})
+        step.pop("retry_at", None)
+        step.update(status=running, detail=detail, lease=lease)
+        if resumed:
+            activity(state, "后台岗位领取已恢复", run["id"], run["key"],
+                     actor=_actor(step["assignee"], state["workspace"]))
+        snapshot = {"key": run["key"], "tasks": deepcopy(run["tasks"])}
+        if (flow.get("development") or {}).get("remote_pr"):
+            snapshot["remote_pr"] = deepcopy(flow["development"]["remote_pr"])
+            snapshot["remote_delivery"] = deepcopy(run.get("remote_delivery"))
+        if run.get("commit_group"):
+            development = run["workflow"]["development"]
+            snapshot.update(commit_group=deepcopy(run["commit_group"]), integration=deepcopy(development["integration"]),
+                            repositories=deepcopy(development["repositories"]))
+        if stage == "development":
+            req = state["requirements"][run["requirement"]]
+            rev = next(item for item in req["revisions"] if item["number"] == run["version"])
+            snapshot.update(key=run["key"], requirement={"id": req["id"], "title": req["title"],
+                            "version": rev["number"], "source": rev["source"]},
+                            development=deepcopy(run["workflow"]["development"]))
+            if run.get("knowledge_snapshot"):
+                snapshot["knowledge_snapshot"] = deepcopy(run["knowledge_snapshot"])
+            if repair := _active_repair(run["workflow"]):
+                repair["status"] = "developing"
+                if not step.get("publication"):
+                    step["detail"] = f"本机 Qwen 正在执行第 {repair['number']} 次联调修复"
+                snapshot["repair"] = deepcopy({key: value for key, value in repair.items() if key != "authorization"})
+            if step.get("publication"):
+                snapshot["publication"] = deepcopy({key: value for key, value in step["publication"].items()
+                                                     if key != "authorization"})
+            elif step.get("resume_model_checkpoint"):
+                snapshot["model_checkpoint"] = deepcopy(step["model_checkpoint"])
+        return StageJob(state["workspace"], run["key"], run["workflow"]["round"], token,
+                        run.get("evidence_revision", 0), snapshot, stage)
+
+    @staticmethod
+    def _job_step(run, job):
+        return next(step for step in run["workflow"]["stages"] if step["id"] == job.stage)
+
+    @staticmethod
+    def _leased_run(state, job):
+        if not state:
+            return None
+        run = state["runs"].get(job.run)
+        if not run or run["status"] == "superseded":
+            return None
+        workflow = run["workflow"]
+        stage = Dispatcher._job_step(run, job)
+        lease = stage.get("lease")
+        if (workflow["status"] != "active" or workflow["round"] != job.round
+                or run.get("evidence_revision", 0) != job.evidence_revision
+                or not lease or lease["token"] != job.lease or lease["until"] <= time()
+                or not _assignment_authorized(state, run, stage, lease)):
+            return None
+        return run
+
+    def _renew(self, job):
+        with self.store.transaction() as db:
+            state = self.store.load(db, job.workspace)
+            run = self._leased_run(state, job)
+            if run is None or not remote_authorized(db, state, run):
+                return False
+            if (repair := _active_repair(run["workflow"])) and not _repair_authorized(db, state, run, repair):
+                return False
+            step = self._job_step(run, job)
+            if step.get("resume_model_checkpoint") and not checkpoint_authorized(db, state, run, step):
+                return False
+            step["lease"]["until"] = time() + LEASE_SECONDS
+            self.store.save(db, job.workspace, state)
+            return True
+
+    def _model_authority(self, db, state, run):
+        step = next(row for row in run["workflow"]["stages"] if row["id"] == "development")
+        if step.get("resume_model_checkpoint") and not checkpoint_authorized(db, state, run, step):
+            raise PlatformError("模型接棒的原授权已变化，已停止开发任务", 403)
+        repair = _active_repair(run["workflow"])
+        if repair and not _repair_authorized(db, state, run, repair):
+            raise PlatformError("联调修复的项目权限或固定提交组已变化，已停止旧任务", 403)
+        return model_approvals.require(db, state, run, run["workflow"]["development"], self.development.models)
+
+    @contextmanager
+    def _model_send(self, job, repo, base, requirement, files):
+        def check(db, state):
+            run = self._leased_run(state, job)
+            if run is None:
+                raise PlatformError("员工授权已变化，无法向外部模型发送源码")
+            approval = self._model_authority(db, state, run)
+            if approval is None:
+                raise PlatformError("缺少外部模型源码范围审批")
+            model_approvals.check_inputs(approval, repo, base, requirement, files)
+            employee = _actor(self._job_step(run, job)["assignee"], job.workspace)
+            return run["key"], f"{approval['id']} · {repo}", employee
+
+        with self.store.transaction() as db:
+            state = self.store.load(db, job.workspace)
+            key, detail, employee = check(db, state)
+            activity(state, "准备向批准的外部模型发送固定范围", detail, key, actor=employee)
+            self.store.save(db, job.workspace, state)
+        failure = None
+        with self.store.transaction() as db:
+            state = self.store.load(db, job.workspace)
+            key, detail, employee = check(db, state)
+            try:
+                yield
+            except Exception as error:
+                failure = error
+            summary = "外部模型传输结果未确认" if failure else "已向批准的外部模型发送固定范围"
+            activity(state, summary, detail, key, actor=employee)
+            self.store.save(db, job.workspace, state)
+        if failure is not None:
+            raise failure
+
+    @contextmanager
+    def _candidate_write(self, job):
+        with self.store.transaction() as db:
+            state = self.store.load(db, job.workspace)
+            run = self._leased_run(state, job)
+            if run is None or not remote_authorized(db, state, run):
+                raise PlatformError("需求版本或员工授权已变化，无法写入候选提交")
+            self._model_authority(db, state, run)
+            yield
+
+    def _save_publication(self, job, outcome):
+        """Persist the ordered candidate receipts before any repository gets a ref."""
+        if job.stage != "development" or not isinstance(outcome, dict) or outcome.get("error"):
+            return True
+        results = outcome.get("repositories", [outcome])
+        remote = job.snapshot["development"].get("remote_pr")
+        if (len(results) != len(job.snapshot["tasks"]) or (len(results) < 2 and not remote)
+                or not all(row.get("commit") for row in results)):
+            return True
+        with self.store.transaction() as db:
+            state = self.store.load(db, job.workspace)
+            run = self._leased_run(state, job)
+            if run is None or not remote_authorized(db, state, run):
+                return False
+            self._model_authority(db, state, run)
+            self._check_repair_scope(state, run)
+            step = self._job_step(run, job)
+            authorization = {key: step["lease"][key] for key in ("employee", "access_generation")}
+            publication = {"repositories": results, "authorization": authorization} if remote else {**outcome, "authorization": authorization}
+            step.update(publication=publication, status="publishing", detail="正在登记已通过检查的固定候选")
+            delivery_trace.models(state, run, _actor(step["assignee"], job.workspace), outcome)
+            self.store.save(db, job.workspace, state)
+        return True
+
+    def finish(self, job, receipts=None, error=None):
+        with self.store.transaction() as db:
+            state = self.store.load(db, job.workspace)
+            run = self._leased_run(state, job)
+            if run is None or not remote_authorized(db, state, run):
+                return False
+            workflow = run["workflow"]
+            if (repair := _active_repair(workflow)) and not _repair_authorized(db, state, run, repair):
+                return False
+            step = self._job_step(run, job)
+            lease = step.pop("lease")
+            employee = _actor(step["assignee"], job.workspace)
+            if job.stage == "development":
+                if step.get("resume_model_checkpoint") and not checkpoint_authorized(db, state, run, step):
+                    return False
+                try:
+                    self._model_authority(db, state, run)
+                    self._check_repair_scope(state, run)
+                except PlatformError as failure:
+                    publication = step.pop("publication", None)
+                    if publication:
+                        self.tracked.discard_unpublished(job.workspace, run, publication)
+                    receipts, error = None, str(failure)
+                self._finish_development(db, state, run, step, receipts, error, employee, lease)
+                self.store.save(db, job.workspace, state)
+                return True
+            if job.stage == "review":
+                self._finish_review(db, state, run, step, receipts, error, employee)
+            else:
+                self._finish_tests(db, state, run, step, receipts, error, employee)
+            self.store.save(db, job.workspace, state)
+            return True
+
+    def _finish_development(self, db, state, run, step, receipt, error, employee, lease):
+        if receipt:
+            step["receipt"] = receipt
+            delivery_trace.models(state, run, employee, receipt)
+        results = receipt.get("repositories", [receipt]) if receipt else []
+        repair = _active_repair(run["workflow"])
+        passed = (not (receipt or {}).get("error") and len(results) == len(run["tasks"])
+                  and all(result.get("commit") for result in results))
+        if passed:
+            self.tracked.record_candidates(state, run, results)
+            step.pop("publication", None)
+            step.pop("model_checkpoint", None)
+            step.pop("resume_model_checkpoint", None)
+            if receipt.get("remote_delivery"):
+                run["remote_delivery"] = receipt["remote_delivery"]
+                improvement_events.reconcile_publication(state, run)
+            run["workflow"]["code_revision"] = run["code_revision"]
+            if run.get("commit_group"):
+                step["receipt"]["group"] = run["commit_group"]["id"]
+                detail = f"{len(results)} 个仓库分别通过预设检查，已登记同一提交组"
+                if repair:
+                    repair.update(status="rechecking", fixed_group=deepcopy(run["commit_group"]))
+            else:
+                detail = f"模型代码已通过预设检查，候选提交 {results[0]['commit'][:12]}"
+            self._complete(state, run, step, detail)
+        else:
+            reason = error or (receipt or {}).get("error") or "开发岗预设检查失败，候选提交未登记"
+            if repair:
+                repair.update(status="failed", error=reason, retryable=True, completed_at=now())
+            elif not step.get("publication"):
+                try:
+                    self._save_model_checkpoint(state, run, step, results, lease)
+                except (PlatformError, OSError, SubprocessError) as checkpoint_error:
+                    step.pop("model_checkpoint", None)
+                    reason = f"{reason} · 无法固定模型检查点"
+                    LOGGER.warning("Model checkpoint could not be saved: %s", checkpoint_error)
+            self._block(state, run, step, reason, employee)
+            if repair and (check := (receipt or {}).get("patch_retry")):
+                self._queue_repair(db, state, run, step, repair["failure"], employee, source_stage=repair["stage"], check=check)
+
+    def _save_model_checkpoint(self, state, run, step, results, lease):
+        flow = run["workflow"]
+        configuration = flow["development"]
+        plan = configuration.get("repositories")
+        if not (plan and flow.get("repair_authority") and configuration["model"].get("transport") == "managed-qwen"):
+            return
+        checked = [row for row in results if row.get("commit")]
+        previous = step.get("model_checkpoint") or {}
+        if step.get("resume_model_checkpoint") and len(checked) < len(previous.get("repositories", ())):
+            return
+        if len(checked) >= len(plan) or [row["repo"] for row in checked] != [entry["repo"] for entry in plan[:len(checked)]]:
+            return
+        tasks = {task["repo"]: task for task in run["tasks"]}
+        for entry, receipt in zip(plan, checked):
+            self.tracked.checked_checkpoint_candidate(state["workspace"], run["key"], tasks[entry["repo"]],
+                                                       receipt, entry["paths"], pin=True)
+        step["model_checkpoint"] = {"id": "MC-" + uuid4().hex, "created_at": now(), "round": flow["round"],
+            "evidence_revision": run.get("evidence_revision", 0),
+            "authorization": {key: lease[key] for key in ("employee", "access_generation")},
+            "retained": [{key: row[key] for key in ("repo", "base", "commit")} for row in checked],
+            "repositories": checked, "next_repository": plan[len(checked)]["repo"]}
+        if authority := previous.get("continuation_authority"):
+            step["model_checkpoint"]["continuation_authority"] = authority
+        step.pop("resume_model_checkpoint", None)
+
+    def _finish_review(self, db, state, run, step, receipt, error, employee):
+        delivery_trace.check(state, run, employee, "review", receipt["passed"] if receipt else None, integration=receipt)
+        if receipt:
+            step["receipt"] = receipt
+            if run.get("commit_group"):
+                run["integration_review"] = receipt
+            if "remote_ci" in receipt:
+                step["remote_ci"] = receipt["remote_ci"]
+        if receipt and receipt["passed"]:
+            detail = "研发岗已核对远程 PR 和同组提交的 CI" if step.get("remote_ci") else "研发岗已核对整组 Git 提交，跨仓联调通过"
+            self._complete(state, run, step, detail)
+        else:
+            reason = error or "跨仓联调失败，详见研发岗回执"
+            run.update(status="tracked_failed", validation_error=reason)
+            self._block(state, run, step, reason, employee)
+            self._queue_repair(db, state, run, step, receipt, employee)
+
+    def _finish_tests(self, db, state, run, step, outcome, error, employee):
+        if isinstance(outcome, dict):
+            receipts, integration = outcome["repositories"], outcome.get("integration")
+            integration_passed = not run.get("commit_group") or (integration is not None and integration["passed"])
+            if "remote_ci" in outcome:
+                step["remote_ci"] = outcome["remote_ci"]
+        else:
+            receipts, integration, integration_passed = outcome, None, not run.get("commit_group")
+        repo_passed = bool(receipts) and all(result["passed"] for result in receipts)
+        passed = repo_passed and integration_passed
+        if receipts:
+            self.tracked.finish(state, run, receipts, actor=employee, integration=integration)
+        observed = passed if receipts and (not repo_passed or integration is not None or not run.get("commit_group")) else None
+        delivery_trace.check(state, run, employee, "test", observed,
+                             integration=integration, repositories=receipts or ())
+        if passed:
+            detail = "各仓预设测试及跨仓联调通过" if integration else "固定提交的仓库预设测试通过"
+            self._complete(state, run, step, detail)
+            run["workflow"]["status"] = "completed"
+            if repair := _active_repair(run["workflow"]):
+                repair.update(status="passed", completed_at=now())
+                repair_skills.observe(state, run)
+            if run["workflow"].get("deploy_to_test"):
+                try:
+                    self.test_deployments.queue(state, run, employee, db=db, kind="employee")
+                except PlatformError as error:
+                    run["workflow"]["test_deployment_error"] = str(error)
+                    activity(state, "测试环境自动部署未排队", str(error), run["key"], actor=employee)
+        else:
+            reason = error or (outcome.get("error") if isinstance(outcome, dict) else None) or "仓库预设测试或跨仓联调失败，详见回执"
+            if not receipts:
+                run.update(status="tracked_failed", validation_error=reason,
+                           evidence_revision=run.get("evidence_revision", 0) + 1)
+            elif not integration_passed and run.get("commit_group"):
+                run.update(status="tracked_failed", validation_error=reason)
+            self._block(state, run, step, reason, employee)
+            failure = integration if repo_passed else None
+            self._queue_repair(db, state, run, step, failure, employee)
+
+    def _queue_repair(self, db, state, run, step, failure, employee, *, source_stage=None, check=None):
+        flow = run["workflow"]
+        skill = flow.get("repair_skill")
+        configuration = flow.get("development", {})
+        group = run.get("commit_group")
+        contract_failure = (group and failure and failure.get("failure_kind") == "contract"
+                            and failure.get("passed") is False and failure.get("group") == group["id"]
+                            and failure.get("commits") == group["commits"]
+                            and failure.get("script_sha256") == configuration.get("integration", {}).get("sha256"))
+        if active := _active_repair(flow):
+            active.update(status="failed", error=step["detail"], retryable=not contract_failure, completed_at=now())
+        if (not skill or configuration.get("model", {}).get("transport") != "managed-qwen"
+                or not contract_failure or len(flow["repairs"]) >= skill["max_attempts"]):
+            return
+        developer = _eligible(state, run, flow["stages"][1])
+        if developer is None:
+            return
+        project = access.project_for_run(state, run)
+        authority = access.subject(db, state, _actor(developer, state["workspace"]), project, kind="employee")
+        authority["role"] = developer["role"]
+        evidence = {"number": len(flow["repairs"]) + 1, "status": "queued", "stage": source_stage or step["id"],
+                    "prior_group": deepcopy(group), "failure": deepcopy(failure), "skill": deepcopy(skill),
+                    "authorization": authority, "created_at": now()}
+        if check:
+            evidence["previous_check"] = deepcopy(check)
+        if not _repair_authorized(db, state, run, evidence):
+            return
+        flow["repairs"].append(evidence)
+        _new_round(flow)
+        flow["code_revision"] = run["code_revision"]
+        _reset_validation(run)
+        run.pop("integration_review", None)
+        activity(state, "联调失败已交回本机开发岗", f"{group['id']} · 第 {evidence['number']} 次修复", run["key"], actor=employee)
+        repair_exploration.discover(db, state, run)
+
+    @staticmethod
+    def _block(state, run, step, reason, employee):
+        step.update(status="failed", detail=reason, completed_at=now())
+        run["workflow"]["status"] = "blocked"
+        activity(state, "岗位接力阻塞", reason, run["key"], actor=employee)
+
+    def _check_repair_scope(self, state, run):
+        if _active_repair(run["workflow"]):
+            self.development.check_current_scope(state["workspace"], run["tasks"], run["workflow"]["development"], repair=True)
+
+    def _remote_current(self, job):
+        with self.store.transaction() as db:
+            state = self.store.load(db, job.workspace)
+            run = self._leased_run(state, job)
+            if run is None or not remote_authorized(db, state, run):
+                raise PlatformError("需求版本、员工或发起人授权已变化，已停止远程交付", 403)
+            self._job_step(run, job)["lease"]["until"] = time() + LEASE_SECONDS
+            self.store.save(db, job.workspace, state)
+
+    @contextmanager
+    def _remote_write(self, job, action, target):
+        failure = None
+        with self.store.transaction() as db:
+            state = self.store.load(db, job.workspace)
+            run = self._leased_run(state, job)
+            if run is None or not remote_authorized(db, state, run):
+                raise PlatformError("需求版本、员工或发起人授权已变化，已停止远程写入", 403)
+            flow = run["workflow"]
+            if flow["development"]["remote_pr"] != remote_pr.plan(self.tracked, job.workspace, run["tasks"]):
+                raise PlatformError("远程 PR 或 CI 冻结配置已变化", 409)
+            self._model_authority(db, state, run)
+            step = self._job_step(run, job)
+            staged = (step.get("publication") or {}).get("repositories", ())
+            if not any(row["repo"] == target["repo"] and row.get("commit") == target["commit"] for row in staged):
+                raise PlatformError("远程写入的候选提交未登记在本轮", 409)
+            step["lease"]["until"] = time() + LEASE_SECONDS
+            try:
+                yield
+            except Exception as error:
+                failure = error
+            events = step.get("remote_events", [])[-49:]
+            outcome = "unconfirmed" if failure else "confirmed"
+            step["remote_events"] = [*events, {**target, "action": action, "status": outcome, "at": now()}]
+            self.store.save(db, job.workspace, state)
+        if failure is not None:
+            raise failure
+
+    def _remote_publication(self, job, outcome):
+        if not isinstance(outcome, dict) or outcome.get("error") or not job.snapshot.get("remote_pr"):
+            return outcome
+        tasks = job.snapshot["tasks"]
+        results = outcome.get("repositories", [outcome])
+        if len(results) != len(tasks) or not all(result.get("commit") for result in results):
+            return outcome
+        self._remote_current(job)
+        if job.snapshot["remote_pr"] != remote_pr.plan(self.tracked, job.workspace, tasks):
+            raise PlatformError("远程 PR 或 CI 冻结配置已变化", 409)
+        receipts = []
+        by_repo = {item["repo"]: item for item in results}
+        if set(by_repo) != {task["repo"] for task in tasks}:
+            raise PlatformError("候选回执与本轮远程仓库不一致", 409)
+        for task in tasks:
+            binding = self.tracked._repository(job.workspace, task["repo"])
+            receipts.append(remote_pr.publish_repository(binding, job.workspace, job.run, task, by_repo[task["repo"]],
+                lambda: self._remote_current(job), lambda action, target: self._remote_write(job, action, target)))
+        return {**outcome, "remote_delivery": remote_pr.bundled(job.workspace, job.run, tasks, receipts)}
+
+    def _verify_remote_ci(self, job):
+        snapshot = job.snapshot
+        return remote_pr.verify_bundle(self.tracked, job.workspace, job.run, snapshot["tasks"], snapshot["remote_pr"],
+                                       snapshot.get("remote_delivery"), lambda: self._remote_current(job))
+
+    def _wait_for_ci(self, job, detail):
+        with self.store.transaction() as db:
+            state = self.store.load(db, job.workspace)
+            run = self._leased_run(state, job)
+            if run is None or not remote_authorized(db, state, run):
+                return
+            step = self._job_step(run, job)
+            step.pop("lease")
+            step.update(status="waiting_ci", detail=detail, retry_at=time() + CI_RECHECK_SECONDS)
+            self.store.save(db, job.workspace, state)
+
+    def _execute_job(self, job, slot):
+        def is_current():
+            return self._renew(job)
+
+        if not is_current():
+            raise PlatformError("需求版本或员工授权已变化，已停止执行岗位任务")
+        if job.stage == "development":
+            with self.store.transaction(write=False) as db:
+                state = self.store.load(db, job.workspace)
+                run = self._leased_run(state, job)
+                if run is None:
+                    raise PlatformError("需求版本或员工授权已变化，已停止开发任务")
+                self._model_authority(db, state, run)
+                self._check_repair_scope(state, run)
+            if job.snapshot.get("publication"):
+                return job.snapshot["publication"]
+            if job.snapshot.get("model_checkpoint"):
+                self.development.check_current_scope(job.workspace, job.snapshot["tasks"], job.snapshot["development"])
+            return self.development.execute(job.workspace, job.snapshot, slot, is_current=is_current,
+                                            candidate_write=lambda: self._candidate_write(job),
+                                            authorize_model=lambda repo, base, requirement, files: self._model_send(
+                                                job, repo, base, requirement, files))
+        if job.stage == "review":
+            remote_ci = self._verify_remote_ci(job) if job.snapshot.get("remote_pr") else None
+            result = self.tracked.integrate(job.workspace, job.snapshot, slot, is_current=is_current) if job.snapshot.get("commit_group") else {"passed": True}
+            return {**result, "remote_ci": remote_ci} if remote_ci else result
+        results = self.tracked.verify(job.workspace, job.snapshot, lock_fds=slot, is_current=is_current)
+        remote_ci = self._verify_remote_ci(job) if job.snapshot.get("remote_pr") and all(row["passed"] for row in results) else None
+        if not job.snapshot.get("commit_group"):
+            return {"repositories": results, "remote_ci": remote_ci} if remote_ci else results
+        outcome = {"repositories": results}
+        if remote_ci:
+            outcome["remote_ci"] = remote_ci
+        if all(result["passed"] for result in results):
+            try:
+                outcome["integration"] = self.tracked.integrate(job.workspace, job.snapshot, slot,
+                                                                 is_current=is_current)
+            except PlatformError as error:
+                outcome["error"] = str(error)
+        return outcome
+
+    def tick(self):
+        changed, job = self.advance()
+        if job is not None:
+            stopped = Event()
+
+            def heartbeat():
+                while not stopped.wait(LEASE_SECONDS / 3):
+                    if not self._renew(job):
+                        return
+
+            keeper = Thread(target=heartbeat, daemon=True)
+            keeper.start()
+            try:
+                with self.tracked.validation_slot(job.workspace, job.run) as slot:
+                    if slot is not None:
+                        outcome = self._execute_job(job, slot)
+                        if self._save_publication(job, outcome):
+                            if job.stage == "development":
+                                outcome = self._remote_publication(job, outcome)
+                            self.finish(job, outcome)
+            except remote_pr.CIPending as pending:
+                self._wait_for_ci(job, str(pending))
+            except PlatformError as error:
+                self.finish(job, error=str(error))
+            except (OSError, SubprocessError, ValueError):
+                self.finish(job, error="岗位执行失败，请核对模型、Git 和本地检查环境")
+            finally:
+                stopped.set()
+                keeper.join()
+        return changed
+
+    def serve(self, stopped):
+        while not stopped.is_set():
+            try:
+                worked = self.tick()
+            except Exception:
+                LOGGER.exception("后台岗位派发失败")
+                worked = False
+            stopped.wait(0.05 if worked else 0.4)

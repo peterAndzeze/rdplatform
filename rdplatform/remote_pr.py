@@ -1,0 +1,356 @@
+"""Fixed remote Git publication and GitHub-compatible CI receipts."""
+
+import json
+import os
+import re
+import subprocess
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+from urllib.error import URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, build_opener
+
+from .coordination import commit_group
+from .domain import PlatformError, now
+from .git_workspace import GitWorkspace, segment
+from .integrations import NoRedirect
+
+
+REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+SHA = re.compile(r"[a-f0-9]{40}\Z")
+
+
+class CIPending(PlatformError):
+    pass
+
+
+@dataclass(frozen=True)
+class Publication:
+    api_url: str
+    repository: str
+    branch_prefix: str
+    workflows: tuple[int, ...]
+    git_authorization_env: str | None
+    api_token_env: str | None
+
+    @property
+    def identity(self):
+        return sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
+
+
+def configure(value, git_url, target):
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {
+            "api_url", "repository", "branch_prefix", "workflows", "git_authorization_env", "api_token_env"}:
+        raise ValueError("PR 和 CI 配置字段不合法")
+    url, repo, prefix = (value.get(key) for key in ("api_url", "repository", "branch_prefix"))
+    if not isinstance(url, str) or len(url) > 1000 or any(c.isspace() or ord(c) < 32 for c in url):
+        raise ValueError("PR 服务 URL 不合法")
+    address, git = urlsplit(url), urlsplit(git_url)
+    loopback = address.scheme == "http" and address.hostname in {"127.0.0.1", "::1", "localhost"}
+    git_loopback = git.hostname in {"127.0.0.1", "::1", "localhost"}
+    if (not address.hostname or address.port == 0 or address.username is not None or address.query or address.fragment
+            or (address.scheme != "https" and not loopback) or loopback != (git.scheme == "http" and git_loopback)):
+        raise ValueError("PR 服务必须与 Git 使用 HTTPS，或共同使用本机回环")
+    if (not isinstance(repo, str) or not REPOSITORY.fullmatch(repo)
+            or "/".join(git.path.rstrip("/").removesuffix(".git").split("/")[-2:]).casefold() != repo.casefold()):
+        raise ValueError("PR 仓库必须与配置的 Git 仓库路径一致")
+    prefix = segment(prefix)
+    if target == prefix or target.startswith(prefix + "/"):
+        raise ValueError("候选分支前缀必须与目标分支分离")
+    workflows = value.get("workflows")
+    if (not isinstance(workflows, list) or not 1 <= len(workflows) <= 8
+            or any(type(item) is not int or item <= 0 for item in workflows)
+            or len(set(workflows)) != len(workflows)):
+        raise ValueError("请配置 1 至 8 个不同的 GitHub Actions 工作流编号")
+    push, api = (value.get(field) for field in ("git_authorization_env", "api_token_env"))
+    if any(item is not None and (not isinstance(item, str) or not ENV_NAME.fullmatch(item)) for item in (push, api)):
+        raise ValueError("远程写入凭据须使用环境变量")
+    if (loopback and (push or api)) or (not loopback and not (push and api)):
+        raise ValueError("HTTPS 发布须配置 Git 写入和 PR 凭据，本机测试不使用外部凭据")
+    return Publication(url.rstrip("/"), repo, prefix, tuple(workflows), push, api)
+
+
+def plan(tracked, workspace, tasks):
+    frozen = {}
+    for task in tasks:
+        binding = tracked._repository(workspace, task["repo"])
+        tracked.require_source(binding, task)
+        remote = binding.remote
+        if not remote or not remote.publication:
+            raise PlatformError(f"该仓库尚未登记远程 PR 与 CI · {task['repo']}", 409)
+        frozen[task["repo"]] = {"source": remote.source(), "publication": remote.publication.identity,
+                                  "repository": remote.publication.repository, "target": remote.branch,
+                                  "branch_prefix": remote.publication.branch_prefix,
+                                  "workflows": list(remote.publication.workflows)}
+    return frozen
+
+
+def _request(config, path, *, query=None, payload=None):
+    url = f"{config.api_url}/repos/{config.repository}{path}"
+    if query:
+        url += "?" + urlencode(query)
+    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    if config.api_token_env:
+        token = os.environ.get(config.api_token_env, "")
+        if not re.fullmatch(r"[!-~]{1,8192}", token):
+            raise PlatformError("远程 PR 与 CI 凭据未配置或格式不正确", 409)
+        headers["Authorization"] = f"Bearer {token}"
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode()
+    try:
+        request = Request(url, headers=headers, data=data)
+        with build_opener(NoRedirect).open(request, timeout=8) as response:
+            raw = response.read(1_048_577)
+        if len(raw) > 1_048_576:
+            raise ValueError("response exceeds limit")
+        return json.loads(raw)
+    except (OSError, ValueError, URLError) as error:
+        raise PlatformError("远程 PR 或 CI 服务未返回可验证回执", 502) from error
+
+
+def _read_ref(binding, ref, *, write=False):
+    remote = binding.remote
+    command = ("ls-remote", "--refs", "--", remote.url, ref)
+    try:
+        raw = GitWorkspace.git(binding.path, *command, config=remote.config(write=write), timeout=8).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise PlatformError("无法核对远程 Git 引用", 502) from error
+    if not raw:
+        return None
+    sha, separator, name = raw.partition("\t")
+    if not separator or name != ref or not SHA.fullmatch(sha):
+        raise PlatformError("远程 Git 引用回执不一致", 409)
+    return sha
+
+
+def _matches_repo(row, expected):
+    return isinstance(row, dict) and str(row.get("full_name", "")).casefold() == expected.casefold()
+
+
+def _verified_pull(config, pull, target):
+    if not isinstance(pull, dict):
+        raise PlatformError("远程 PR 回执格式不合法", 409)
+    head, base = pull.get("head") or {}, pull.get("base") or {}
+    number = pull.get("number")
+    if (type(number) is not int or number <= 0 or pull.get("state") != "open"
+            or not isinstance(head, dict) or not isinstance(base, dict)
+            or any(not _matches_repo(side.get("repo"), config.repository) for side in (head, base))
+            or head.get("ref") != target["branch"] or head.get("sha") != target["commit"]
+            or base.get("ref") != target["target"] or base.get("sha") != target["base"]):
+        raise PlatformError("PR 的仓库、分支、候选或基线提交已变化", 409)
+    return number
+
+
+def review_comment(config, target, identifier, current):
+    if type(identifier) is not int or identifier <= 0:
+        raise PlatformError("PR 评论编号无效", 409)
+    current()
+    pull = _request(config, f"/pulls/{target['pull']}")
+    if _verified_pull(config, pull, target) != target["pull"]:
+        raise PlatformError("远程 PR 编号不一致", 409)
+    current()
+    comment = _request(config, f"/pulls/comments/{identifier}")
+    expected = f"{config.api_url}/repos/{config.repository}/pulls/{target['pull']}"
+    if (not isinstance(comment, dict) or comment.get("id") != identifier
+            or not isinstance(comment.get("pull_request_url"), str)
+            or comment["pull_request_url"].casefold() != expected.casefold()
+            or comment.get("commit_id") != target["commit"] or not isinstance(comment.get("body"), str)):
+        raise PlatformError("评论与已固定的 PR 或候选提交不一致", 409)
+    current()
+    return comment["body"]
+
+
+def publish_repository(binding, workspace, run, task, result, current, authorized):
+    remote, repo = binding.remote, task["repo"]
+    config = remote.publication
+    commit, base = result["commit"], task["base"]
+    if (result.get("base") != base or result.get("check", {}).get("returncode") != 0
+            or not SHA.fullmatch(commit)
+            or GitWorkspace.git(binding.path, "rev-parse", f"{commit}^").stdout.strip() != base):
+        raise PlatformError("候选提交与已验收的冻结基线不一致", 409)
+    branch = f"{config.branch_prefix}/{segment(workspace)}/{segment(run)}/{commit}"
+    target = {"repo": repo, "repository": config.repository, "branch": branch, "target": remote.branch,
+              "commit": commit, "base": base}
+    current()
+    if _read_ref(binding, f"refs/heads/{remote.branch}", write=True) != base:
+        raise PlatformError(f"远程目标分支已偏离冻结基线 · {repo}", 409)
+    ref = f"refs/heads/{branch}"
+    existing = _read_ref(binding, ref, write=True)
+    if existing is not None and existing != commit:
+        raise PlatformError(f"候选分支已有其他提交 · {repo}", 409)
+    if existing is None:
+        with authorized("push", target):
+            try:
+                GitWorkspace.git(binding.path, "push", "--no-verify", f"--force-with-lease={ref}:", "--",
+                                 remote.url, f"{commit}:{ref}", config=remote.config(write=True), timeout=8)
+            except (OSError, subprocess.SubprocessError) as error:
+                raise PlatformError("推送结果未确认，重试将核对远程分支", 502) from error
+    current()
+    pulls = _request(config, "/pulls", query={"state": "all", "head": config.repository.split("/", 1)[0] + ":" + branch,
+                                               "base": remote.branch, "per_page": 100})
+    if not isinstance(pulls, list) or len(pulls) > 1:
+        raise PlatformError("候选分支的远程 PR 回执不唯一", 409)
+    if pulls:
+        number = _verified_pull(config, pulls[0], target)
+    else:
+        with authorized("create_pr", target):
+            response = _request(config, "/pulls", payload={"head": branch, "base": remote.branch,
+                "title": f"AI RD {run} / {repo}", "body": f"Frozen candidate {commit}\nFrozen base {base}"})
+            number = _verified_pull(config, response, target)
+    return {**target, "pull": number, "at": now()}
+
+
+def bundled(workspace, run, tasks, publications):
+    commits = {row["repo"]: row for row in publications}
+    if set(commits) != {task["repo"] for task in tasks} or len(commits) != len(publications):
+        raise PlatformError("远程 PR 回执未覆盖整个提交组", 409)
+    group = commit_group(workspace, run, [{"repo": task["repo"], "base": task["base"],
+                  "change": {"commit": commits[task["repo"]]["commit"]}} for task in tasks])
+    return {"group": group, "repositories": publications}
+
+
+def _by_repository(rows):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get("repo"), str) for row in rows):
+        return {}
+    result = {row["repo"]: row for row in rows}
+    return result if len(result) == len(rows) else {}
+
+
+def _targets(group, policy, delivery):
+    if not isinstance(delivery, dict) or delivery.get("group") != group:
+        raise PlatformError("远程 PR 回执与固定提交组不一致", 409)
+    expected = {item["repo"]: item for item in group["commits"]}
+    targets = _by_repository(delivery.get("repositories"))
+    if targets.keys() != expected.keys() or policy.keys() != expected.keys():
+        raise PlatformError("远程 PR 回执未覆盖本轮仓库", 409)
+    for repo, target in targets.items():
+        item, scope = expected[repo], policy[repo]
+        if (not isinstance(scope, dict) or not isinstance(scope.get("workflows"), list)
+                or not scope["workflows"] or any(type(workflow) is not int for workflow in scope["workflows"])
+                or not isinstance(scope.get("branch_prefix"), str)
+                or type(target.get("pull")) is not int or target["pull"] <= 0
+                or not isinstance(target.get("branch"), str)
+                or any(target.get(field) != item[field] for field in ("base", "commit"))
+                or any(not isinstance(scope.get(field), str) or target.get(field) != scope[field]
+                       for field in ("repository", "target"))):
+            raise PlatformError("远程 PR 回执超出本轮仓库或候选分支", 409)
+    return targets
+
+
+def _require_ci_receipt(receipt, group, policy, targets):
+    if not isinstance(receipt, dict) or receipt.get("group") != group:
+        raise PlatformError("远程 CI 回执与固定提交组不一致", 409)
+    repos = _by_repository(receipt.get("repositories"))
+    if repos.keys() != targets.keys():
+        raise PlatformError("远程 CI 回执未覆盖本轮仓库", 409)
+    for repo, target in targets.items():
+        recorded = repos[repo]
+        runs = recorded.get("runs")
+        workflows = policy[repo]["workflows"]
+        if (any(recorded.get(key) != value for key, value in target.items())
+                or not isinstance(runs, list) or len(runs) != len(workflows)
+                or any(not isinstance(run, dict) or run.get("head_sha") != target["commit"]
+                       or run.get("head_branch") != target["branch"]
+                       or type(run.get("workflow_id")) is not int
+                       or type(run.get("id")) is not int or run["id"] <= 0
+                       or type(run.get("run_attempt")) is not int or run["run_attempt"] <= 0
+                       or run.get("status") != "completed" or run.get("conclusion") != "success" for run in runs)
+                or {run["workflow_id"] for run in runs} != set(workflows)):
+            raise PlatformError(f"远程 CI 缺少固定提交和必需工作流的通过回执 · {repo}", 409)
+
+
+def deployment_evidence(run):
+    """Return the recorded PR and both independently verified CI receipts for this deployment."""
+    workflow = run.get("workflow") or {}
+    policy = (workflow.get("development") or {}).get("remote_pr")
+    delivery = run.get("remote_delivery")
+    if policy is None and delivery is None:
+        return None
+    group = run.get("commit_group")
+    if not group or not isinstance(policy, dict) or workflow.get("status") != "completed":
+        raise PlatformError("测试部署缺少已完成的远程交付证据", 409)
+    targets = _targets(group, policy, delivery)
+    checks = {}
+    for stage in ("review", "test"):
+        step = next((step for step in workflow["stages"] if step["id"] == stage and step["status"] == "completed"), {})
+        receipt = step.get("remote_ci")
+        _require_ci_receipt(receipt, group, policy, targets)
+        checks[stage] = receipt
+    frozen = {"policy": policy, "delivery": delivery, "checks": checks}
+    return {**frozen, "sha256": sha256(json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
+
+
+def deployment_verification(release, evidence):
+    """Bind the source deployment's two successful remote rechecks."""
+    if release.get("remote_evidence") != evidence:
+        raise PlatformError("测试部署的远程证据已变化", 409)
+    if not evidence:
+        return None
+    group = release["group"]
+    policy = evidence["policy"]
+    targets = _targets(group, policy, evidence["delivery"])
+    checks = {phase: release.get(phase) for phase in ("remote_preflight", "remote_acceptance")}
+    for receipt in checks.values():
+        _require_ci_receipt(receipt, group, policy, targets)
+        if not isinstance(receipt.get("at"), str) or not receipt["at"]:
+            raise PlatformError("测试部署的远程复核缺少时间", 409)
+    return sha256(json.dumps(checks, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def verify_bundle(tracked, workspace, run, tasks, policy, delivery, current):
+    """Recheck the frozen remote targets and obtain fresh receipts for the exact group."""
+    current()
+    expected = commit_group(workspace, run, tasks)
+    if policy != plan(tracked, workspace, tasks):
+        raise PlatformError("远程交付与本轮冻结的 CI 配置不一致", 409)
+    targets = _targets(expected, policy, delivery)
+    receipts = []
+    for task in tasks:
+        repo = task["repo"]
+        target, scope = targets[repo], policy[repo]
+        if target["branch"] != f"{scope['branch_prefix']}/{workspace}/{run}/{target['commit']}":
+            raise PlatformError("远程 PR 回执超出本轮候选分支", 409)
+        config = tracked._repository(workspace, repo).remote.publication
+        receipts.append({**target, "runs": verify_ci(config, target, current)})
+    current()
+    return {"group": expected, "repositories": receipts, "at": now()}
+
+
+def verify_ci(config, target, current):
+    current()
+    pull = _request(config, f"/pulls/{target['pull']}")
+    if _verified_pull(config, pull, target) != target["pull"]:
+        raise PlatformError("远程 PR 编号不一致", 409)
+    result = []
+    for workflow in config.workflows:
+        current()
+        page = _request(config, f"/actions/workflows/{workflow}/runs", query={
+            "branch": target["branch"], "head_sha": target["commit"], "event": "push", "per_page": 100})
+        runs = page.get("workflow_runs") if isinstance(page, dict) else None
+        if not isinstance(runs, list) or type(page.get("total_count", len(runs))) is not int:
+            raise PlatformError("远程 CI 回执格式不合法", 409)
+        if page.get("total_count", len(runs)) > len(runs):
+            raise PlatformError("远程 CI 匹配记录过多，无法确定最近一次尝试", 409)
+        matching = [row for row in runs if isinstance(row, dict) and type(row.get("workflow_id")) is int and row["workflow_id"] == workflow
+                    and row.get("head_sha") == target["commit"] and row.get("head_branch") == target["branch"]
+                    and row.get("event") == "push" and _matches_repo(row.get("repository"), config.repository)
+                    and _matches_repo(row.get("head_repository"), config.repository)
+                    and type(row.get("id")) is int and row["id"] > 0
+                    and type(row.get("run_attempt")) is int and row["run_attempt"] > 0]
+        if not matching:
+            raise CIPending(f"等待固定候选提交的 CI · {config.repository} · {workflow}", 409)
+        latest = max(matching, key=lambda row: (row["id"], row["run_attempt"]))
+        if sum((row["id"], row["run_attempt"]) == (latest["id"], latest["run_attempt"]) for row in matching) != 1:
+            raise PlatformError("同一 CI 运行轮次返回了多份回执", 409)
+        if latest.get("status") != "completed":
+            raise CIPending(f"远程 CI 正在运行 · {config.repository} · {workflow}", 409)
+        if latest.get("conclusion") != "success":
+            raise PlatformError(f"固定候选提交的远程 CI 未通过 · {config.repository} · {workflow}", 409)
+        result.append({key: latest[key] for key in ("id", "workflow_id", "run_attempt", "head_sha", "head_branch",
+                                                      "status", "conclusion")})
+    return result
