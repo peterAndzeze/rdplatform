@@ -188,6 +188,54 @@ class TrackedDeliveryTests(unittest.TestCase):
         self.assertEqual(self.system.view(self.actor)["runs"][following]["handoffs"][0]["snapshot"]["knowledge"],
                          handoff["snapshot"]["knowledge"])
 
+    def test_workflow_friction_changes_a_frozen_product_handoff_after_fresh_approval(self):
+        reviewer = Actor("Independent reviewer", self.actor.workspace, "editor", "workflow-reviewer")
+        self.grant_repository(reviewer)
+        trace = self.friction_check("print('passed')\n")
+        feedback = self.feedback("correction", "交接指引需要核对回执版本", trace)
+        self.op("review_delivery_friction", run=self.run, candidate=feedback["id"], revision=0,
+                status="confirmed", classification="workflow_tool", reason="交接步骤缺少版本核对")
+        sources = self.system.view(self.actor)["runs"][self.run]["template_improvement"]["sources"]
+        event, source = next(iter(sources.items()))
+        value = "核对需求版本与回执标识，再交给开发岗。"
+        proposal = {"run": self.run, "event": event, "revision": source["revision"], "node": "requirements_review",
+                    "value": value, "reason": "增加岗位交接的核对步骤"}
+        fixture = self.op("create_requirement", project=self.project, title="核对新版回执", source="交接前核对回执版本")
+        self.op("confirm", requirement=fixture["id"], version=1)
+
+        def evaluate(change):
+            return self.system.apply(reviewer, "evaluate_template_improvement", {
+                "run": self.run, "change": change, "requirement": fixture["id"], "version": 1,
+                "expected": value, "excerpt": "交接前核对回执版本", "reason": "对照另一条需求的岗位交接指引"})
+
+        old = self.op("propose_template_improvement", **proposal)
+        self.assertTrue(evaluate(old["id"])["passed"])
+        self.op("template_override", project=self.project, node="integration_review", text="先核对回执组",
+                version=1, project_revision=0)
+        with self.assertRaisesRegex(PlatformError, "模板基线已变化"):
+            self.op("approve_template_improvement", run=self.run, change=old["id"])
+        fresh = self.op("propose_template_improvement", **proposal)
+        self.assertNotEqual(old["id"], fresh["id"])
+        self.assertEqual(evaluate(fresh["id"])["after"]["handoff"], value)
+        self.op("approve_template_improvement", run=self.run, change=fresh["id"])
+        with self.assertRaisesRegex(PlatformError, "负责人"):
+            self.system.apply(reviewer, "template_override", {"project": self.project, "node": "requirements_review",
+                              "text": "覆盖已批准提示", "version": 1, "project_revision": 2})
+        for employee in self.op("configure_employees"):
+            if employee["role"] == "产品":
+                self.op("set_access_grant", project=self.project, kind="employee", subject=access.employee_id(employee),
+                        repos=["project-local"], environments={})
+        run = self.op("start_delivery", requirement=fixture["id"], version=1)["key"]
+        self.op("start_workflow", run=run)
+        self.assertTrue(self.system.dispatch.tick())
+        handoff = self.system.view(self.actor)["runs"][run]["handoffs"][0]
+        self.assertEqual((handoff["target_role"], handoff["next_step"]), ("产品", value))
+        self.op("template_override", project=self.project, node="requirements_review", text="项目负责人随后手动更新",
+                version=1, project_revision=2)
+        with self.assertRaisesRegex(PlatformError, "后续修改"):
+            self.op("rollback_template_improvement", run=self.run, change=fresh["id"], reason="恢复前一值")
+        self.assertEqual(self.system.view(self.actor)["runs"][run]["handoffs"][0]["next_step"], value)
+
     def test_knowledge_rejects_git_duplicates_and_stale_or_unimproved_versions(self):
         reviewer = Actor("Independent reviewer", self.actor.workspace, "editor", "knowledge-reviewer")
         viewer = Actor("Code reader", self.actor.workspace, "viewer", "knowledge-code-reader")

@@ -1,3 +1,4 @@
+import {templateImprovementCard, templateImprovementDialog, updateTemplateImprovementValue} from "./template-improvements.js";
 import {caseDelivery, caseRelease, caseReleaseControls, caseTask} from "./case-delivery.js";
 import {improvementCard, improvementDialog, prReviewPolicyCard, prReviewPolicyDialog} from "./improvement-events.js";
 import {caseRequirement, requirementImpact} from "./case-requirement.js";
@@ -381,10 +382,11 @@ function trackedLinks() {
 
 function templateSnapshot(template) {
   if (!template) return "";
-  const nodes = Object.entries(template.nodes).map(([id, {value, source, conflict}]) => [
+  const nodes = Object.entries(template.nodes).map(([id, {value, source, conflict, improvement, suspended}]) => [
     esc(templateNodeLabels[id] ?? id),
     `<span class="body-text">${esc(id === "test_deploy_policy" ? testDeployPolicyLabels[value] ?? value : value)}</span>`,
-    (source === "project" ? "项目覆盖" : "模板继承") + (conflict ? " · " + badge("template_conflict") : ""),
+    (source === "project" ? "项目覆盖" : "模板继承") + (conflict ? " · " + badge("template_conflict") : "")
+      + (suspended ? " · 改进暂停" : improvement ? ` · ${esc(improvement)}` : ""),
   ]);
   return `<details class="details"><summary>冻结模板 · v${esc(template.version)}
     · 项目修订 ${esc(template.project_revision)} · ${esc(templateModeLabels[template.mode])}</summary>
@@ -526,7 +528,7 @@ function workflowCard(run) {
       ? `默认开发模型 · ${esc(defaultModel.label)}（本机）。本地模型不可用时暂停开发。`
       : "本地默认模型尚未配置。"}</p>` : "";
     return card("岗位接力", empty("启用后，平台会按产品、业务系统开发、研发、测试的顺序派发和接单。") + readiness,
-      `<div class="actions">${btn("启动岗位接力", "start_workflow", {run: run.key}, "", owner)}
+      `<div class="actions">${btn("启动岗位接力", "start_workflow", {run: run.key, ...templateLaunchPreview(run)}, "", owner)}
       ${btn("启动模型开发", "ui:model_development", {run: run.key}, "primary", eligible && !!defaultModel)}</div>`);
   }
   const stages = (steps) => table(["岗位", "接单员工", "状态", "处理记录"], steps.map((step) => [
@@ -986,6 +988,7 @@ function trackedDetails(run) {
       ${deliveryTraceCard(run)}
       ${deliveryFrictionCard(run)}
       ${improvementCard(run, {esc, btn, card, time, canEdit: canEdit()})}
+      ${templateImprovementCard(run, {esc, btn, card, empty, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}
       ${knowledgeEvolutionCard(run, {esc, btn, card, empty, time, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}
       ${readTest ? workflowCard(run) + repairCard(run) + developmentCard(run) + integrationCard(run) + remoteDeliveryCard(run) : ""}
       ${modelApprovalsCard(run)}
@@ -1369,7 +1372,8 @@ function projectTemplateCard() {
   const inheritedVersion = template.inherited_version ?? template.version;
   const referenceArgs = {project: template.project, version: template.version, project_revision: template.project_revision};
   const nodeArgs = {...referenceArgs, node: node.id};
-  const canEditNode = !!activeProject && (node.id === "test_deploy_policy" ? isOwner() : canEdit());
+  const governed = !!node.override?.improvement;
+  const canEditNode = !!activeProject && (node.id === "test_deploy_policy" || governed ? isOwner() : canEdit());
   const nodeValue = (value) => esc(node.options?.find((option) => option.value === value)?.label ?? value);
   const reference = `<div class="rail-item"><div class="actions">
     ${badge(templateModeLabels[template.mode ?? "following"])}
@@ -1394,7 +1398,7 @@ function projectTemplateCard() {
       ${btn("编辑项目覆盖", "ui:template_override", nodeArgs, "small", canEditNode)}
       ${btn("更新全局节点", "ui:publish_template", nodeArgs, "small", isOwner() && !!activeProject)}
       ${btn("采用全局值", "resolve_template", {choice: "global", ...nodeArgs}, "small", canEditNode && !!node.override)}
-      ${btn("保留项目值", "resolve_template", {choice: "project", ...nodeArgs}, "small", canEditNode && !!node.conflict)}</div>
+      ${btn("保留项目值", "resolve_template", {choice: "project", ...nodeArgs}, "small", canEditNode && !!node.conflict && !governed)}</div>
     <details class="details"><summary>全局版本记录</summary>${versions.map((item) =>
       `<div class="rail-item"><h3>v${esc(item.version)}${item.version === template.version ? " · 最新" : ""}</h3>
         <p class="micro body-text">${[templateNodeLabels[item.changed_node] ?? item.changed_node, item.published_by, item.at && time(item.at)]
@@ -1481,6 +1485,9 @@ function settings() {
 
 function render() {
   if (!data) return;
+  const detailRows = "[data-improvement-child], [data-template-change]";
+  const detailId = element => element.dataset.improvementChild ?? element.dataset.templateChange;
+  const expanded = new Set([...app.querySelectorAll(detailRows)].filter(element => element.open).map(detailId));
   const page = currentPage();
   const view = {home: dashboard, requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings}[page];
   const section = parentViews[page] ?? page;
@@ -1496,6 +1503,9 @@ function render() {
     </aside><main class="main"><header class="top"><div class="crumb"><span>工作区</span><span aria-hidden="true">/</span><strong>${entry(page)[0]}</strong></div>
       <div class="actions">${badge("本地研发环境")} ${btn("新建需求", "ui:create", {}, "small", canEdit() && !!Object.keys(data.projects).length)}</div>
     </header><div class="content">${view()}</div></main></div><dialog class="dialog" aria-labelledby="dialog-title" id="dialog"></dialog>`;
+  for (const element of app.querySelectorAll(detailRows)) {
+    if (expanded.has(detailId(element))) element.open = true;
+  }
   app.setAttribute("aria-busy", "false");
 }
 
@@ -1525,15 +1535,23 @@ function modelScopeFields(run, frozen) {
     ${multi ? `<label>仓库依赖<textarea name="dependencies" maxlength="4000" placeholder="每行填 下游仓库:上游仓库">${esc(edges?.join("\n"))}</textarea></label>` : ""}`;
 }
 
+function templateLaunchPreview(run) {
+  const project = data.requirements[run.requirement]?.project;
+  const template = data.project_templates?.[project];
+  return template?.inherited_version != null && template.project_revision != null
+    ? {template_version: template.inherited_version, template_project_revision: template.project_revision,
+       template_sha256: data.template_runtime_sha256?.[project]} : null;
+}
+
 function modelLaunchOptions(run, retry) {
   if (retry) return {fields: "", payload: {run: run.key}};
   const project = data.requirements[run.requirement]?.project;
   const template = data.project_templates?.[project];
-  const policy = template?.nodes?.test_deploy_policy?.effective;
-  const freeze = template?.inherited_version != null && template.project_revision != null
-    ? {template_version: template.inherited_version, template_project_revision: template.project_revision} : null;
-  const deploy = run.tasks.length > 1 ? `<label class="checkbox"><input type="checkbox" name="deploy_to_test"${policy === "manual" ? "" : " checked"}>
-    联调通过后自动部署到测试环境</label>` : "";
+  const paused = data.template_suspensions?.[project]?.includes("test_deploy_policy");
+  const policy = paused ? "manual" : template?.nodes?.test_deploy_policy?.effective;
+  const freeze = templateLaunchPreview(run);
+  const deploy = run.tasks.length > 1 ? `<label class="checkbox"><input type="checkbox" name="deploy_to_test"${policy === "manual" ? "" : " checked"}${paused ? " disabled" : ""}>
+    联调通过后自动部署到测试环境</label>${paused ? '<p class="micro">模板改进待复核，联调通过后可手动申请测试部署。</p>' : ""}` : "";
   const remotes = data.remote_git_repositories ?? [];
   const publish = run.tasks.every((task) => remotes.some((item) => item.repo === task.repo
     && item.id === task.git_source?.id && item.publication_ready)) ?
@@ -1689,6 +1707,9 @@ async function action(name, payload, button) {
       propose_delivery_knowledge: "知识候选已保存", evaluate_delivery_knowledge: "独立校验已完成",
       approve_delivery_knowledge: "知识版本已生效", reject_delivery_knowledge: "知识候选已驳回",
       rollback_delivery_knowledge: "知识版本已回退",
+      propose_template_improvement: "模板改进候选已提交", evaluate_template_improvement: "模板独立核对已登记",
+      approve_template_improvement: "项目模板已更新", reject_template_improvement: "模板候选已驳回",
+      rollback_template_improvement: "项目模板已回退",
       set_access_grant: "项目授权已保存", revoke_access_grant: "项目授权已撤销",
       set_test_approval_policy: "测试发布审批策略已保存", request_test_approval: "测试发布申请已提交",
       approve_test_approval: "测试发布已批准", reject_test_approval: "测试发布已驳回",
@@ -1718,7 +1739,7 @@ async function action(name, payload, button) {
       "deploy", "retry_release", "deploy_test", "request_preproduction", "approve_preproduction", "reject_preproduction",
       "retry_workflow", "switch_development_model", "review_delivery_friction", "set_pr_review_automation",
       "retry_pr_review_automation"].includes(name)
-      || name.endsWith("_delivery_knowledge") || name.endsWith("_delivery_improvement")
+      || name.endsWith("_delivery_knowledge") || name.endsWith("_delivery_improvement") || name.endsWith("_template_improvement")
       || (name === "start_workflow" && (payload.template_version != null || payload.development_model != null));
     if ([403, 404].includes(error.status) || refreshOnConflict && error.status === 409) {
       try {
@@ -1765,6 +1786,9 @@ app.addEventListener("click", async (event) => {
   }
   if (name === "ui:set_pr_review_automation") {
     return prReviewPolicyDialog(data.pr_review_policies?.[payload.project], payload, {dialog, esc});
+  }
+  if (name.startsWith("ui:") && name.endsWith("_template_improvement")) {
+    return templateImprovementDialog(name.slice(3), payload, data.runs[payload.run], {dialog, esc});
   }
   if (name.startsWith("ui:") && name.endsWith("_delivery_knowledge")) {
     return knowledgeEvolutionDialog(name.slice(3), payload, data.runs[payload.run], {esc, dialog});
@@ -1906,7 +1930,7 @@ app.addEventListener("submit", async (event) => {
   const stored = JSON.parse(form.dataset.payload || "{}");
   if (form.dataset.form === "access") return action(form.dataset.verb, grantPayload(stored, fields), form.querySelector("button[type=submit]"));
   const payload = {...stored, ...Object.fromEntries(fields)};
-  if (form.dataset.verb === "evaluate_delivery_knowledge") {
+  if (["evaluate_delivery_knowledge", "evaluate_template_improvement"].includes(form.dataset.verb)) {
     const [requirement, version] = payload.fixture.split(":");
     delete payload.fixture;
     Object.assign(payload, {requirement, version: Number(version)});
@@ -1945,6 +1969,10 @@ app.addEventListener("submit", async (event) => {
 });
 
 app.addEventListener("change", (event) => {
+  if (event.target.id === "template-improvement-node") {
+    const {run} = JSON.parse(event.target.form.dataset.payload);
+    updateTemplateImprovementValue(event.target, data.runs[run], esc);
+  }
   updateRepositoryAccess(event.target);
   if (event.target.id === "external-model-request") {
     document.getElementById("external-model-endpoint").textContent = event.target.selectedOptions[0]?.dataset.endpoint ?? "";
@@ -2036,13 +2064,8 @@ async function refreshWorkflows() {
       else render();
     } else if (!document.querySelector("dialog[open]") &&
         JSON.stringify(visible) !== JSON.stringify(visibleWorkflowRuns(updated))) {
-      const expanded = new Set([...document.querySelectorAll("[data-improvement-child][open]")]
-        .map(element => element.dataset.improvementChild));
       data = updated;
       render();
-      for (const element of document.querySelectorAll("[data-improvement-child]")) {
-        if (expanded.has(element.dataset.improvementChild)) element.open = true;
-      }
     }
   } catch (error) {
     if (error.status === 401 && !busy && data === original && location.hash === route) await boot();

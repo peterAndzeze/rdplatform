@@ -28,6 +28,7 @@ STATIC = {
     "/case-knowledge.js": ("case-knowledge.js", "text/javascript; charset=utf-8"),
     "/knowledge-evolution.js": ("knowledge-evolution.js", "text/javascript; charset=utf-8"),
     "/improvement-events.js": ("improvement-events.js", "text/javascript; charset=utf-8"),
+    "/template-improvements.js": ("template-improvements.js", "text/javascript; charset=utf-8"),
     "/maintenance.js": ("maintenance.js", "text/javascript; charset=utf-8"),
     "/access.js": ("access.js", "text/javascript; charset=utf-8"),
 }

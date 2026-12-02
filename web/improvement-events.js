@@ -6,6 +6,7 @@ const sources = {
   pull_request_review_comment: "PR 评审评论",
   reviewed_pr_comment: "已研判的 PR 评论",
   knowledge_source_recheck: "知识来源待复核",
+  template_source_recheck: "模板改进待复核",
   workflow_run: "远程 CI 失败",
 };
 
@@ -37,7 +38,7 @@ function evidenceDetails(event, esc) {
     ref.workflow_id ? `工作流 ${ref.workflow_id} · 执行 ${ref.id} · 第 ${ref.run_attempt} 次 · ${ref.conclusion}` : "",
     ref.revision ? `摩擦复核 ${ref.revision}` : ""].filter(Boolean).join(" · ");
   return `<p class="body-text">${esc(sources[event.source])}${coordinates ? ` · ${esc(coordinates)}` : ""}</p>
-    ${[ref.group, ref.head, ref.base, ref.request, ref.trace, ref.affected_knowledge,
+    ${[ref.group, ref.head, ref.base, ref.request, ref.trace, ref.affected_knowledge, ref.affected_template,
       ...(ref.evidence ?? []), ...(event.knowledge_items ?? (event.knowledge ? [event.knowledge] : []))].filter(Boolean).map(id =>
       `<p class="micro mono">${esc(id)}</p>`).join("")}
     ${Object.entries(ref.commits ?? {}).map(([repo, commit]) => `<p class="micro mono">${esc(repo)} · ${esc(commit)}</p>`).join("")}`;
@@ -53,8 +54,10 @@ export function improvementCard(run, ui) {
     const payload = {run: run.key, child: child.id, revision: child.revision};
     const events = child.events.map(event => {
       const source = run.knowledge_evolution?.pr_sources?.[event.id];
+      const workflow = run.template_improvement?.sources?.[event.id];
       const proof = event.resolved_by;
       const result = proof?.knowledge ? `替换知识 ${proof.knowledge}`
+        : proof?.template_change ? `项目模板变更 ${proof.template_change}`
         : proof ? `后续通过回执 ${proof.trace ?? `CI ${proof.id} · 第 ${proof.run_attempt} 次`}` : "";
       return `<article class="rail-item">
         ${evidenceDetails(event, esc)}${analysisDetails(event.analysis, esc)}
@@ -63,6 +66,9 @@ export function improvementCard(run, ui) {
         ${btn("提交 PR 知识候选", "ui:propose_delivery_knowledge",
           {run: run.key, candidate: event.id, source_kind: "pr_review", revision: source?.revision}, "small",
           editable && event.state === "open" && !!source)}
+        ${btn("提交模板改进", "ui:propose_template_improvement",
+          {run: run.key, event: event.id, revision: workflow?.revision}, "small",
+          editable && event.state === "open" && !!workflow)}
         </article>`;
     }).join("");
     const analysis = review ? child.events.find(event => event.active)?.analysis : null;

@@ -47,7 +47,7 @@ def _assign(board, event, kind, repo):
     if previous and previous is not child:
         previous["revision"] += 1
     child["revision"] += 1
-    for field in ("knowledge", "completed_at", "resolved_by", "withdrawn_at"):
+    for field in ("knowledge", "template_changes", "completed_at", "resolved_by", "withdrawn_at"):
         event.pop(field, None)
     event.update(child=child["id"], active=True, state="open")
 
@@ -97,12 +97,12 @@ def registered_group(state, run):
     return group if group and delivery.get("group") == group else None
 
 
-def knowledge_source(state, run, identifier):
+def reviewed_pr_source(state, run, identifier, kind):
     board = _board(state, run)
     event = (board or {}).get("events", {}).get(identifier)
     if (not event or event["source"] != "reviewed_pr_comment" or not event["active"]
-            or board["children"][event["child"]]["kind"] != "knowledge"
-            or (event["state"] != "open" and not event.get("knowledge"))):
+            or board["children"][event["child"]]["kind"] != kind
+            or (event["state"] != "open" and not event.get("knowledge" if kind == "knowledge" else "template_changes"))):
         return None
     proof = event["evidence"]
     parent = board["events"].get(proof["intake"])
@@ -125,13 +125,44 @@ def knowledge_source(state, run, identifier):
                for row in delivery.get("repositories", ())):
         return None
     decisions = board["children"][parent["child"]]["decisions"]
-    if not decisions or decisions[-1]["resolution"] != "knowledge":
+    if not decisions or decisions[-1]["resolution"] != kind:
         return None
     route = decisions[-1]
     return {"revision": revision, "evidence": [parent["id"], identifier],
             "pr": {**{key: proof[key] for key in (*coordinates, "group")},
                    "reviewed_by": route["actor"], "reviewed_at": route["at"],
                    "model_request": (route.get("model_suggestion") or {}).get("request")}}
+
+
+def knowledge_source(state, run, identifier):
+    return reviewed_pr_source(state, run, identifier, "knowledge")
+
+
+def workflow_source(state, run, identifier):
+    board = _board(state, run)
+    event = (board or {}).get("events", {}).get(identifier)
+    if not event or not event["active"] or board["children"][event["child"]]["kind"] != "workflow":
+        return None
+    if event["source"] == "reviewed_pr_comment":
+        candidate = reviewed_pr_source(state, run, identifier, "workflow")
+        return {**candidate, "kind": "pr_review"} if candidate else None
+    if event["source"] != "confirmed_friction" or (event["state"] != "open" and not event.get("template_changes")):
+        return None
+    proof = event["evidence"]
+    reviews = state.get("delivery_friction_reviews", {}).get(run["key"], {}).get(proof["candidate"])
+    if (not reviews or reviews[-1]["status"] != "confirmed" or reviews[-1]["classification"] != "workflow_tool"
+            or proof["revision"] != reviews[-1]["revision"]):
+        return None
+    return {"kind": "friction", "revision": proof["revision"], "evidence": [identifier, *proof["evidence"]]}
+
+
+def finish_template_source(state, run, identifier, change):
+    board = _board(state, run)
+    event = board["events"][identifier]
+    linked = event.setdefault("template_changes", [])
+    if change not in linked:
+        linked.append(change)
+        _resolve_event(board, event, {"template_change": change})
 
 
 def reopen_knowledge_recheck(state, item):

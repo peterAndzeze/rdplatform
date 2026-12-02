@@ -631,6 +631,89 @@ class RemotePublicationTests(unittest.TestCase):
                             rationale="检查读取方按固定字段取值", boundary="单仓的回执", reusable="同一仓后续交付")
         self.assertEqual(candidate["source"]["pr"]["group"], run["remote_delivery"]["group"]["id"])
 
+    def test_reviewed_workflow_event_requires_independent_preview_before_local_template_activation(self):
+        self.launch()
+        run = self.drain()
+        target = run["remote_delivery"]["repositories"][0]
+        reviewer = Actor("独立流程核对员", self.owner.workspace, "editor", "workflow-template-reviewer")
+        maintenance.register_bootstrap(self.platform.store, (self.owner, reviewer))
+        self.op("set_access_grant", project=self.project, kind="member", subject=reviewer.identity,
+                repos=list(self.repos), environments={"test": ["read"]})
+        self.assertEqual(self.submit_review_comment(target, 104, "Automate test deployments after verified integration."),
+                         "accepted")
+        board = self.platform.view(self.owner)["runs"][self.run]["improvement"]
+        child = next(item for item in board["children"] if item["kind"] == "review")
+        self.op("route_delivery_improvement", run=self.run, child=child["id"], revision=child["revision"],
+                reason="已复核交付流程中的测试部署要求", resolution="workflow")
+        board = self.platform.view(self.owner)["runs"][self.run]["improvement"]
+        derived = next(item for item in board["children"] if item["kind"] == "workflow")["events"][0]
+        proposal = self.op("propose_template_improvement", run=self.run, event=derived["id"],
+                           revision=1, node="test_deploy_policy", value="automatic", reason="减少联调通过后人工排队")
+        args = {"run": self.run, "change": proposal["id"]}
+        with self.assertRaisesRegex(PlatformError, "独立"):
+            self.op("approve_template_improvement", **args)
+        requirement = "两仓联调通过后自动排队测试部署，仍允许明确改选手动部署。"
+        fixture = self.op("create_requirement", project=self.project, title="验证联调后自动部署", source=requirement)
+        self.op("confirm", requirement=fixture["id"], version=1)
+        evaluation = {**args, "requirement": fixture["id"], "version": 1,
+                      "expected": "automatic", "reason": "仅在预设联调通过后排队"}
+        with self.assertRaisesRegex(PlatformError, "正文"):
+            self.platform.apply(reviewer, "evaluate_template_improvement", {**evaluation, "excerpt": "原文中没有的描述"})
+        review = self.platform.apply(reviewer, "evaluate_template_improvement", {**evaluation, "excerpt": requirement})
+        self.assertTrue(review["passed"])
+        self.assertFalse(review["before"]["eligible"])
+        self.assertEqual(review["after"]["eligible"], True)
+        self.assertEqual(review["after"]["explicit_manual"], False)
+        approved = self.op("approve_template_improvement", **args)
+        self.assertEqual(approved["status"], "approved")
+        view = self.platform.view(self.owner)
+        old_hash = view["template_runtime_sha256"][self.project]
+        self.assertEqual(view["project_templates"][self.project]["nodes"]["test_deploy_policy"]["effective"], "automatic")
+        self.assertEqual(view["runs"][self.run]["workflow"]["template"]["nodes"]["test_deploy_policy"]["value"], "workflow_default")
+        later = self.op("start_delivery", requirement=fixture["id"], version=1)
+        flow = self.op("start_workflow", run=later["key"], development_model=self.model,
+                       source_paths="one:check.py\ntwo:check.py", dependencies="two:one",
+                       template_version=1, template_project_revision=1)
+        self.assertTrue(flow["deploy_to_test"])
+        self.assertEqual(flow["template"]["nodes"]["test_deploy_policy"]["improvement"], proposal["id"])
+        changed = {"repository": {"full_name": target["repository"]}, "action": "edited",
+                   "pull_request": {"number": target["pull"], "head": {"sha": target["commit"], "ref": target["branch"]}},
+                   "comment": {"id": 104, "body": "Pause automatic deployments pending review.", "commit_id": target["commit"],
+                               "updated_at": "2026-12-02T02:01:00Z", "user": {"type": "User"}}}
+        scope = {"workspace": self.owner.workspace, "project": self.project, "repo": target["repo"],
+                 "remote_repository": target["repository"]}
+        self.assertEqual(self.platform.receive_improvement_event(scope, "pull_request_review_comment", changed), "accepted")
+        with self.assertRaisesRegex(PlatformError, "停用或待复核"):
+            self.op("approve_template_improvement", **args)
+        view = self.platform.view(self.owner)
+        self.assertTrue(view["runs"][later["key"]]["workflow"]["deploy_to_test"])
+        self.assertIn("test_deploy_policy", view["template_suspensions"][self.project])
+        recheck = next(event for child in view["runs"][self.run]["improvement"]["children"] for event in child["events"]
+                       if event["source"] == "template_source_recheck")
+        self.assertEqual(recheck["evidence"]["affected_template"], proposal["id"])
+        paused_req = self.op("create_requirement", project=self.project, title="验证模板暂停", source="更新两个仓库的回执")
+        self.op("confirm", requirement=paused_req["id"], version=1)
+        paused = self.op("start_delivery", requirement=paused_req["id"], version=1)
+        outset = {"run": paused["key"], "development_model": self.model,
+                  "source_paths": "one:check.py\ntwo:check.py", "dependencies": "two:one",
+                  "template_version": 1, "template_project_revision": 1}
+        with self.assertRaisesRegex(PlatformError, "模板已变化"):
+            self.op("start_workflow", **outset, template_sha256=old_hash)
+        with self.assertRaisesRegex(PlatformError, "手动申请"):
+            self.op("start_workflow", **outset, deploy_to_test=True)
+        paused_flow = self.op("start_workflow", **outset)
+        self.assertFalse(paused_flow.get("deploy_to_test"))
+        self.assertTrue(paused_flow["template"]["nodes"]["test_deploy_policy"]["suspended"])
+        self.op("template_override", project=self.project, node="integration_review", text="保留不相关的联调修订",
+                version=1, project_revision=1)
+        self.op("rollback_template_improvement", **args, reason="恢复继承的测试策略")
+        view = self.platform.view(self.owner)
+        self.assertEqual(view["project_templates"][self.project]["nodes"]["test_deploy_policy"]["effective"], "workflow_default")
+        self.assertEqual(view["project_templates"][self.project]["nodes"]["integration_review"]["effective"], "保留不相关的联调修订")
+        same_event = next(event for child in view["runs"][self.run]["improvement"]["children"] for event in child["events"]
+                          if event["id"] == recheck["id"])
+        self.assertEqual(same_event["resolved_by"]["action"], "rollback")
+
     def test_pr_ci_and_stage_receipts_reference_same_group(self):
         self.launch()
         self.forge.held_ci = True

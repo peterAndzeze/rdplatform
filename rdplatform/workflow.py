@@ -9,7 +9,7 @@ from threading import Event, Thread
 from time import time
 from uuid import uuid4
 
-from . import access, delivery_trace, handoff, improvement_events, model_approvals, remote_pr, repair_exploration, repair_skills
+from . import access, delivery_trace, handoff, improvement_events, model_approvals, remote_pr, repair_exploration, repair_skills, template_improvements, templates
 from .development import model_descriptor
 from .domain import Actor, DEFAULT_EMPLOYEES, PlatformError, activity, now
 from .models import is_local
@@ -407,7 +407,8 @@ class Dispatcher:
             prior = previous.get("assignee")
             if _stage_allowed(state, run, previous, prior):
                 sender = _actor(prior, workspace)
-        next_step = "依据固定联调失败回执修复原需求并重新提交" if repair else step["title"]
+        next_step = ("依据固定联调失败回执修复原需求并重新提交" if repair else
+                     templates.handoff_guidance(flow.get("template"), step["id"], step["title"]))
         packet = handoff.prepare_handoff(state, run, {"target_role": step["role"], "next_step": next_step}, sender)
         receiver = _actor(employee, workspace)
         handoff.accept_handoff(state, run, {"handoff": packet["id"]}, receiver)
@@ -639,6 +640,7 @@ class Dispatcher:
             if receipt.get("remote_delivery"):
                 run["remote_delivery"] = receipt["remote_delivery"]
                 improvement_events.reconcile_publication(state, run)
+            template_improvements.reconcile(state, access.project_for_run(state, run))
             run["workflow"]["code_revision"] = run["code_revision"]
             if run.get("commit_group"):
                 step["receipt"]["group"] = run["commit_group"]["id"]

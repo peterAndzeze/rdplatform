@@ -146,22 +146,26 @@ def _history(binding, event, version, actor, node=None):
     binding["history"] = [*binding.get("history", [])[-49:], record]
 
 
-def _allow_override(actor, identifier):
+def _allow_override(actor, identifier, binding):
     if identifier == "test_deploy_policy" and actor.role != "owner":
         raise PlatformError("测试部署策略由工作空间负责人配置", 403)
+    if binding["overrides"].get(identifier, {}).get("improvement") and actor.role != "owner":
+        raise PlatformError("已批准的模板改进由工作空间负责人维护", 403)
 
 
-def override(state, actor, payload):
+def override(state, actor, payload, *, improvement=None):
     project = _project(state, payload)
     catalog = _catalog(state)
     _expected(catalog, payload)
     identifier = _node(payload)
-    _allow_override(actor, identifier)
     binding = _write_binding(catalog, project, payload, require_revision="node" in payload)
+    _allow_override(actor, identifier, binding)
     value = _value(payload, identifier)
     version = _referenced(catalog, binding)
     inherited = catalog["versions"][str(version)]["nodes"][identifier]
     binding["overrides"][identifier] = {"value": value, "base_version": version, "base_value": inherited}
+    if improvement:
+        binding["overrides"][identifier]["improvement"] = improvement
     binding["revision"] += 1
     _history(binding, "更新覆盖", version, actor, identifier)
     activity(state, "更新项目模板节点", SCHEMA[identifier]["label"], project, actor=actor)
@@ -173,14 +177,16 @@ def resolve(state, actor, payload):
     catalog = _catalog(state)
     _expected(catalog, payload)
     identifier = _node(payload)
-    _allow_override(actor, identifier)
     binding = _write_binding(catalog, project, payload, require_revision="node" in payload)
+    _allow_override(actor, identifier, binding)
     choice = payload.get("choice")
     current = binding["overrides"].get(identifier)
     if choice not in ("global", "project"):
         raise PlatformError("请选择适用的覆盖处理选项", 400)
     if not current:
         return view(state, project)
+    if choice == "project" and current.get("improvement"):
+        raise PlatformError("模板改进的继承设置变化后须重新核对和审批", 409)
     if choice == "global":
         del binding["overrides"][identifier]
     else:
@@ -217,22 +223,50 @@ def reference(state, actor, payload):
     return view(state, project)
 
 
+def restore_override(state, actor, project, identifier, prior):
+    catalog = _catalog(state)
+    binding = catalog["projects"][project]
+    if prior is None:
+        del binding["overrides"][identifier]
+    else:
+        binding["overrides"][identifier] = deepcopy(prior)
+    binding["revision"] += 1
+    _history(binding, "回退改进覆盖", _referenced(catalog, binding), actor, identifier)
+    activity(state, "回退项目模板改进", SCHEMA[identifier]["label"], project, actor=actor)
+    return view(state, project)
+
+
+def snapshot_sha256(snapshot):
+    content = {key: value for key, value in snapshot.items() if key != "sha256"}
+    return sha256(json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def handoff_guidance(snapshot, stage, fallback):
+    identifier = {"product": "requirements_review", "review": INTEGRATION}.get(stage)
+    node = (snapshot or {}).get("nodes", {}).get(identifier, {})
+    return node["value"] if node.get("improvement") and not node.get("suspended") else fallback
+
+
 def freeze(state, project):
     template = view(state, project)
     snapshot = {"id": TEMPLATE, "project": project, "version": template["inherited_version"],
                 "project_revision": template["project_revision"], "mode": template["mode"],
                 "nodes": {identifier: {"value": node["effective"],
                                        "source": "project" if node["override"] else "global",
-                                       "conflict": node["conflict"]} for identifier, node in template["nodes"].items()}}
-    snapshot["sha256"] = sha256(json.dumps(snapshot, ensure_ascii=False, sort_keys=True,
-                                            separators=(",", ":")).encode()).hexdigest()
+                                       "conflict": node["conflict"],
+                                       **({"improvement": node["override"]["improvement"]}
+                                          if (node["override"] or {}).get("improvement") else {})}
+                          for identifier, node in template["nodes"].items()}}
+    snapshot["sha256"] = snapshot_sha256(snapshot)
     return snapshot
 
 
 def require_preview(snapshot, payload):
-    for field, key in (("template_version", "version"), ("template_project_revision", "project_revision")):
-        if field in payload and (type(payload[field]) is not int or payload[field] != snapshot[key]):
-            raise PlatformError("交付所用模板已变化，请刷新后重新启动")
+    for field, key in (("template_version", "version"), ("template_project_revision", "project_revision"),
+                       ("template_sha256", "sha256")):
+        expected = snapshot[key]
+        if field in payload and (type(payload[field]) is not type(expected) or payload[field] != expected):
+            raise PlatformError("交付所用模板已变化，请刷新后重新启动", 409)
 
 
 def deployment_default(snapshot, requested, *, eligible, versioned):

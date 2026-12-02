@@ -1,0 +1,94 @@
+const statuses = {submitted: "待审", approved: "已批准", rejected: "已驳回", rolled_back: "已回退"};
+const screens = {eligible: "已配置联调的新交付", ineligible: "缺少联调配置", legacy: "旧版启动入口", explicit_manual: "明确选择手动"};
+const rowValue = (spec, value) => spec?.options?.find(option => option.value === value)?.label ?? value;
+const title = (item, board) => `${board.nodes[item.node].label} · ${rowValue(board.nodes[item.node], item.value)}`;
+
+function comparison(proof, spec, esc) {
+  const values = Object.keys(proof.after).filter(key => key !== "value");
+  const label = value => typeof value === "boolean" ? (value ? "自动排队" : "不自动排队") : (value ?? "岗位默认提示");
+  return `<div class="rail-item">
+    <p>${esc(proof.requirement)} v${esc(proof.version)} · ${proof.passed ? "独立核对通过" : "独立核对未通过"}
+      · ${esc(proof.by.name)}</p>
+    <p class="body-text">预期 ${esc(rowValue(spec, proof.expected.value))} · ${esc(proof.reason)}</p>
+    ${proof.excerpt ? `<p class="micro">需求原文 ${esc(proof.excerpt)}</p>` : ""}
+    ${values.map(key => `<p class="micro">${esc(screens[key] ?? "岗位交接")} ·
+      ${esc(label(proof.before[key]))} → ${esc(label(proof.after[key]))}</p>`).join("")}
+    <p class="micro">其余节点 ${proof.untouched_nodes ? "保持原值" : "发生变化"}</p>
+    <p class="micro mono">${esc(proof.source_sha256)}</p></div>`;
+}
+
+export function templateImprovementCard(run, ui) {
+  const board = run.template_improvement;
+  if (!board) return "";
+  const {esc, btn, card, empty, canEdit, isOwner, actor} = ui;
+  const entries = [...board.candidates].reverse().map(item => {
+    const payload = {run: run.key, change: item.id};
+    const pr = item.source.pr;
+    const source = pr ? `${pr.repo} · PR #${pr.pull} · 评论 #${pr.comment} · 来源 v${item.source.revision}`
+      : `摩擦复核 v${item.source.revision}`;
+    const active = item.active ? item.suspended ? " · 暂停使用" : " · 生效中" : "";
+    const controls = [
+      btn("独立核对", "ui:evaluate_template_improvement", payload, "small", item.usable && canEdit && item.author.id !== actor),
+      btn("批准模板变更", "ui:approve_template_improvement", payload, "small",
+          item.usable && isOwner && item.evaluations.at(-1)?.passed),
+      btn("驳回模板候选", "ui:reject_template_improvement", payload, "small", isOwner && item.status === "submitted"),
+      btn("回退模板变更", "ui:rollback_template_improvement", payload, "small", isOwner && item.can_rollback),
+    ].join("");
+    const spec = board.nodes[item.node];
+    return `<details class="details" data-template-change="${esc(item.id)}">
+      <summary>${esc(title(item, board))} · ${esc(statuses[item.status])}${esc(active)}</summary>
+      <div class="rail-item"><p class="body-text">原值 ${esc(rowValue(spec, item.before.node.effective))} ·
+        项目修订 ${esc(item.before.project_revision)}</p>
+      <p class="body-text">${esc(item.reason)}</p><p class="micro">${esc(source)}</p>
+      ${pr ? `<p class="micro mono">${esc(pr.group)} · ${esc(pr.head)}</p>` : ""}
+      ${item.status === "submitted" && !item.usable ? '<p class="micro">模板或事件来源已变化，请依据当前记录重提。</p>' : ""}
+      ${item.active && item.suspended ? `<p class="micro">改进暂停用于新交付。${item.node === "test_deploy_policy" ? "测试部署使用手动方式。" : "岗位交接使用默认指引。"}历史交付保留冻结值。</p>` : ""}
+      ${item.rollback ? `<p class="body-text">${esc(item.rollback.reason)}</p>` : ""}
+      ${item.evaluations.length ? `<details class="details"><summary>独立核对记录</summary>
+        ${item.evaluations.map(proof => comparison(proof, spec, esc)).join("")}</details>` : ""}
+      <div class="actions">${controls}</div></div></details>`;
+  }).join("");
+  return card("事件驱动模板改进", entries || empty("从已确认的流程事件提交候选。"));
+}
+
+function valueInput(spec, field, label, esc) {
+  return spec.options
+    ? `<label>${esc(label)}<select name="${field}" required><option value="">请选择</option>${spec.options.map(row =>
+      `<option value="${esc(row.value)}">${esc(row.label)}</option>`).join("")}</select></label>`
+    : `<label>${esc(label)}<textarea name="${field}" maxlength="500" required></textarea></label>`;
+}
+
+export function updateTemplateImprovementValue(select, run, esc) {
+  const spec = run?.template_improvement?.nodes[select.value];
+  const field = select.form.querySelector("[data-template-improvement-value]");
+  if (spec && field) field.innerHTML = valueInput(spec, "value", "候选值", esc);
+}
+
+export function templateImprovementDialog(name, payload, run, ui) {
+  const {dialog, esc} = ui;
+  const board = run?.template_improvement;
+  if (!board) return;
+  const reason = '<label>处理依据<input name="reason" maxlength="400" required></label>';
+  if (name === "propose_template_improvement") {
+    const options = Object.entries(board.nodes);
+    return dialog("提交模板改进候选", name, `<label>模板节点<select id="template-improvement-node" name="node" required>
+      ${options.map(([id, spec]) => `<option value="${esc(id)}">${esc(spec.label)}</option>`).join("")}</select></label>
+      <div data-template-improvement-value>${valueInput(options[0][1], "value", "候选值", esc)}</div>${reason}`, payload, "提交候选");
+  }
+  const item = board.candidates.find(row => row.id === payload.change);
+  if (!item) return;
+  if (name === "evaluate_template_improvement") {
+    const fixtures = board.targets.map(req => `<option value="${esc(req.id)}:${esc(req.version)}">${esc(req.title)} · v${esc(req.version)}</option>`).join("");
+    return dialog("独立核对模板改进", name, `<p class="body-text">引用同项目另一条已确认需求，填写独立预期并预演模板设置。</p>
+      <label>独立需求<select name="fixture" required><option value="">请选择</option>${fixtures}</select></label>
+      <label>支持独立预期的需求原文<input name="excerpt" maxlength="240" required></label>
+      ${valueInput(board.nodes[item.node], "expected", "独立预期", esc)}${reason}`, payload, "执行核对");
+  }
+  if (name === "approve_template_improvement") {
+    return dialog("批准项目模板变更", name, `<p class="body-text">${esc(title(item, board))} 将用于该项目新启动的交付。</p>`, payload, "确认批准");
+  }
+  if (name === "reject_template_improvement") return dialog("驳回模板候选", name, reason, payload, "确认驳回");
+  if (name === "rollback_template_improvement") {
+    return dialog("回退项目模板变更", name, `<p class="body-text">将尝试恢复该节点原来的项目覆盖或继承关系。</p>${reason}`, payload, "确认回退");
+  }
+}

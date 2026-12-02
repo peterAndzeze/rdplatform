@@ -20,7 +20,7 @@ from .domain import (
 from .git_workspace import GitWorkspace, segment
 from . import access, deployments, development, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, remote_git, remote_pr, repair_exploration, repair_skills
-from . import delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation
+from . import delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
 from .store import Store
 from .tracked import RepoBinding, TrackedDelivery, configured_integrations, default_bindings, default_integrations
@@ -34,7 +34,7 @@ EDITOR = {
     "approve_preproduction", "reject_preproduction", "request_test_approval", "approve_test_approval", "reject_test_approval",
     model_approvals.REQUEST,
     delivery_trace.FEEDBACK, delivery_friction.REVIEW,
-} | delivery_knowledge.EDITOR_ACTIONS | improvement_events.ACTIONS | {pr_review_automation.RETRY}
+} | delivery_knowledge.EDITOR_ACTIONS | improvement_events.ACTIONS | template_improvements.EDITOR_ACTIONS | {pr_review_automation.RETRY}
 OWNER = {
     "preview_project", "create_project", "sync_git_repository", "promote_skill", "rollback_skill",
     "publish_template", "set_policy", "model_probe", "start_workflow", "retry_workflow", "configure_employees",
@@ -42,7 +42,7 @@ OWNER = {
     "set_template_reference", "set_test_approval_policy",
     "activate_release_skill", "rollback_release_skill", "set_release_skill_policy", "approve_repair_skill", "rollback_repair_skill",
     "set_repair_exploration_policy", "request_known_skill_regression",
-} | model_approvals.OWNER_ACTIONS | delivery_knowledge.OWNER_ACTIONS | {pr_review_automation.SET_POLICY}
+} | model_approvals.OWNER_ACTIONS | delivery_knowledge.OWNER_ACTIONS | template_improvements.OWNER_ACTIONS | {pr_review_automation.SET_POLICY}
 DELIVERY = {
     "start_delivery", "observe_receipt", "run_model", "handoff", "validate", "deploy", "retry_release",
     "preview_case", "preview_case_context",
@@ -52,7 +52,8 @@ DELIVERY = {
 ENVIRONMENT_OPERATIONS = {
     "preview_case": ("test", "test"), "validate": ("test", "test"), "tracked_validate": ("test", "test"),
     delivery_trace.FEEDBACK: ("test", "read"), delivery_friction.REVIEW: ("test", "read"),
-    **dict.fromkeys(delivery_knowledge.ACTIONS | improvement_events.ACTIONS | {pr_review_automation.RETRY}, ("test", "read")),
+    **dict.fromkeys(delivery_knowledge.ACTIONS | improvement_events.ACTIONS | template_improvements.ACTIONS
+                    | {pr_review_automation.RETRY}, ("test", "read")),
     "prepare_handoff": ("test", "read"), "accept_handoff": ("test", "read"),
     "explore": ("test", "read"), "run_skill": ("test", "read"),
     "deploy": ("test", "deploy"), "deploy_test": ("test", "deploy"), "retry_release": ("test", "recover"),
@@ -276,6 +277,8 @@ class Platform:
                 run["trace"] = delivery_trace.public(state, stored)
                 run["friction"] = delivery_friction.public(state, stored)
                 run["knowledge_evolution"] = delivery_knowledge.public(state, stored)
+                if candidate := template_improvements.public(state, stored):
+                    run["template_improvement"] = candidate
                 if improvement := improvement_events.public(state, stored):
                     run["improvement"] = improvement
             if run.get("commit_group") and access.allowed(state, actor, project, environment="test"):
@@ -307,6 +310,10 @@ class Platform:
             if key in projects and access.allowed(
                 state, actor, key, repos=access.project_repositories(state["projects"][key]), environment="test")
         }
+        runtime_templates = {key: template_improvements.freeze(state, key) for key in projects}
+        workspace["template_suspensions"] = {key: [name for name, node in snapshot["nodes"].items() if node.get("suspended")]
+                                             for key, snapshot in runtime_templates.items()}
+        workspace["template_runtime_sha256"] = {key: snapshot["sha256"] for key, snapshot in runtime_templates.items()}
         workspace["pr_review_policies"] = {key: pr_review_automation.public_policy(state, key) for key in projects
                 if access.allowed(state, actor, key, repos=access.project_repositories(state["projects"][key]), environment="test")}
         workspace["skill_policies"] = {key: self._auto_promote(state, key) for key in projects}
@@ -341,6 +348,7 @@ class Platform:
                 return "ignored"
             result = improvement_events.receive(state, scope, event_type, event)
             if result in {"accepted", "observed", "queued"}:
+                template_improvements.reconcile(state, scope["project"])
                 self.store.save(db, scope["workspace"], state)
             return result
 
@@ -419,6 +427,7 @@ class Platform:
                     run = self.tracked.find(state, payload.get("run"), current=False)
                     result = delivery_friction.review(state, run, actor, payload)
                     improvement_events.note_friction(state, run, result)
+                    template_improvements.reconcile(state, access.project_for_run(state, run))
                 elif action == pr_review_automation.SET_POLICY:
                     result = pr_review_automation.set_policy(state, payload)
                 elif action == pr_review_automation.RETRY:
@@ -427,6 +436,9 @@ class Platform:
                 elif action in improvement_events.ACTIONS:
                     run = self.tracked.find(state, payload.get("run"), current=False)
                     result = improvement_events.decide(state, run, actor, action, payload)
+                elif action in template_improvements.ACTIONS:
+                    run = self.tracked.find(state, payload.get("run"), current=False)
+                    result = template_improvements.apply(state, run, actor, action, payload)
                 elif action in delivery_knowledge.ACTIONS:
                     run = self.tracked.find(state, payload.get("run"), current=False)
                     result = delivery_knowledge.apply(state, run, actor, action, payload, self.tracked)
@@ -454,8 +466,10 @@ class Platform:
                         else:
                             options = self._development_options(db, state, run, payload, actor)
                             project = state["requirements"][run["requirement"]]["project"]
-                            frozen = templates.freeze(state, project)
+                            frozen = template_improvements.freeze(state, project)
                             templates.require_preview(frozen, payload)
+                            if frozen["nodes"]["test_deploy_policy"].get("suspended") and payload.get("deploy_to_test") in (True, "true"):
+                                raise PlatformError("测试部署改进待复核，可完成联调后手动申请测试部署", 409)
                             automatic = templates.deployment_default(
                                 frozen, payload.get("deploy_to_test"), eligible=bool(options and options.get("integration")),
                                 versioned="template_version" in payload and "template_project_revision" in payload,
@@ -497,7 +511,11 @@ class Platform:
                 elif action in {"template_override", "publish_template", "resolve_template", "set_template_reference"}:
                     handler = {"template_override": templates.override, "publish_template": templates.publish,
                                "resolve_template": templates.resolve, "set_template_reference": templates.reference}[action]
-                    result = access.template_view(access.public(state, actor)["effective"], handler(state, actor, payload))
+                    updated = handler(state, actor, payload)
+                    projects = state.get("template_improvements", {}) if action == "publish_template" else [updated["project"]]
+                    for project in projects:
+                        template_improvements.reconcile(state, project)
+                    result = access.template_view(access.public(state, actor)["effective"], updated)
                 elif action in {"replay_release_skill", "activate_release_skill", "rollback_release_skill", "set_release_skill_policy"}:
                     handler = {
                         "replay_release_skill": release_skills.replay,
