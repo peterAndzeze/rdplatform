@@ -129,6 +129,63 @@ class TrackedDeliveryTests(unittest.TestCase):
         return self.op("record_delivery_feedback", run=self.run, category=category, note=note,
                        reference=reference, submission=submission or str(uuid4()))
 
+    def test_signed_turn_reconstruction_requires_complete_distinct_evidence(self):
+        trace = self.friction_check("raise SystemExit(1)\n")
+        alias = "structured-session"
+        self.system.conversation_sources = {alias: {"workspace": self.actor.workspace, "project": self.project,
+            "kind": "session", "channel": "turns", "secret_env": "TEST_TURNS_KEY"}}
+        self.op("set_conversation_source", project=self.project, source=alias, revision=0, enabled=True)
+        metadata = {"source": alias, "channel": "turns", "run": self.run, "version": 1, "grant_revision": 1}
+
+        def emit(turn, action="turn_fragment", **data):
+            return self.system.receive_conversation_event(alias, {**metadata, "action": action, "message": turn, **data})
+
+        def view():
+            return self.system.view(self.actor)["runs"][self.run]
+
+        issue = str(uuid4())
+        self.assertEqual(emit(issue, index=1, count=2, role="tool", reference=trace), "observed")
+        self.assertEqual(view()["conversation_turns"][0]["status"], "collecting")
+        self.assertEqual(emit(issue, index=1, count=2, role="tool", reference=trace), "duplicate")
+        self.assertEqual(emit(issue, index=0, count=2, role="user", signal="correction"), "accepted")
+        board = view()["improvement"]
+        intake, = [event for row in board["children"] if row["kind"] == "conversation_review" for event in row["events"]]
+        self.assertEqual(intake["evidence"]["turn_ids"], [issue])
+        self.assertEqual(view()["conversation_turns"][0]["status"], "candidate")
+        self.assertEqual(emit(issue, index=0, count=2, role="user", signal="context"), "ignored")
+
+        pending, other, repeated, next_turn = (str(uuid4()) for _ in range(4))
+        speaker = sha256(b"scoped-speaker").hexdigest()
+
+        def progress(key, participant, result):
+            self.assertEqual(emit(key, index=1, count=2, role="tool", reference=trace), "observed")
+            self.assertEqual(emit(key, index=0, count=2, role="user", signal="progress", speaker=participant), result)
+
+        progress(pending, speaker, "observed")
+        progress(other, sha256(b"another-speaker").hexdigest(), "observed")
+        progress(repeated, speaker, "accepted")
+        self.assertEqual(emit(pending, "turn_withdrawn"), "observed")
+        events = [event for row in view()["improvement"]["children"] if row["kind"] == "conversation_review" for event in row["events"]]
+        progress_event = next(event for event in events if event["evidence"]["category"] == "progress")
+        self.assertEqual(progress_event["state"], "withdrawn")
+        self.assertEqual(emit(pending, index=0, count=2, role="user", signal="progress", speaker=speaker), "duplicate")
+        self.assertEqual(next(row for row in view()["conversation_turns"] if row["id"] == repeated)["status"], "awaiting_repeat")
+        progress(next_turn, speaker, "accepted")
+        self.assertNotIn(speaker, json.dumps(view()))
+
+        completion = self.friction_check("print('fixed')\n")
+        repeated_receipt = str(uuid4())
+        for index, reference in ((1, trace), (2, completion), (3, trace)):
+            self.assertEqual(emit(repeated_receipt, index=index, count=4, role="tool", reference=reference), "observed")
+        self.assertEqual(emit(repeated_receipt, index=0, count=4, role="user", signal="correction"), "accepted")
+        reconstructed = next(event for row in view()["improvement"]["children"] for event in row["events"]
+                             if event["evidence"].get("turn_ids") == [repeated_receipt])
+        self.assertEqual(reconstructed["evidence"]["reference"], trace)
+        unblocked = str(uuid4())
+        self.assertEqual(emit(unblocked, index=1, count=2, role="tool", reference=completion), "observed")
+        self.assertEqual(emit(unblocked, index=0, count=2, role="user", signal="context"), "observed")
+        self.assertEqual(next(row for row in view()["conversation_turns"] if row["id"] == unblocked)["status"], "evidence_only")
+
     def test_signed_conversation_feedback_attaches_to_existing_diagnosis_and_can_be_revoked(self):
         trace = self.friction_check("raise SystemExit(1)\n")
         original = self.system.view(self.actor)["runs"][self.run]["improvement"]["children"][0]["events"][0]

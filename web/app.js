@@ -1,6 +1,6 @@
 import {templateImprovementCard, templateImprovementDialog, updateTemplateImprovementValue} from "./template-improvements.js";
 import {caseDelivery, caseRelease, caseReleaseControls, caseTask} from "./case-delivery.js";
-import {conversationSourcesCard, improvementCard, improvementDialog, prReviewPolicyCard, prReviewPolicyDialog} from "./improvement-events.js";
+import {conversationSourcesCard, conversationTurnsCard, improvementCard, improvementDialog, prReviewPolicyCard, prReviewPolicyDialog} from "./improvement-events.js";
 import {caseRequirement, requirementImpact} from "./case-requirement.js";
 import {knowledgeEvolutionCard, knowledgeEvolutionDialog, knowledgeEvolutionIndex, knowledgeReferences} from "./knowledge-evolution.js";
 import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowledge.js";
@@ -990,6 +990,7 @@ function trackedDetails(run) {
         "已登记本地仓库 · 测试在固定提交的独立快照上执行")}
       ${deliveryTraceCard(run)}
       ${deliveryFrictionCard(run)}
+      ${conversationTurnsCard(run, {esc, card, table})}
       ${improvementCard(run, {esc, btn, card, time, table, project: data.requirements[run.requirement]?.project,
         canEdit: canEdit(), repairLabels: {arms: repairArmLabels, outcomes: repairComparisonOutcomes,
           reasons: repairComparisonReasons, verdicts: repairComparisonVerdicts, skills: repairSkillStates}})}

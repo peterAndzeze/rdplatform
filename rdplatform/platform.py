@@ -20,7 +20,7 @@ from .domain import (
 from .git_workspace import GitWorkspace, segment
 from . import access, deployments, development, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, remote_git, remote_pr, repair_exploration, repair_skills
-from . import conversation_events, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
+from . import conversation_events, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
 from .store import Store
 from .tracked import RepoBinding, TrackedDelivery, configured_integrations, default_bindings, default_integrations
@@ -289,6 +289,8 @@ class Platform:
                 conversation_events.reconcile(state, stored, self.conversation_sources, stamp=False)
                 if improvement := improvement_events.public(state, stored):
                     run["improvement"] = improvement
+                if turns := conversation_turns.public(state, stored, self.conversation_sources):
+                    run["conversation_turns"] = turns
             if run.get("commit_group") and access.allowed(state, actor, project, environment="test"):
                 run["test_deployment_eligible"] = deployments.release_eligible(stored)
                 if access.allowed(state, actor, project, environment="preproduction"):
@@ -370,7 +372,8 @@ class Platform:
             state = self.store.load(db, scope["workspace"])
             if state is None:
                 return "ignored"
-            result = conversation_events.receive(state, self.conversation_sources, source, event)
+            receiver = conversation_turns if event.get("action") in conversation_turns.ACTIONS else conversation_events
+            result = receiver.receive(state, self.conversation_sources, source, event)
             if result in {"accepted", "observed"}:
                 self.store.save(db, scope["workspace"], state)
             return result

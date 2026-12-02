@@ -488,6 +488,10 @@ class RemotePublicationTests(unittest.TestCase):
                          "reference": diagnosis["events"][0]["id"]}), "accepted")
         pending = [row for row in children() if row["kind"] == "conversation_review"]
         self.assertEqual(len(pending), 2)
+        mixed_turn = {key: value for key, value in payload.items() if key not in {"reference", "reference_revision", "category"}}
+        mixed_turn.update(action="turn_fragment", message=str(uuid4()), count=3)
+        original_fragment = {**mixed_turn, "index": 1, "role": "tool", "reference": payload["reference"], "reference_revision": 1}
+        self.assertEqual(self.platform.receive_conversation_event(alias, original_fragment), "observed")
         scope = {"workspace": self.owner.workspace, "project": self.project, "repo": target["repo"],
                  "remote_repository": target["repository"]}
         edit = {"repository": {"full_name": target["repository"]}, "action": "edited", "pull_request": {
@@ -495,6 +499,12 @@ class RemotePublicationTests(unittest.TestCase):
             "id": 403, "body": "Upstream observation revised.", "commit_id": target["commit"],
             "updated_at": "2026-12-02T09:00:00Z", "user": {"type": "User"}}}
         self.assertEqual(self.platform.receive_improvement_event(scope, "pull_request_review_comment", edit), "accepted")
+        self.assertEqual(self.platform.receive_conversation_event(alias, {**original_fragment,
+                         "index": 2, "reference_revision": 2}), "observed")
+        self.assertEqual(self.platform.receive_conversation_event(alias, {**mixed_turn,
+                         "index": 0, "role": "user", "signal": "correction"}), "observed")
+        projection = self.platform.view(self.owner)["runs"][self.run]["conversation_turns"]
+        self.assertEqual(projection[0]["status"], "stale")
         self.assertTrue(all(row["events"][0]["withdrawal"] == "reference_changed" for row in children()
                             if row["kind"] == "conversation_review"))
         late = {**payload, "message": str(uuid4())}

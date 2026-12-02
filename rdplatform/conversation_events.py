@@ -19,6 +19,7 @@ ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 ANCHORS = {"local_validation", "local_model_precheck", "workflow_run", "pull_request_review_comment", "reviewed_pr_comment"}
 PR_ANCHORS = {"pull_request_review_comment", "reviewed_pr_comment"}
 REFERENCE_FIELDS = {"reference", "reference_source", "reference_revision", "repo", "diagnosis_anchor", "multiple_diagnoses"}
+ENVELOPE_FIELDS = {"action", "source", "channel", "message", "run", "version", "grant_revision"}
 
 
 def configured_sources():
@@ -133,26 +134,31 @@ def set_policy(state, actor, payload, config):
 
 def _envelope(payload):
     action = payload.get("action")
-    fields = {"action", "source", "channel", "message", "run", "version", "grant_revision"}
-    revisions = {"version", "grant_revision"}
+    fields = set()
     if action == "created":
         fields |= {"category", "reference"}
         if "reference_revision" in payload:
             fields.add("reference_revision")
-            revisions.add("reference_revision")
-    if (action not in ("created", "withdrawn") or set(payload) != fields
+    validate_envelope(payload, fields)
+    if (action not in ("created", "withdrawn") or action == "created"
+            and (payload["category"] not in ("correction", "context", "progress")
+                 or not isinstance(payload["reference"], str) or not COORDINATE.fullmatch(payload["reference"]))):
+        raise PlatformError("会话反馈仅接收已选中的不含原文的交付证据", 400)
+    return action
+
+
+def validate_envelope(payload, fields):
+    revisions = {"version", "grant_revision"} | ({"reference_revision"} & fields)
+    if (set(payload) != ENVELOPE_FIELDS | fields
             or not all(type(payload[key]) is int and payload[key] > 0 for key in revisions)
             or not isinstance(payload["source"], str) or not ALIAS.fullmatch(payload["source"])
-            or not all(isinstance(payload[key], str) and COORDINATE.fullmatch(payload[key]) for key in ("channel", "run"))
-            or action == "created" and (payload["category"] not in ("correction", "context", "progress")
-                or not isinstance(payload["reference"], str) or not COORDINATE.fullmatch(payload["reference"]))):
+            or not all(isinstance(payload[key], str) and COORDINATE.fullmatch(payload[key]) for key in ("channel", "run"))):
         raise PlatformError("会话反馈仅接收已选中的不含原文的交付证据", 400)
     try:
         if not isinstance(payload["message"], str) or str(UUID(payload["message"])) != payload["message"]:
             raise ValueError("not a canonical UUID")
     except ValueError as error:
         raise PlatformError("会话反馈回执须为 UUID", 400) from error
-    return action
 
 
 def _reference(state, run, identifier):
@@ -189,20 +195,29 @@ def _reference(state, run, identifier):
     return None
 
 
-def receive(state, config, name, payload):
-    action = _envelope(payload)
+def authorized_run(state, config, name, payload, *, require_current):
     scope = config[name]
     project = scope["project"]
     grant = _grants(state, project).get(name, {})
     if (not _enabled(grant, _scope(state, project, config, name))
             or name != payload["source"] or grant["revision"] != payload["grant_revision"] or scope["channel"] != payload["channel"]):
-        return "ignored"
+        return None
     run = state["runs"].get(payload["run"])
     if not run or run["kind"] != "tracked" or run["version"] != payload["version"]:
-        return "ignored"
+        return None
     req = state["requirements"][run["requirement"]]
-    if req["project"] != project or action == "created" and (req["active"] != run["version"] or run["status"] == "superseded"):
+    if req["project"] != project or require_current and (req["active"] != run["version"] or run["status"] == "superseded"):
+        return None
+    return run
+
+
+def receive(state, config, name, payload, *, turn=None):
+    action = _envelope(payload)
+    run = authorized_run(state, config, name, payload, require_current=action == "created")
+    if run is None:
         return "ignored"
+    scope = config[name]
+    project = scope["project"]
     inbox = state.setdefault("conversation_receipts", {}).setdefault(project, {}).setdefault(name, {})
     message = payload["message"]
     prior = inbox.get(message)
@@ -228,7 +243,7 @@ def receive(state, config, name, payload):
     key = (name, message)
     improvement_events._insert(state, run, INTAKE, key, "conversation_review", proof["repo"], {
         **proof, "conversation_source": name, "message": message, "conversation_kind": scope["kind"],
-        "grant_revision": grant["revision"], "category": payload["category"],
+        "grant_revision": payload["grant_revision"], "category": payload["category"], **(turn or {}),
     })
     inbox[message] = {"run": run["key"], "event": improvement_events._id(INTAKE, key), "digest": digest}
     return "accepted"
@@ -250,6 +265,7 @@ def reconcile(state, run, config, *, stamp=True):
             continue
         reference = _reference(state, run, proof["reference"])
         if (reference != {key: proof[key] for key in REFERENCE_FIELDS if key in proof}
+                or any(_reference(state, run, item["reference"]) != item for item in proof.get("turn_receipts", ()))
                 or run["status"] == "superseded" and event["state"] == "open"):
             _withdraw(board, event, "reference_changed", stamp=stamp)
 
