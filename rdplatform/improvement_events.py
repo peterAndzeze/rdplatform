@@ -348,6 +348,23 @@ def _present(board, child, evaluations=None, conversation_links=None):
             "manual_resolution_available": manual_resolution, "events": evidence[-20:], "decisions": child["decisions"][-10:]}
 
 
+def _conversation_review_counts(board):
+    counts = Counter()
+    for event in board["events"].values():
+        if event["source"] != "conversation_feedback" or not event["evidence"].get("turn_semantics"):
+            continue
+        if event["state"] == "withdrawn":
+            counts["withdrawn"] += 1
+        if event["state"] == "open":
+            counts["pending"] += 1
+        if event.get("completed_at"):
+            decisions = board["children"][event["child"]]["decisions"]
+            if decisions:
+                counts["reviewed"] += 1
+                counts["dismissed" if decisions[-1]["resolution"] == "dismiss" else "adopted"] += 1
+    return {key: counts[key] for key in ("pending", "reviewed", "adopted", "dismissed", "withdrawn")} if counts else None
+
+
 def public(state, run):
     board = _board(state, run)
     if board is None or not board["children"]:
@@ -378,10 +395,13 @@ def public(state, run):
             links.setdefault(target, []).append({key: proof[key] for key in ("conversation_source", "conversation_kind", "message", "category")})
     children = [_present(board, child, evaluations, links) for child in board["children"].values()]
     counts = Counter(row["status"] for row in children)
-    return {"id": "IMP-" + run["key"], "status": "in_progress" if counts["open"] else "completed",
-            "summary": {key: counts[key] for key in ("open", "done", "withdrawn")},
-            "children": sorted(children, key=lambda row: row["status"] != "open")[:60],
-            "truncated": len(children) > 60}
+    result = {"id": "IMP-" + run["key"], "status": "in_progress" if counts["open"] else "completed",
+              "summary": {key: counts[key] for key in ("open", "done", "withdrawn")},
+              "children": sorted(children, key=lambda row: row["status"] != "open")[:60],
+              "truncated": len(children) > 60}
+    if review_counts := _conversation_review_counts(board):
+        result["conversation_review"] = review_counts
+    return result
 
 
 def observe_review_automation(state, run, kind, method, *, adopted=None):

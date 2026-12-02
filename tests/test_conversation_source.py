@@ -1,0 +1,102 @@
+import json
+import tempfile
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from rdplatform import conversation_semantics
+
+
+class ConversationSourceTests(unittest.TestCase):
+    def test_session_selection_is_visible_bounded_and_signed(self):
+        from rdplatform.conversation_forwarder import forward
+
+        thread = "cab0d426-4351-4143-86dd-f852dea2d7b4"
+        secret = "isolated-local-session-test-key-only"
+        entries = [
+            {"type": "session_meta", "payload": {"id": thread}},
+            {"type": "response_item", "payload": {"type": "reasoning", "summary": "private"}},
+            {"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "final_answer",
+                "id": "a-1", "content": [{"type": "output_text", "text": "留存 这项检查失败了。 附件"}]}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "id": "u-1",
+                "content": [{"type": "input_text", "text": "只选 收到当前状态。 隐去"},
+                            {"type": "input_image", "image_url": "not-for-forwarding"}]}},
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "session.jsonl"
+            path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in entries), encoding="utf-8")
+            options = {"transcript": path, "channel": thread, "source": "local-dev", "run": "delivery-1",
+                       "version": 1, "grant_revision": 2, "semantic_revision": 1, "reference": "check-1",
+                       "user": (4, 3, 10), "assistant": (3, 3, 11), "participant": "one",
+                       "secret": secret, "port": 8789}
+            with patch("rdplatform.conversation_forwarder._send", side_effect=["observed", "observed", "accepted"] * 2) as send:
+                result = forward(**options)
+                self.assertEqual(result, forward(**options))
+                sent = [call.args[2] for call in send.call_args_list[:3]]
+                self.assertEqual([row["action"] for row in sent], ["turn_fragment", "turn_fragment", "analyze_turn_semantics"])
+                self.assertEqual(len({row["message"] for row in sent}), 1)
+                self.assertRegex(sent[0]["speaker"], r"^[a-f0-9]{64}$")
+                self.assertEqual(sent[-1]["user_excerpt"], "收到当前状态。")
+                self.assertEqual(sent[-1]["assistant_excerpt"], "这项检查失败了。")
+                self.assertNotIn("not-for-forwarding", json.dumps(sent))
+                self.assertFalse(any("excerpt" in key for row in sent[:-1] for key in row))
+            for changes in ({"assistant": (2, 0, 4)}, {"channel": "48195851-af02-4571-9a27-eb80e181a28a"},
+                            {"user": (4, 0, 100)}, {"assistant": (4, 0, 4)}):
+                with self.subTest(changes=changes), patch("rdplatform.conversation_forwarder._send") as send:
+                    with self.assertRaises(ValueError):
+                        forward(**(options | changes))
+                    send.assert_not_called()
+            entries[-1]["payload"]["content"].append({"type": "input_text", "text": "<environment_context>private"})
+            path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in entries), encoding="utf-8")
+            hidden = len(entries[-1]["payload"]["content"][0]["text"]) + len("\n<environment_context>")
+            with self.assertRaises(ValueError):
+                forward(**(options | {"user": (4, hidden, hidden + len("private"))}))
+
+    def test_forwarder_authenticates_listener_before_sending_excerpts(self):
+        from rdplatform.conversation_forwarder import _send
+
+        connection = MagicMock()
+        reply = connection.getresponse.return_value.__enter__.return_value
+        reply.status = 200
+        reply.read.return_value = json.dumps({"proof": "0" * 64}).encode()
+        with patch("rdplatform.conversation_forwarder.HTTPConnection", return_value=connection):
+            with self.assertRaises(ValueError):
+                _send(8789, "scoped-source", {"action": "analyze_turn_semantics", "user_excerpt": "sensitive"},
+                      "a-local-secret-longer-than-32-characters")
+        connection.request.assert_called_once()
+        self.assertEqual(connection.request.call_args.args[0], "GET")
+        self.assertNotIn("sensitive", str(connection.request.call_args))
+
+    @staticmethod
+    def model_result(value):
+        return {"choices": [{"message": {"content": json.dumps(value)}, "finish_reason": "stop"}]}
+
+    def test_progress_uses_a_separate_check_and_rejects_a_routine_reply(self):
+        cases = [
+            ("收到，感谢你提供当前状态。", True, False, "neutral", 1),
+            ("收到，感谢你同步目前的检查仍未通过。", True, False, "neutral", 2),
+            ("这项检查一直卡住，之前让你修复的动作现在进行到哪里了？", True, True, "progress", 2),
+            ("前面的任务做到一半又停了，麻烦接着完成之前的提交。", True, True, "progress", 2),
+            ("请推进这个新接入任务。", False, False, "neutral", 1),
+        ]
+        for user, blocked, explicit, category, calls in cases:
+            with self.subTest(user=user), patch("rdplatform.model_transport.chat", side_effect=[
+                    self.model_result({"category": "progress", "segment": 1}), self.model_result({"segment": int(explicit)}),
+                ]) as chat:
+                result = conversation_semantics._suggest(
+                    {"provider": "local", "model": "Qwen"}, {"user": user, "assistant": "检查回执已登记。"},
+                    blocked, nullcontext)
+                self.assertEqual(result["category"], category)
+                self.assertEqual(chat.call_count, calls)
+                if category == "neutral":
+                    self.assertIsNone(result["evidence_offset"])
+                if calls == 2:
+                    self.assertIs(chat.call_args.kwargs["authorize"], nullcontext)
+                    self.assertFalse(chat.call_args.args[1]["cache_prompt"])
+
+    def test_progress_requires_one_frozen_diagnosis(self):
+        receipts = [{"reference": "A"}, {"reference": "B"}, {"reference": "dup", "diagnosis_anchor": "A"}]
+        with patch("rdplatform.conversation_turns._blocked", return_value=True):
+            self.assertIsNone(conversation_semantics._progress_anchor({}, {}, receipts))
+            self.assertEqual(conversation_semantics._progress_anchor({}, {}, [receipts[0], receipts[2]]), "A")

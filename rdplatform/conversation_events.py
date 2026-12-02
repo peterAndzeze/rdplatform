@@ -1,5 +1,6 @@
 """Accept selected, source-authorized feedback attached to delivery evidence."""
 
+import hmac
 import json
 import os
 import re
@@ -17,10 +18,16 @@ REVIEWED = "reviewed_conversation_feedback"
 ALIAS = re.compile(r"[a-z0-9][a-z0-9-]{0,59}\Z")
 COORDINATE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+PEER_NONCE = re.compile(r"[a-f0-9]{64}\Z")
 ANCHORS = {"local_validation", "local_model_precheck", "workflow_run", "pull_request_review_comment", "reviewed_pr_comment"}
 PR_ANCHORS = {"pull_request_review_comment", "reviewed_pr_comment"}
 REFERENCE_FIELDS = {"reference", "reference_source", "reference_revision", "repo", "diagnosis_anchor", "multiple_diagnoses"}
 ENVELOPE_FIELDS = {"action", "source", "channel", "message", "run", "version", "grant_revision"}
+
+
+def peer_proof(secret, source, port, nonce):
+    data = f"rdplatform/conversation-peer/v1\0{source}\0{port}\0{nonce}"
+    return hmac.digest(secret.encode(), data.encode(), "sha256").hex()
 
 
 def configured_sources():

@@ -128,7 +128,12 @@ export function improvementCard(run, ui) {
     </details>`;
   }).join("");
   const summary = `${board.status === "completed" ? "已汇总" : "进行中"} · 待处理 ${board.summary.open} · 已处理 ${board.summary.done} · 已撤销 ${board.summary.withdrawn}`;
-  return card("事件驱动改进", children + (board.truncated ? '<p class="micro">优先显示待处理，本页显示前 60 个子任务。</p>' : ""), "", summary);
+  const review = board.conversation_review;
+  const reviewCounts = review ? `<p class="micro">会话语义候选 · 待复核 ${esc(review.pending)}
+    · ${review.reviewed ? `人工采纳 ${esc(review.adopted)} / ${esc(review.reviewed)} · 驳回 ${esc(review.dismissed)}` : "尚无复核结果"}
+    ${review.withdrawn ? ` · 已撤销 ${esc(review.withdrawn)}` : ""}</p>` : "";
+  return card("事件驱动改进", reviewCounts + children +
+    (board.truncated ? '<p class="micro">优先显示待处理，本页显示前 60 个子任务。</p>' : ""), "", summary);
 }
 
 export function improvementDialog(route, payload, ui) {

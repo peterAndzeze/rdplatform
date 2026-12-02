@@ -253,6 +253,8 @@ class TrackedDeliveryTests(unittest.TestCase):
         self.assertEqual(evidence["turn_semantics"][0]["category"], "correction")
         self.assertEqual(evidence["turn_semantics"][0]["evidence_length"], len(excerpts["user_excerpt"]))
         self.assertRegex(evidence["turn_semantics"][0]["request"], r"^[a-f0-9]{32}$")
+        self.assertEqual(view()["improvement"]["conversation_review"],
+                         {"pending": 1, "reviewed": 0, "adopted": 0, "dismissed": 0, "withdrawn": 0})
         weak = fill()
         with patch("rdplatform.model_transport.chat", side_effect=respond(9)):
             with self.assertRaises(PlatformError) as invalid:
@@ -268,12 +270,35 @@ class TrackedDeliveryTests(unittest.TestCase):
                                   **{**excerpts, "user_excerpt": "继续"}), "observed")
             chat.assert_not_called()
         self.assertIsNone(candidate(short))
+        excluded = fill()
+        with patch("rdplatform.model_transport.chat", side_effect=respond()):
+            self.assertEqual(analyze(excluded), "accepted")
+        for feedback, route in ((turn, "diagnosis"), (excluded, "dismiss")):
+            child = next(row for row in view()["improvement"]["children"] if row["id"] == candidate(feedback)["child"])
+            self.op("route_delivery_improvement", run=self.run, child=child["id"], revision=child["revision"],
+                    resolution=route, reason="核对原消息与固定 Git 证据")
+        self.assertEqual(view()["improvement"]["conversation_review"],
+                         {"pending": 0, "reviewed": 2, "adopted": 1, "dismissed": 1, "withdrawn": 0})
         cancelled = fill()
-        with patch("rdplatform.model_transport.chat", side_effect=respond(revoke=True)):
-            self.assertEqual(analyze(cancelled), "ignored")
+        sent = []
+
+        def revoke_between_stages(model, request, *, authorize, timeout):
+            name = request["response_format"]["json_schema"]["name"]
+            with authorize():
+                sent.append(name)
+            self.op("set_conversation_semantic_policy", **policy, revision=1, grant_revision=1, enabled=False)
+            return {"choices": [{"message": {"content": json.dumps({"category": "progress", "segment": 1})}}]}
+
+        with patch("rdplatform.model_transport.chat", side_effect=revoke_between_stages) as chat:
+            self.assertEqual(emit(cancelled, "analyze_turn_semantics", semantic_revision=1,
+                                  **{**excerpts, "user_excerpt": "上次联调还没跑完，请接着检查。"}), "ignored")
+            self.assertEqual(chat.call_count, 2)
+        self.assertEqual(sent, ["conversation_friction"])
         self.assertIsNone(candidate(cancelled))
         self.assertFalse(candidate(turn)["active"])
         self.assertTrue(candidate(human_turn)["active"])
+        self.assertEqual(view()["improvement"]["conversation_review"],
+                         {"pending": 0, "reviewed": 2, "adopted": 1, "dismissed": 1, "withdrawn": 2})
         self.assertEqual(next(row["status"] for row in view()["conversation_turns"] if row["id"] == turn), "withdrawn")
         with self.system.store.transaction(write=False) as db:
             snapshot = json.dumps(self.system.store.load(db, self.actor.workspace), ensure_ascii=False)

@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
-from . import improvement_events, knowledge, maintenance
+from . import conversation_events, improvement_events, knowledge, maintenance
 from .domain import Actor, PlatformError
 from .git_workspace import segment
 from .platform import Platform
@@ -188,6 +188,18 @@ def build_server(platform, port, actors, demo_token=None):
                         self._send(200, content.encode(), "text/html; charset=utf-8", attachment=True)
                     else:
                         self._json(200, knowledge.query(platform, actor, params))
+                elif path.startswith("/api/improvement/conversations/") and path.endswith("/challenge"):
+                    name = path.removeprefix("/api/improvement/conversations/").removesuffix("/challenge")
+                    scope = platform.conversation_sources.get(name)
+                    nonce = self.headers.get("X-Conversation-Nonce", "")
+                    if not scope:
+                        raise PlatformError("找不到接口", 404)
+                    secret = os.environ.get(scope["secret_env"], "")
+                    if len(secret) < 32 or not conversation_events.PEER_NONCE.fullmatch(nonce):
+                        raise PlatformError("会话接收端认证失败", 401)
+                    self.protocol_version = "HTTP/1.1"
+                    self.close_connection = False
+                    self._json(200, {"proof": conversation_events.peer_proof(secret, name, self.server.server_port, nonce)})
                 elif path in STATIC:
                     filename, mime = STATIC[path]
                     token = None
