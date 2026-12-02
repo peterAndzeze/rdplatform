@@ -19,6 +19,7 @@ ROUTE = "route_delivery_improvement"
 ACTIONS = {RESOLVE, ROUTE}
 KINDS = {
     "review": {"label": "评审评论待研判", "role": "研发"},
+    "conversation_review": {"label": "会话反馈待复核", "role": "研发"},
     "knowledge": {"label": "知识改进", "role": "产品"},
     "diagnosis": {"label": "执行诊断", "role": "测试"},
     "workflow": {"label": "流程与工具改进", "role": "研发"},
@@ -36,7 +37,7 @@ def _board(state, run, *, create=False):
 
 
 def _child(board, kind, repo, event_id):
-    key = _id(kind, repo, event_id if kind == "review" else "")
+    key = _id(kind, repo, event_id if kind in {"review", "conversation_review"} else "")
     return board["children"].setdefault(key, {"id": key, "kind": kind, "repo": repo,
                                                "revision": 0, "decisions": []})
 
@@ -325,7 +326,7 @@ def _active_events(board, child):
     return [item for item in board["events"].values() if item["child"] == child["id"] and item["active"]]
 
 
-def _present(board, child, evaluations=None):
+def _present(board, child, evaluations=None, conversation_links=None):
     active = _active_events(board, child)
     status = "withdrawn" if not active else "open" if any(row["state"] == "open" for row in active) else "done"
     manual_resolution = any(_manual_event(event) for event in active)
@@ -338,6 +339,8 @@ def _present(board, child, evaluations=None):
                 row["analysis"] = {key: value for key, value in analysis.items() if key not in {"lease", "not_before"}}
             if evaluations and event["id"] in evaluations:
                 row["repair_evaluation"] = evaluations[event["id"]]
+            if conversation_links and event["id"] in conversation_links:
+                row["conversation_links"] = conversation_links[event["id"]][-10:]
             evidence.append(row)
         elif past:
             evidence.append({**past[-1], "active": False, "state": "withdrawn"})
@@ -367,7 +370,13 @@ def public(state, run):
             evaluations[source]["skill"] = {"version": version, "status": versions[version]["status"]}
         if revalidation:
             evaluations[source]["revalidation"] = {key: revalidation[key] for key in ("previous_version", "active_version")}
-    children = [_present(board, child, evaluations) for child in board["children"].values()]
+    links = {}
+    for event in board["events"].values():
+        target = (event.get("resolved_by") or {}).get("conversation_reference")
+        if event["source"] == "conversation_feedback" and event["active"] and target:
+            proof = event["evidence"]
+            links.setdefault(target, []).append({key: proof[key] for key in ("conversation_source", "conversation_kind", "message", "category")})
+    children = [_present(board, child, evaluations, links) for child in board["children"].values()]
     counts = Counter(row["status"] for row in children)
     return {"id": "IMP-" + run["key"], "status": "in_progress" if counts["open"] else "completed",
             "summary": {key: counts[key] for key in ("open", "done", "withdrawn")},
@@ -395,7 +404,8 @@ def decide(state, run, actor, action, payload):
     if not reason.isprintable():
         raise PlatformError("处理依据使用单行可见文本", 400)
     route = payload.get("resolution")
-    review = child["kind"] == "review"
+    conversation = child["kind"] == "conversation_review"
+    review = child["kind"] == "review" or conversation
     valid = ("knowledge", "diagnosis", "workflow", "dismiss") if review else ("done",)
     if route not in valid or review != (action == ROUTE):
         raise PlatformError("改进任务处理方式无效", 400)
@@ -420,7 +430,19 @@ def decide(state, run, actor, action, payload):
             decision["model_suggestion"] = {"category": suggestion["category"], "accepted": accepted,
                                             "request": suggestion.get("request")}
             observe_review_automation(state, run, "reviewed", suggestion["method"], adopted=accepted)
-        if review and route != "dismiss":
+        if conversation and route != "dismiss":
+            proof = event["evidence"]
+            if route == "diagnosis" and proof.get("multiple_diagnoses"):
+                raise PlatformError("该回执关联多条诊断，请用明确的诊断证据重新提交", 409)
+            reference = proof.get("diagnosis_anchor", proof["reference"])
+            parent = board["events"].get(reference)
+            if (route == "diagnosis" and parent and parent["active"]
+                    and board["children"][parent["child"]]["kind"] == "diagnosis"):
+                event["resolved_by"] = {"conversation_reference": reference}
+            else:
+                _insert(state, run, "reviewed_conversation_feedback", event["id"], route, child["repo"],
+                        {**proof, "intake": event["id"]})
+        elif review and route != "dismiss":
             _insert(state, run, "reviewed_pr_comment", (event["id"], event.get("comment_revision", 1)), route, child["repo"],
                     {**event["evidence"], "intake": event["id"], "comment_revision": event.get("comment_revision", 1),
                      "decision": reason})

@@ -20,7 +20,7 @@ from .domain import (
 from .git_workspace import GitWorkspace, segment
 from . import access, deployments, development, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, remote_git, remote_pr, repair_exploration, repair_skills
-from . import delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
+from . import conversation_events, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
 from .store import Store
 from .tracked import RepoBinding, TrackedDelivery, configured_integrations, default_bindings, default_integrations
@@ -42,7 +42,8 @@ OWNER = {
     "set_template_reference", "set_test_approval_policy",
     "activate_release_skill", "rollback_release_skill", "set_release_skill_policy", "approve_repair_skill", "rollback_repair_skill",
     "set_repair_exploration_policy", "request_known_skill_regression",
-} | model_approvals.OWNER_ACTIONS | delivery_knowledge.OWNER_ACTIONS | template_improvements.OWNER_ACTIONS | {pr_review_automation.SET_POLICY}
+} | model_approvals.OWNER_ACTIONS | delivery_knowledge.OWNER_ACTIONS | template_improvements.OWNER_ACTIONS | {
+    pr_review_automation.SET_POLICY, conversation_events.SET_POLICY}
 DELIVERY = {
     "start_delivery", "observe_receipt", "run_model", "handoff", "validate", "deploy", "retry_release",
     "preview_case", "preview_case_context",
@@ -69,7 +70,7 @@ RUN_ACTIONS = (DELIVERY - {"start_delivery"}) | set(ENVIRONMENT_OPERATIONS) | {
 PROJECT_ACTIONS = {
     "create_requirement", "template_override", "publish_template", "resolve_template", "set_template_reference",
     "set_test_approval_policy", "activate_release_skill", "rollback_release_skill", "set_release_skill_policy",
-    pr_review_automation.SET_POLICY,
+    pr_review_automation.SET_POLICY, conversation_events.SET_POLICY,
     "approve_repair_skill", "rollback_repair_skill", "set_repair_exploration_policy", "request_known_skill_regression",
 }
 SAMPLE_EMPLOYEE_ACTIONS = {
@@ -182,6 +183,12 @@ class Platform:
         integrations = {**(integrations or {}), **configured_integrations(repos)}
         self.tracked = TrackedDelivery(repos, base / "test-locks", integrations)
         self.models = configured_models()
+        self.conversation_sources = conversation_events.configured_sources()
+        with self.store.transaction() as db:
+            for workspace in self.store.workspaces(db):
+                state = self.store.load(db, workspace)
+                if state and conversation_events.revoke_drifted_sources(state, self.conversation_sources):
+                    self.store.save(db, workspace, state)
         self.development = development.Development(self.tracked, self.models, development_proposal)
         self.test_deployments = deployments.TestDeployments(
             self.store, self.tracked, base / "test-environments", deployments.configured_smoke(),
@@ -279,6 +286,7 @@ class Platform:
                 run["knowledge_evolution"] = delivery_knowledge.public(state, stored)
                 if candidate := template_improvements.public(state, stored):
                     run["template_improvement"] = candidate
+                conversation_events.reconcile(state, stored, self.conversation_sources, stamp=False)
                 if improvement := improvement_events.public(state, stored):
                     run["improvement"] = improvement
             if run.get("commit_group") and access.allowed(state, actor, project, environment="test"):
@@ -316,6 +324,9 @@ class Platform:
         workspace["template_runtime_sha256"] = {key: snapshot["sha256"] for key, snapshot in runtime_templates.items()}
         workspace["pr_review_policies"] = {key: pr_review_automation.public_policy(state, key) for key in projects
                 if access.allowed(state, actor, key, repos=access.project_repositories(state["projects"][key]), environment="test")}
+        if actor.role == "owner":
+            workspace["conversation_sources"] = {key: rules for key in projects if (
+                rules := conversation_events.policies(state, key, self.conversation_sources))}
         workspace["skill_policies"] = {key: self._auto_promote(state, key) for key in projects}
         workspace["integrations"] = {"versioned_templates": True, "release_skill_evolution": True, "preproduction_promotion": True, "test_deployment": True, "execution": "local_scenario", "native_workflow": True, "model_development": True, "multi_repository_development": True}
         return workspace
@@ -349,6 +360,18 @@ class Platform:
             result = improvement_events.receive(state, scope, event_type, event)
             if result in {"accepted", "observed", "queued"}:
                 template_improvements.reconcile(state, scope["project"])
+                conversation_events.reconcile_project(state, scope["project"], self.conversation_sources)
+                self.store.save(db, scope["workspace"], state)
+            return result
+
+    def receive_conversation_event(self, source, event):
+        scope = self.conversation_sources[source]
+        with self.store.transaction() as db:
+            state = self.store.load(db, scope["workspace"])
+            if state is None:
+                return "ignored"
+            result = conversation_events.receive(state, self.conversation_sources, source, event)
+            if result in {"accepted", "observed"}:
                 self.store.save(db, scope["workspace"], state)
             return result
 
@@ -430,11 +453,14 @@ class Platform:
                     template_improvements.reconcile(state, access.project_for_run(state, run))
                 elif action == pr_review_automation.SET_POLICY:
                     result = pr_review_automation.set_policy(state, payload)
+                elif action == conversation_events.SET_POLICY:
+                    result = conversation_events.set_policy(state, actor, payload, self.conversation_sources)
                 elif action == pr_review_automation.RETRY:
                     run = self.tracked.find(state, payload.get("run"))
                     result = pr_review_automation.retry(state, run, payload)
                 elif action in improvement_events.ACTIONS:
                     run = self.tracked.find(state, payload.get("run"), current=False)
+                    conversation_events.reconcile(state, run, self.conversation_sources)
                     result = improvement_events.decide(state, run, actor, action, payload)
                 elif action in template_improvements.ACTIONS:
                     run = self.tracked.find(state, payload.get("run"), current=False)

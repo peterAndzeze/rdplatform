@@ -1,6 +1,8 @@
 const statuses = {open: "待处理", done: "已处理", withdrawn: "已撤销"};
 const sources = {
   confirmed_friction: "已确认摩擦",
+  conversation_feedback: "签名会话反馈",
+  reviewed_conversation_feedback: "已复核会话反馈",
   local_validation: "固定提交本机检查",
   local_model_precheck: "开发候选仓库预检",
   pull_request_review_comment: "PR 评审评论",
@@ -11,6 +13,8 @@ const sources = {
 };
 
 const categories = {knowledge: "知识改进", diagnosis: "执行诊断", workflow: "流程与工具改进", dismiss: "无需跟进"};
+const conversationKinds = {session: "研发会话", group: "群聊"};
+const feedbackTypes = {correction: "纠正", context: "补充上下文", progress: "推进或阻塞"};
 const analysisStatuses = {queued: "等待研判", running: "研判中", retry_wait: "等待重试", handover: "需人工接管",
   suggested: "建议待确认", manual: "已人工处理"};
 const failureLabels = {lease_expired: "上次执行中断", model_unavailable: "本机模型暂不可用",
@@ -38,6 +42,9 @@ function evidenceDetails(event, esc) {
     ref.workflow_id ? `工作流 ${ref.workflow_id} · 执行 ${ref.id} · 第 ${ref.run_attempt} 次 · ${ref.conclusion}` : "",
     ref.revision ? `摩擦复核 ${ref.revision}` : ""].filter(Boolean).join(" · ");
   return `<p class="body-text">${esc(sources[event.source])}${coordinates ? ` · ${esc(coordinates)}` : ""}</p>
+    ${ref.conversation_source ? `<p class="micro">${esc(conversationKinds[ref.conversation_kind])} · ${esc(ref.conversation_source)}
+      · ${esc(feedbackTypes[ref.category])}</p><p class="micro mono">来源回执 ${esc(ref.message)}</p>
+      <p class="micro mono">关联证据 ${esc(ref.reference)}</p>` : ""}
     ${[ref.group, ref.head, ref.base, ref.request, ref.trace, ref.affected_knowledge, ref.affected_template,
       ...(ref.evidence ?? []), ...(event.knowledge_items ?? (event.knowledge ? [event.knowledge] : []))].filter(Boolean).map(id =>
       `<p class="micro mono">${esc(id)}</p>`).join("")}
@@ -70,7 +77,8 @@ export function improvementCard(run, ui) {
   const {esc, card, btn, time, canEdit} = ui;
   const children = board.children.map(child => {
     const editable = canEdit && child.status === "open";
-    const review = child.kind === "review";
+    const conversation = child.kind === "conversation_review";
+    const review = child.kind === "review" || conversation;
     const payload = {run: run.key, child: child.id, revision: child.revision};
     const events = child.events.map(event => {
       const source = run.knowledge_evolution?.pr_sources?.[event.id];
@@ -80,6 +88,7 @@ export function improvementCard(run, ui) {
       const result = proof?.knowledge ? `替换知识 ${proof.knowledge}`
         : proof?.template_change ? `项目模板变更 ${proof.template_change}`
         : proof?.repair_attempt ? `交付已通过 · 第 ${proof.repair_attempt} 次修复 · ${proof.trace} · ${proof.group}`
+        : proof?.conversation_reference ? (event.active ? `已关联原诊断 ${proof.conversation_reference}` : "")
         : proof?.via === "actions_api" ? `托管 API 复核通过 · CI ${proof.id} · 第 ${proof.run_attempt} 次`
         : proof ? `后续通过回执 ${proof.trace ?? `CI ${proof.id} · 第 ${proof.run_attempt} 次`}` : "";
       return `<article class="rail-item">
@@ -88,6 +97,8 @@ export function improvementCard(run, ui) {
         ${hosted && event.state === "open" ? '<p class="micro">等待托管 API 核实同一提交组的重跑结果。</p>' : ""}
         <p class="micro">${esc(time(event.at))} · ${esc(statuses[event.state])}</p>
         ${result ? `<p class="micro">${esc(result)}</p>` : ""}
+        ${(event.conversation_links ?? []).map(link => `<p class="micro">关联${esc(conversationKinds[link.conversation_kind])}反馈
+          · ${esc(feedbackTypes[link.category])} · <span class="mono">${esc(link.message)}</span></p>`).join("")}
         ${repairEvaluation(event.repair_evaluation, ui)}
         ${btn("提交 PR 知识候选", "ui:propose_delivery_knowledge",
           {run: run.key, candidate: event.id, source_kind: "pr_review", revision: source?.revision}, "small",
@@ -105,7 +116,7 @@ export function improvementCard(run, ui) {
       · ${esc(statuses[child.status])}</summary>
       <p class="micro">负责岗位 ${esc(child.role)} · 来源事件 ${child.event_count} 条</p>${events}
       ${decisions ? `<details class="details"><summary>处理记录</summary>${decisions}</details>` : ""}
-      ${btn(review ? analysis?.suggestion ? "复核分派建议" : "研判评论" : "标记已处理",
+      ${btn(conversation ? "复核会话反馈" : review ? analysis?.suggestion ? "复核分派建议" : "研判评论" : "标记已处理",
         review ? "ui:route_delivery_improvement" : "ui:resolve_delivery_improvement", payload, "small",
         editable && (review || child.manual_resolution_available))}
       ${btn("重新排队", "retry_pr_review_automation", payload, "small", editable && analysis?.status === "handover" && analysis.reason !== "ambiguous_edit")}
@@ -117,15 +128,30 @@ export function improvementCard(run, ui) {
 
 export function improvementDialog(route, payload, ui) {
   const {dialog, esc, run} = ui;
-  const suggestion = run?.improvement?.children.find(child => child.id === payload.child)?.events.find(event =>
-    event.active)?.analysis?.suggestion;
+  const child = run?.improvement?.children.find(child => child.id === payload.child);
+  const conversation = child?.kind === "conversation_review";
+  const suggestion = child?.events.find(event => event.active)?.analysis?.suggestion;
   const options = Object.entries(categories).map(([key, label]) =>
     `<option value="${key}"${suggestion?.category === key ? " selected" : ""}>${esc(label)}</option>`).join("");
-  const help = suggestion ? '<p class="body-text">请核对来源 PR 中的评论，再确认或调整建议。</p>' : "";
-  return dialog(route ? "研判 PR 评论" : "完成改进子任务", route ? "route_delivery_improvement" : "resolve_delivery_improvement",
+  const help = conversation ? '<p class="body-text">请核对来源回执和关联交付证据。选择执行诊断可补充已有诊断。</p>' :
+    suggestion ? '<p class="body-text">请核对来源 PR 中的评论，再确认或调整建议。</p>' : "";
+  return dialog(conversation ? "复核会话反馈" : route ? "研判 PR 评论" : "完成改进子任务",
+    route ? "route_delivery_improvement" : "resolve_delivery_improvement",
     `${route ? help + `<label>研判结果<select name="resolution" required>${options}</select></label>` : ""}
     <label>处理依据<input name="reason" maxlength="400" required></label>`,
     {resolution: "done", ...payload}, route ? "保存研判" : "确认完成");
+}
+
+export function conversationSourcesCard(project, data, ui) {
+  const rows = data.conversation_sources?.[project] ?? [];
+  if (!rows.length) return "";
+  const {esc, card, btn} = ui;
+  return card("会话反馈来源", rows.map(row => `<div class="rail-item"><div class="actions">
+    <h3>${esc(row.source)}</h3><span>${esc(conversationKinds[row.kind])} · ${row.enabled ? "已授权" : "未授权"}</span></div>
+    <p class="micro">授权版本 ${esc(row.revision)}${row.configured ? "" : " · 来源配置已移除"}</p>
+    ${btn("授权接收", "ui:set_conversation_source", {project, ...row, enabled: true}, "small", row.configured && !row.enabled)}
+    ${btn("撤销授权", "ui:set_conversation_source", {project, ...row, enabled: false}, "small", row.previously_enabled)}
+    </div>`).join(""));
 }
 
 export function prReviewPolicyCard(project, data, ui) {

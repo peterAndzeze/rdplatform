@@ -212,6 +212,10 @@ python3 -m rdplatform.server --port 8789 --data-dir .data
 
 研发岗和测试岗读取托管 CI 时，会登记冻结候选的失败运行和尝试轮次。签名通知与 API 回执按固定仓库、提交组、工作流、运行和轮次归并。API 确认的失败由同组的后续 API 通过回执结清。原交付等待托管重跑，签名成功可提前唤醒核对。所有必需 CI 和本机测试通过后，交付按原提交组继续。
 
+可选会话接入由可信转发器提交显式选中的反馈。`AI_RD_CONVERSATION_SOURCES_JSON` 按来源别名登记 `workspace`、`project`、`kind`（`session` 或 `group`）、`channel` 与 `secret_env`。每个通道单独使用签名密钥，项目所有者在能力中心授权。`POST /api/improvement/conversations/<来源别名>` 使用 `X-Conversation-Signature-256` 对请求原始字节签名。创建请求只接收 `action: "created"`、来源别名 `source`、`channel`、UUID `message`、`run`、`version`、`grant_revision`、`category`（`correction`、`context` 或 `progress`）及本轮证据 `reference`。引用原始或已分派的 PR 评论时，签名还须包含该评论的 `reference_revision`。撤回请求使用 `action: "withdrawn"`，省略 `category`、`reference` 和 `reference_revision`。平台保留授权代次和回执，正文、附件及人员信息留在来源端。
+
+复核可把反馈附到原 CI 或执行诊断，或交给相应改进岗位。消息撤回、来源撤权或关联 PR 评论换版后，当前会话关联停用，原 CI、PR 和 Git 证据仍可独立查看。现有入口约定可信转发器发送最少字段，具体消息服务的取数和消息选择由对应适配器负责。
+
 项目所有者可在能力中心启用本机 PR 研判并设置每 24 小时尝试上限。拥有当前仓库和测试证据读取权限的研发员工领取任务，按已登记 PR、提交和签名正文摘要读取该条评论。常规确认走确定规则，其他评论由本机 Qwen 返回分类并核对原文引用。界面展示建议和回执，成员核对原 PR 后作出分派决定。评论正文保留在来源端。平台持久化租约和尝试次数，执行中断后可在租约到期时续跑。连续三次未完成交给人工，可在额度内重新排队。签名编辑会重新核对，签名删除会撤销待处理的建议和派生任务。能力中心列出最近 24 小时的建议来源、人工复核与采纳分母，以及当前待接管数。[GitHub 评审评论 API](https://docs.github.com/en/rest/pulls/comments)
 
 ## 运行范围

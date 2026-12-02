@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from rdplatform import access, maintenance, pr_review_automation, remote_pr
 from rdplatform.checks import isolated_command, isolation_available
@@ -453,6 +454,56 @@ class RemotePublicationTests(unittest.TestCase):
             "number": target["pull"], "head": {"sha": target["commit"], "ref": target["branch"]}},
             "comment": {"id": identifier, "body": body, "commit_id": target["commit"], "user": {"type": "User"}}}
         return self.platform.receive_improvement_event(scope, "pull_request_review_comment", raw)
+
+    def test_session_feedback_freezes_original_and_derived_pr_revisions(self):
+        self.launch()
+        run = self.drain()
+        target = run["remote_delivery"]["repositories"][0]
+        self.assertEqual(self.submit_review_comment(target, 403, "Original upstream check observation."), "accepted")
+
+        def children():
+            return self.platform.view(self.owner)["runs"][self.run]["improvement"]["children"]
+
+        original = next(row for row in children() if row["kind"] == "review")
+        self.op("route_delivery_improvement", run=self.run, child=original["id"], revision=original["revision"],
+                resolution="diagnosis", reason="检查已登记 PR 回执")
+        diagnosis = next(row for row in children() if row["kind"] == "diagnosis")
+        self.op("resolve_delivery_improvement", run=self.run, child=diagnosis["id"], revision=diagnosis["revision"],
+                resolution="done", reason="复核完毕，保留证据")
+
+        alias = "rd-session"
+        source = {"workspace": self.owner.workspace, "project": self.project, "kind": "session", "channel": "dev-session",
+                  "secret_env": "ISOLATED_SESSION_KEY"}
+        self.platform.conversation_sources = {alias: source}
+        payload = {"source": alias, "channel": source["channel"], "action": "created", "message": str(uuid4()),
+                   "run": self.run, "version": 1, "grant_revision": 1, "reference": original["events"][0]["id"],
+                   "category": "context", "reference_revision": 1}
+        self.assertEqual(self.platform.receive_conversation_event(alias, payload), "ignored")
+        self.op("set_conversation_source", project=self.project, source=alias, enabled=True, revision=0)
+        withdrawal = {key: value for key, value in payload.items() if key not in {"category", "reference", "reference_revision"}}
+        self.assertEqual(self.platform.receive_conversation_event(alias, {**withdrawal, "action": "withdrawn"}), "observed")
+        self.assertEqual(self.platform.receive_conversation_event(alias, payload), "duplicate")
+        self.assertEqual(self.platform.receive_conversation_event(alias, {**payload, "message": str(uuid4())}), "accepted")
+        self.assertEqual(self.platform.receive_conversation_event(alias, {**payload, "message": str(uuid4()),
+                         "reference": diagnosis["events"][0]["id"]}), "accepted")
+        pending = [row for row in children() if row["kind"] == "conversation_review"]
+        self.assertEqual(len(pending), 2)
+        scope = {"workspace": self.owner.workspace, "project": self.project, "repo": target["repo"],
+                 "remote_repository": target["repository"]}
+        edit = {"repository": {"full_name": target["repository"]}, "action": "edited", "pull_request": {
+            "number": target["pull"], "head": {"sha": target["commit"], "ref": target["branch"]}}, "comment": {
+            "id": 403, "body": "Upstream observation revised.", "commit_id": target["commit"],
+            "updated_at": "2026-12-02T09:00:00Z", "user": {"type": "User"}}}
+        self.assertEqual(self.platform.receive_improvement_event(scope, "pull_request_review_comment", edit), "accepted")
+        self.assertTrue(all(row["events"][0]["withdrawal"] == "reference_changed" for row in children()
+                            if row["kind"] == "conversation_review"))
+        late = {**payload, "message": str(uuid4())}
+        self.assertEqual(self.platform.receive_conversation_event(alias, late), "ignored")
+        self.assertEqual(self.platform.receive_conversation_event(alias, {**late, "reference_revision": 2}), "accepted")
+        for row in pending:
+            with self.assertRaises(PlatformError):
+                self.op("route_delivery_improvement", run=self.run, child=row["id"], revision=row["revision"],
+                        resolution="workflow", reason="已换版的会话来源")
 
     def test_review_automation_fetches_frozen_comment_and_routes_only_after_human_confirmation(self):
         self.launch()

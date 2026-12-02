@@ -143,14 +143,14 @@ def build_server(platform, port, actors, demo_token=None):
             self._send(status, json.dumps(value, ensure_ascii=False).encode(),
                        "application/json; charset=utf-8", token)
 
-        def _read_body(self):
+        def _read_body(self, limit=1_450_000):
             if self.headers.get_content_type() != "application/json":
                 raise PlatformError("需要 application/json", 415)
             try:
                 size = int(self.headers.get("Content-Length", "0"))
             except ValueError as error:
                 raise PlatformError("请求长度格式无效", 400) from error
-            if not 1 <= size <= 1_450_000:
+            if not 1 <= size <= limit:
                 raise PlatformError("请求体为空或超出大小限制", 413)
             return self.rfile.read(size)
 
@@ -231,6 +231,15 @@ def build_server(platform, port, actors, demo_token=None):
                     result = platform.receive_improvement_event(
                         scope, self.headers.get("X-GitHub-Event"), self._read_json_body(raw))
                     self._json(202, {"status": result})
+                elif path.startswith("/api/improvement/conversations/"):
+                    name = path.removeprefix("/api/improvement/conversations/")
+                    scope = platform.conversation_sources.get(name)
+                    if not scope:
+                        raise PlatformError("找不到接口", 404)
+                    raw = self._read_body(limit=2048)
+                    improvement_events.authenticate(scope, raw, self.headers.get("X-Conversation-Signature-256"))
+                    status = platform.receive_conversation_event(name, self._read_json_body(raw))
+                    self._json(202, {"status": status})
                 else:
                     raise PlatformError("找不到接口", 404)
             except PlatformError as error:

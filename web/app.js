@@ -1,6 +1,6 @@
 import {templateImprovementCard, templateImprovementDialog, updateTemplateImprovementValue} from "./template-improvements.js";
 import {caseDelivery, caseRelease, caseReleaseControls, caseTask} from "./case-delivery.js";
-import {improvementCard, improvementDialog, prReviewPolicyCard, prReviewPolicyDialog} from "./improvement-events.js";
+import {conversationSourcesCard, improvementCard, improvementDialog, prReviewPolicyCard, prReviewPolicyDialog} from "./improvement-events.js";
 import {caseRequirement, requirementImpact} from "./case-requirement.js";
 import {knowledgeEvolutionCard, knowledgeEvolutionDialog, knowledgeEvolutionIndex, knowledgeReferences} from "./knowledge-evolution.js";
 import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowledge.js";
@@ -1453,6 +1453,7 @@ function capability() {
     `<div class="stack">${repairSkillCard(selected?.id)}${repairExplorationCard(selected?.id)}${releaseSkillCard(selected?.id)}
     ${knowledgeEvolutionIndex(data, selected?.id, {esc, card})}
     ${prReviewPolicyCard(selected?.id, data, {esc, card, btn, isOwner: isOwner()})}
+    ${conversationSourcesCard(selected?.id, data, {esc, card, btn})}
     <div class="grid-two">${caseSkillCard()}${projectTemplateCard()}</div></div>`;
 }
 
@@ -1712,6 +1713,7 @@ async function action(name, payload, button) {
       review_delivery_friction: "摩擦复核已保存",
       route_delivery_improvement: "研判结果已保存", resolve_delivery_improvement: "改进子任务已处理",
       set_pr_review_automation: "本机研判策略已保存", retry_pr_review_automation: "评论已重新排队",
+      set_conversation_source: "会话来源授权已保存",
       propose_delivery_knowledge: "知识候选已保存", evaluate_delivery_knowledge: "独立校验已完成",
       approve_delivery_knowledge: "知识版本已生效", reject_delivery_knowledge: "知识候选已驳回",
       rollback_delivery_knowledge: "知识版本已回退",
@@ -1745,7 +1747,7 @@ async function action(name, payload, button) {
       "request_test_approval", "approve_test_approval", "reject_test_approval",
       "request_model_approval", "approve_model_approval", "reject_model_approval", "revoke_model_approval",
       "deploy", "retry_release", "deploy_test", "request_preproduction", "approve_preproduction", "reject_preproduction",
-      "retry_workflow", "switch_development_model", "review_delivery_friction", "set_pr_review_automation",
+      "retry_workflow", "switch_development_model", "review_delivery_friction", "set_pr_review_automation", "set_conversation_source",
       "retry_pr_review_automation"].includes(name)
       || name.endsWith("_delivery_knowledge") || name.endsWith("_delivery_improvement") || name.endsWith("_template_improvement")
       || (name === "start_workflow" && (payload.template_version != null || payload.development_model != null));
@@ -1794,6 +1796,12 @@ app.addEventListener("click", async (event) => {
   }
   if (name === "ui:set_pr_review_automation") {
     return prReviewPolicyDialog(data.pr_review_policies?.[payload.project], payload, {dialog, esc});
+  }
+  if (name === "ui:set_conversation_source") {
+    const {project, source, revision, enabled} = payload;
+    return dialog(enabled ? "授权会话反馈来源" : "撤销会话来源授权", "set_conversation_source",
+      `<p>${esc(source)} · ${enabled ? "允许来源转发已选中的交付反馈回执。" : "移除该来源的会话关联，停止接收新反馈。"}</p>`,
+      {project, source, revision, enabled}, enabled ? "确认授权" : "确认撤销");
   }
   if (name.startsWith("ui:") && name.endsWith("_template_improvement")) {
     return templateImprovementDialog(name.slice(3), payload, data.runs[payload.run], {dialog, esc});
@@ -2035,7 +2043,7 @@ function visibleWorkflowRuns(workspace) {
   if (currentPage() === "capability") {
     const project = selectedCapabilityProject(workspace);
     return [workspace.projects, project?.id, workspace.release_skills?.[project?.id], workspace.repair_skills?.[project?.id],
-      workspace.repair_explorations?.[project?.id], workspace.pr_review_policies?.[project?.id],
+      workspace.repair_explorations?.[project?.id], workspace.pr_review_policies?.[project?.id], workspace.conversation_sources?.[project?.id],
       Object.values(workspace.runs).filter(run => workspace.requirements[run.requirement]?.project === project?.id)
         .map(run => run.improvement),
       projectTemplate(templateProject, workspace)];

@@ -4,15 +4,21 @@ import sys
 import tempfile
 import json
 import unittest
+import hmac
+from hashlib import sha256
 from pathlib import Path
+from threading import Thread
 from time import time
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from rdplatform import access, maintenance
 from rdplatform.domain import Actor, PlatformError
 from rdplatform.git_workspace import GitWorkspace
 from rdplatform.platform import Platform
+from rdplatform.server import build_server
 from rdplatform.tracked import RepoBinding
 from rdplatform.workflow import LEASE_SECONDS
 
@@ -122,6 +128,97 @@ class TrackedDeliveryTests(unittest.TestCase):
     def feedback(self, category, note, reference="", submission=None):
         return self.op("record_delivery_feedback", run=self.run, category=category, note=note,
                        reference=reference, submission=submission or str(uuid4()))
+
+    def test_signed_conversation_feedback_attaches_to_existing_diagnosis_and_can_be_revoked(self):
+        trace = self.friction_check("raise SystemExit(1)\n")
+        original = self.system.view(self.actor)["runs"][self.run]["improvement"]["children"][0]["events"][0]
+        source = {"workspace": self.actor.workspace, "project": self.project, "kind": "group",
+                  "channel": "team-qa", "secret_env": "CONVERSATION_TEST_KEY"}
+        self.system.conversation_sources = {"qa-group": source}
+        policy = {"project": self.project, "source": "qa-group"}
+        grant = self.op("set_conversation_source", **policy, enabled=True, revision=0)
+        payload = {"action": "created", "source": "qa-group", "channel": "team-qa", "message": str(uuid4()), "run": self.run,
+                   "version": 1, "grant_revision": grant["revision"], "category": "correction", "reference": original["id"]}
+        secret = "test-source-signing-key-for-isolated-conversation-tests"
+        editor = Actor("Scoped reviewer", self.actor.workspace, "editor", "conversation-reviewer")
+        self.grant_repository(editor)
+
+        def emit(server, body, *, signed=True):
+            raw = json.dumps(body).encode()
+            signature = "sha256=" + hmac.new(secret.encode(), raw, sha256).hexdigest()
+            request = Request(f"http://127.0.0.1:{server.server_port}/api/improvement/conversations/qa-group", data=raw,
+                              headers={"Content-Type": "application/json", "X-Conversation-Signature-256":
+                                       signature if signed else signature[:-1]})
+            try:
+                with urlopen(request, timeout=5) as response:
+                    return response.status, json.load(response)["status"]
+            except HTTPError as error:
+                return error.code, None
+
+        with patch.dict(os.environ, {"CONVERSATION_TEST_KEY": secret}):
+            with build_server(self.system, 0, {"owner-token": self.actor, "editor-token": editor}) as server:
+                worker = Thread(target=server.serve_forever, daemon=True)
+                worker.start()
+                try:
+                    self.assertEqual(emit(server, payload, signed=False)[0], 401)
+                    self.assertEqual(emit(server, {**payload, "content": "unretained source text"})[0], 400)
+                    self.assertEqual(emit(server, {**payload, "source": "different"}), (202, "ignored"))
+                    self.assertEqual(emit(server, {**payload, "channel": "different"}), (202, "ignored"))
+                    self.assertEqual(emit(server, {**payload, "reference": trace[:-1]}), (202, "ignored"))
+                    self.assertEqual(emit(server, payload), (202, "accepted"))
+                    self.assertEqual(emit(server, payload), (202, "duplicate"))
+                    current = self.system.view(editor)["runs"][self.run]["improvement"]
+                    pending = next(row for row in current["children"] if row["kind"] == "conversation_review")
+                    review = {"run": self.run, "child": pending["id"], "revision": pending["revision"],
+                              "resolution": "diagnosis", "reason": "核对同一已登记的失败"}
+                    self.system.apply(editor, "route_delivery_improvement", review)
+                    current = self.system.view(editor)["runs"][self.run]["improvement"]
+                    diagnosis, = [row for row in current["children"] if row["kind"] == "diagnosis"]
+                    event, = diagnosis["events"]
+                    self.assertEqual(event["id"], original["id"])
+                    self.assertEqual(len(event["conversation_links"]), 1)
+                    self.assertNotIn("unretained source text", json.dumps(current))
+                    self.assertNotIn("team-qa", json.dumps(current))
+                    newer = {**payload, "message": str(uuid4()), "reference": trace}
+                    self.assertEqual(emit(server, newer), (202, "accepted"))
+                    pending = next(row for row in self.system.view(editor)["runs"][self.run]["improvement"]["children"]
+                                   if row["kind"] == "conversation_review" and row["status"] == "open")
+                    self.system.apply(editor, "route_delivery_improvement", {**review, "child": pending["id"],
+                                      "revision": pending["revision"]})
+                    merged = self.system.view(editor)["runs"][self.run]["improvement"]
+                    original_child, = [row for row in merged["children"] if row["kind"] == "diagnosis"]
+                    self.assertEqual(len(original_child["events"][0]["conversation_links"]), 2)
+                    self.assertEqual(emit(server, {**newer, "message": str(uuid4())}), (202, "accepted"))
+                    pending = next(row for row in self.system.view(editor)["runs"][self.run]["improvement"]["children"]
+                                   if row["kind"] == "conversation_review" and row["status"] == "open")
+                    self.op("set_conversation_source", **policy, enabled=False, revision=grant["revision"])
+                    self.assertEqual(emit(server, {**newer, "message": str(uuid4())}), (202, "ignored"))
+                    with self.assertRaises(PlatformError):
+                        self.system.apply(editor, "route_delivery_improvement", {**review, "child": pending["id"],
+                                          "revision": pending["revision"]})
+                    self.op("set_conversation_source", **policy, enabled=True, revision=grant["revision"] + 1)
+                    self.assertEqual(emit(server, payload), (202, "ignored"))
+                    current = self.system.view(editor)["runs"][self.run]["improvement"]
+                    event = next(row["events"][0] for row in current["children"] if row["kind"] == "diagnosis")
+                    self.assertEqual(event["id"], original["id"])
+                    self.assertFalse(event.get("conversation_links"))
+                    revised = {**payload, "message": str(uuid4()), "grant_revision": grant["revision"] + 2}
+                    self.assertEqual(emit(server, revised), (202, "accepted"))
+                    verified_project = self.system.view(self.actor)["conversation_sources"][self.project][0]
+                    self.assertTrue(verified_project["enabled"])
+                finally:
+                    server.shutdown()
+                    worker.join()
+        root = self.system.store.path.parent
+        with patch.dict(os.environ, {"AI_RD_CONVERSATION_SOURCES_JSON": "{}"}):
+            Platform(root, tracked_repos={})
+        with patch.dict(os.environ, {"AI_RD_CONVERSATION_SOURCES_JSON": json.dumps({"qa-group": source})}):
+            restarted = Platform(root, tracked_repos={})
+        current = restarted.view(self.actor)["conversation_sources"][self.project][0]
+        self.assertFalse(current["enabled"])
+        self.assertEqual(current["revision"], grant["revision"] + 3)
+        board = restarted.view(self.actor)["runs"][self.run]["improvement"]
+        self.assertFalse(any(row["status"] == "open" for row in board["children"] if row["kind"] == "conversation_review"))
 
     def friction_check(self, source):
         commit = self.commit(source)
