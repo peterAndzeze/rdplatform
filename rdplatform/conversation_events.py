@@ -11,6 +11,7 @@ from .domain import PlatformError, activity, now, text
 
 
 SET_POLICY = "set_conversation_source"
+SET_SEMANTIC_POLICY = "set_conversation_semantic_policy"
 INTAKE = "conversation_feedback"
 REVIEWED = "reviewed_conversation_feedback"
 ALIAS = re.compile(r"[a-z0-9][a-z0-9-]{0,59}\Z")
@@ -77,6 +78,8 @@ def policies(state, project, config):
         grant = grants.get(name, {})
         result.append({"source": name, "kind": grant.get("kind") or source["kind"], "revision": grant.get("revision", 0),
                        "configured": source is not None, "enabled": _enabled(grant, source),
+                       "semantic_enabled": _enabled(grant, source) and bool(grant.get("semantic_enabled")),
+                       "semantic_revision": grant.get("semantic_revision", 0),
                        "previously_enabled": bool(grant.get("enabled"))})
     return result
 
@@ -89,14 +92,16 @@ def _withdraw(board, event, reason, *, stamp=True):
         board["children"][event["child"]]["revision"] += 1
 
 
-def _withdraw_source(state, project, name):
+def _withdraw_source(state, project, name, *, semantic_only=False):
     for run in state["runs"].values():
         if state["requirements"][run["requirement"]]["project"] != project:
             continue
         board = improvement_events._board(state, run)
         for event in (board or {}).get("events", {}).values():
-            if event["source"] in (INTAKE, REVIEWED) and event["evidence"]["conversation_source"] == name:
-                _withdraw(board, event, "grant_revoked")
+            proof = event["evidence"]
+            if (event["source"] in (INTAKE, REVIEWED) and proof["conversation_source"] == name
+                    and (not semantic_only or "semantic_revision" in proof)):
+                _withdraw(board, event, "semantic_consent_revoked" if semantic_only else "grant_revoked")
 
 
 def revoke_drifted_sources(state, config):
@@ -104,7 +109,7 @@ def revoke_drifted_sources(state, config):
     for project, sources in state.get("conversation_grants", {}).items():
         for name, grant in sources.items():
             if grant["enabled"] and not _enabled(grant, _scope(state, project, config, name)):
-                grant.update(enabled=False, revision=grant["revision"] + 1)
+                grant.update(enabled=False, revision=grant["revision"] + 1, semantic_enabled=False)
                 _withdraw_source(state, project, name)
                 changed = True
     return changed
@@ -125,10 +130,29 @@ def set_policy(state, actor, payload, config):
     binding = _digest(source) if source else current["binding"]
     if (enabled, binding) != (current.get("enabled", False), current.get("binding", binding)):
         grant = {"enabled": enabled, "binding": binding, "kind": source["kind"] if source else current["kind"],
-                 "revision": payload["revision"] + 1}
+                 "revision": payload["revision"] + 1, "semantic_revision": current.get("semantic_revision", 0)}
         _withdraw_source(state, project, name)
         state.setdefault("conversation_grants", {}).setdefault(project, {})[name] = grant
         activity(state, "启用会话反馈来源" if enabled else "撤销会话反馈来源", name, project, actor=actor)
+    return next(row for row in policies(state, project, config) if row["source"] == name)
+
+
+def set_semantic_policy(state, actor, payload, config):
+    project = payload["project"]
+    name = text(payload, "source", 60)
+    grant = _grants(state, project).get(name, {})
+    enabled, revision = payload.get("enabled"), payload.get("revision")
+    if type(enabled) is not bool or type(revision) is not int or type(payload.get("grant_revision")) is not int:
+        raise PlatformError("会话语义授权参数无效", 400)
+    if not _enabled(grant, _scope(state, project, config, name)):
+        raise PlatformError("请先授权该项目的会话来源", 404)
+    if payload["grant_revision"] != grant["revision"] or revision != grant.get("semantic_revision", 0):
+        raise PlatformError("会话语义授权已变化，请刷新后再操作", 409)
+    if enabled != grant.get("semantic_enabled", False):
+        grant.update(semantic_enabled=enabled, semantic_revision=revision + 1)
+        if not enabled:
+            _withdraw_source(state, project, name, semantic_only=True)
+        activity(state, "启用本机会话语义研判" if enabled else "撤销本机会话语义授权", name, project, actor=actor)
     return next(row for row in policies(state, project, config) if row["source"] == name)
 
 
@@ -262,6 +286,10 @@ def reconcile(state, run, config, *, stamp=True):
         grant = _grants(state, project).get(name, {})
         if not _enabled(grant, _scope(state, project, config, name)) or grant["revision"] != proof["grant_revision"]:
             _withdraw(board, event, "grant_revoked", stamp=stamp)
+            continue
+        if ("semantic_revision" in proof and (not grant.get("semantic_enabled")
+                or grant.get("semantic_revision") != proof["semantic_revision"])):
+            _withdraw(board, event, "semantic_consent_revoked", stamp=stamp)
             continue
         reference = _reference(state, run, proof["reference"])
         if (reference != {key: proof[key] for key in REFERENCE_FIELDS if key in proof}

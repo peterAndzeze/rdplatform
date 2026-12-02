@@ -236,7 +236,7 @@ def build_server(platform, port, actors, demo_token=None):
                     scope = platform.conversation_sources.get(name)
                     if not scope:
                         raise PlatformError("找不到接口", 404)
-                    raw = self._read_body(limit=2048)
+                    raw = self._read_body(limit=6144)
                     improvement_events.authenticate(scope, raw, self.headers.get("X-Conversation-Signature-256"))
                     status = platform.receive_conversation_event(name, self._read_json_body(raw))
                     self._json(202, {"status": status})

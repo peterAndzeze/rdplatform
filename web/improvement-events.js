@@ -16,7 +16,7 @@ const categories = {knowledge: "知识改进", diagnosis: "执行诊断", workfl
 const conversationKinds = {session: "研发会话", group: "群聊"};
 const feedbackTypes = {correction: "纠正", context: "补充上下文", progress: "推进或阻塞"};
 const turnStatuses = {collecting: "收集片段", evidence_only: "已重建", awaiting_repeat: "等待重复信号",
-  candidate: "已生成复核任务", reviewed: "已复核", withdrawn: "已撤回", stale: "证据已换版"};
+  awaiting_semantics: "等待本机研判", candidate: "已生成复核任务", reviewed: "已复核", withdrawn: "已撤回", stale: "证据已换版"};
 const analysisStatuses = {queued: "等待研判", running: "研判中", retry_wait: "等待重试", handover: "需人工接管",
   suggested: "建议待确认", manual: "已人工处理"};
 const failureLabels = {lease_expired: "上次执行中断", model_unavailable: "本机模型暂不可用",
@@ -49,6 +49,7 @@ function evidenceDetails(event, esc) {
       <p class="micro mono">关联证据 ${esc(ref.reference)}</p>` : ""}
     ${ref.turn_ids ? `<p class="micro">轮次识别 · ${esc(ref.turn_ids.length)} 轮 · ${esc(ref.turn_receipts.length)} 份回执</p>
       ${ref.turn_ids.map(id => `<p class="micro mono">轮次 ${esc(id)}</p>`).join("")}` : ""}
+    ${ref.turn_semantics ? `<p class="micro">本机 Qwen 语义建议</p>` : ""}
     ${[ref.group, ref.head, ref.base, ref.request, ref.trace, ref.affected_knowledge, ref.affected_template,
       ...(ref.evidence ?? []), ...(event.knowledge_items ?? (event.knowledge ? [event.knowledge] : []))].filter(Boolean).map(id =>
       `<p class="micro mono">${esc(id)}</p>`).join("")}
@@ -153,8 +154,12 @@ export function conversationSourcesCard(project, data, ui) {
   return card("会话反馈来源", rows.map(row => `<div class="rail-item"><div class="actions">
     <h3>${esc(row.source)}</h3><span>${esc(conversationKinds[row.kind])} · ${row.enabled ? "已授权" : "未授权"}</span></div>
     <p class="micro">授权版本 ${esc(row.revision)}${row.configured ? "" : " · 来源配置已移除"}</p>
+    ${row.enabled ? `<p class="micro">本机语义研判${row.semantic_enabled ? "已授权" : "未授权"} · 授权版本 ${esc(row.semantic_revision)}</p>` : ""}
     ${btn("授权接收", "ui:set_conversation_source", {project, ...row, enabled: true}, "small", row.configured && !row.enabled)}
     ${btn("撤销授权", "ui:set_conversation_source", {project, ...row, enabled: false}, "small", row.previously_enabled)}
+    ${row.enabled ? btn(row.semantic_enabled ? "撤销语义授权" : "授权本机语义研判", "ui:set_conversation_semantic_policy",
+      {project, source: row.source, revision: row.semantic_revision, grant_revision: row.revision,
+        enabled: !row.semantic_enabled}, "small") : ""}
     </div>`).join(""));
 }
 
@@ -164,7 +169,8 @@ export function conversationTurnsCard(run, {esc, card, table}) {
   return card("授权会话轮次", table(["来源和回执", "片段", "状态"], rows.map(row => [
     `<strong>${esc(row.source)}</strong><small class="mono">${esc(row.id)}</small>`,
     row.expected == null ? "—" : `${esc(row.received)} / ${esc(row.expected)}`,
-    `${esc(turnStatuses[row.status])}${row.signal && row.signal !== "neutral" ? ` · ${esc(feedbackTypes[row.signal])}` : ""}`,
+    `${esc(turnStatuses[row.status])}${feedbackTypes[row.signal] ? ` · ${esc(feedbackTypes[row.signal])}` : ""}
+      ${row.semantic ? `<small>${row.semantic.method === "rule" ? "缺少可定位片段" : "本机 Qwen 已研判"}</small>` : ""}`,
   ])));
 }
 

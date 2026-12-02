@@ -186,6 +186,111 @@ class TrackedDeliveryTests(unittest.TestCase):
         self.assertEqual(emit(unblocked, index=0, count=2, role="user", signal="context"), "observed")
         self.assertEqual(next(row for row in view()["conversation_turns"] if row["id"] == unblocked)["status"], "evidence_only")
 
+    def test_local_conversation_semantics_require_consent_and_current_evidence(self):
+        trace = self.friction_check("raise SystemExit(1)\n")
+        alias = "semantic-session"
+        self.system.conversation_sources = {alias: {"workspace": self.actor.workspace, "project": self.project,
+            "kind": "session", "channel": "selected", "secret_env": "TEST_SEMANTIC_SOURCE_KEY"}}
+        self.enterContext(patch.dict(os.environ, {"TEST_SEMANTIC_SOURCE_KEY": "isolated-semantic-signing-key-for-tests"}))
+        policy = {"project": self.project, "source": alias}
+        self.op("set_conversation_source", **policy, revision=0, enabled=True)
+        self.system.models["local-qwen"] = {"id": "local-qwen", "label": "Test Qwen", "model": "fixture", "provider": "local",
+            "runtime": "managed-qwen", "runtime_dir": "/private/tmp/test-conversation-semantic-qwen",
+            "base_url": "http://127.0.0.1:8795/v1", "workspaces": [self.actor.workspace]}
+
+        def emit(turn, action="turn_fragment", **data):
+            return self.system.receive_conversation_event(alias, {"source": alias, "channel": "selected",
+                "run": self.run, "version": 1, "grant_revision": 1, "message": turn, "action": action, **data})
+
+        def fill(signal="unclassified", **extra):
+            turn = str(uuid4())
+            self.assertEqual(emit(turn, index=1, count=2, role="tool", reference=trace), "observed")
+            expected = "accepted" if signal == "correction" else "observed"
+            self.assertEqual(emit(turn, index=0, count=2, role="user", signal=signal, **extra), expected)
+            return turn
+
+        def view():
+            return self.system.view(self.actor)["runs"][self.run]
+
+        def candidate(turn):
+            return next((event for child in view()["improvement"]["children"] for event in child["events"]
+                         if turn in event["evidence"].get("turn_ids", [])), None)
+
+        sentence = "首笔订单金额算重了"
+        excerpts = {"user_excerpt": sentence + "，请核对。", "assistant_excerpt": "我重复计算了订单金额。"}
+        human_turn = fill("correction")
+        turn = fill()
+        with patch("rdplatform.model_transport.chat") as chat:
+            self.assertEqual(emit(turn, "analyze_turn_semantics", semantic_revision=1, **excerpts), "ignored")
+            chat.assert_not_called()
+        self.op("set_conversation_semantic_policy", **policy, revision=0, grant_revision=1, enabled=True)
+
+        def analyze(turn):
+            return emit(turn, "analyze_turn_semantics", semantic_revision=1, **excerpts)
+
+        def respond(segment=1, revoke=False, category="correction"):
+            def provider(model, request, *, authorize, timeout):
+                with authorize():
+                    self.assertEqual(model["provider"], "local")
+                    self.assertEqual(model["id"], "local-qwen")
+                    self.assertEqual(json.loads(request["messages"][1]["content"])["user_segments"],
+                                     [{"number": 1, "text": excerpts["user_excerpt"]}])
+                if revoke:
+                    self.op("set_conversation_semantic_policy", **policy, revision=1, grant_revision=1, enabled=False)
+                return {"id": "chatcmpl-output-derived", "choices": [{"message": {"content": json.dumps(
+                    {"category": category, "segment": segment})}}]}
+            return provider
+
+        self.assertEqual(next(row["status"] for row in view()["conversation_turns"] if row["id"] == turn), "awaiting_semantics")
+        self.assertIsNone(candidate(turn))
+        with patch("rdplatform.model_transport.chat", side_effect=respond()) as chat:
+            self.assertEqual(analyze(turn), "accepted")
+            self.assertEqual(analyze(turn), "duplicate")
+            self.assertEqual(emit(turn, "analyze_turn_semantics", semantic_revision=1,
+                                  **{**excerpts, "user_excerpt": "不同的文本不能覆盖同一回执"}), "ignored")
+            chat.assert_called_once()
+        evidence = candidate(turn)["evidence"]
+        self.assertEqual(evidence["turn_semantics"][0]["category"], "correction")
+        self.assertEqual(evidence["turn_semantics"][0]["evidence_length"], len(excerpts["user_excerpt"]))
+        self.assertRegex(evidence["turn_semantics"][0]["request"], r"^[a-f0-9]{32}$")
+        weak = fill()
+        with patch("rdplatform.model_transport.chat", side_effect=respond(9)):
+            with self.assertRaises(PlatformError) as invalid:
+                analyze(weak)
+            self.assertEqual(invalid.exception.status, 503)
+            self.assertIsNone(candidate(weak))
+        with patch("rdplatform.model_transport.chat", side_effect=respond(0, category="neutral")):
+            self.assertEqual(analyze(weak), "observed")
+        self.assertIsNone(candidate(weak))
+        short = fill()
+        with patch("rdplatform.model_transport.chat") as chat:
+            self.assertEqual(emit(short, "analyze_turn_semantics", semantic_revision=1,
+                                  **{**excerpts, "user_excerpt": "继续"}), "observed")
+            chat.assert_not_called()
+        self.assertIsNone(candidate(short))
+        cancelled = fill()
+        with patch("rdplatform.model_transport.chat", side_effect=respond(revoke=True)):
+            self.assertEqual(analyze(cancelled), "ignored")
+        self.assertIsNone(candidate(cancelled))
+        self.assertFalse(candidate(turn)["active"])
+        self.assertTrue(candidate(human_turn)["active"])
+        self.assertEqual(next(row["status"] for row in view()["conversation_turns"] if row["id"] == turn), "withdrawn")
+        with self.system.store.transaction(write=False) as db:
+            snapshot = json.dumps(self.system.store.load(db, self.actor.workspace), ensure_ascii=False)
+        for excerpt in excerpts.values():
+            self.assertNotIn(excerpt, snapshot)
+            self.assertNotIn(excerpt, json.dumps(view(), ensure_ascii=False))
+        self.assertNotIn("chatcmpl-output-derived", snapshot)
+        self.op("set_conversation_semantic_policy", **policy, revision=2, grant_revision=1, enabled=True)
+        with patch("rdplatform.model_transport.chat") as chat:
+            self.assertEqual(emit(cancelled, "analyze_turn_semantics", semantic_revision=3, **excerpts), "ignored")
+            chat.assert_not_called()
+        self.op("set_conversation_source", **policy, revision=1, enabled=False)
+        self.op("set_conversation_source", **policy, revision=2, enabled=True)
+        with self.assertRaises(PlatformError) as stale_form:
+            self.op("set_conversation_semantic_policy", **policy, revision=3, grant_revision=1, enabled=True)
+        self.assertEqual(stale_form.exception.status, 409)
+
     def test_signed_conversation_feedback_attaches_to_existing_diagnosis_and_can_be_revoked(self):
         trace = self.friction_check("raise SystemExit(1)\n")
         original = self.system.view(self.actor)["runs"][self.run]["improvement"]["children"][0]["events"][0]

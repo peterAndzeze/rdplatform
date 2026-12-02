@@ -10,7 +10,7 @@ from .domain import PlatformError, now
 FRAGMENT = "turn_fragment"
 WITHDRAW = "turn_withdrawn"
 ACTIONS = (FRAGMENT, WITHDRAW)
-SIGNALS = ("correction", "context", "progress", "neutral")
+SIGNALS = ("correction", "context", "progress", "neutral", "unclassified")
 MAX_PARTS = 32
 SPEAKER = re.compile(r"[a-f0-9]{64}\Z")
 
@@ -20,7 +20,7 @@ def _fragment(payload):
     fields = {"index", "count", "role"}
     if role == "user":
         fields.add("signal")
-        if payload.get("signal") == "progress":
+        if payload.get("signal") == "progress" or payload.get("signal") == "unclassified" and "speaker" in payload:
             fields.add("speaker")
     else:
         fields.add("reference")
@@ -65,15 +65,19 @@ def _blocked(state, run, receipt):
     return delivery_friction._reported_block(trace)
 
 
-def _complete(state, config, source, payload, run, inbox, record):
+def _complete(state, config, source, payload, run, inbox, record, *, semantic=None):
     parts = [record["parts"][str(index)] for index in range(record["count"])]
-    signal = parts[0]["signal"]
+    signal = semantic["category"] if semantic else parts[0]["signal"]
+    semantic_revision = payload["semantic_revision"] if semantic else None
     ordered = [part["receipt"] for part in parts[1:]]
     record.update(status="evidence_only", signal=signal)
     if any(conversation_events._reference(state, run, item["reference"]) != item for item in ordered):
         record["status"] = "stale"
         return "observed"
     if not ordered or signal == "neutral":
+        return "observed"
+    if signal == "unclassified":
+        record["status"] = "awaiting_semantics"
         return "observed"
     receipts = list({item["reference"]: item for item in ordered}.values())
     if signal == "correction":
@@ -83,12 +87,15 @@ def _complete(state, config, source, payload, run, inbox, record):
         if not target:
             return "observed"
     turn_ids = [payload["message"]]
+    suggestions = [semantic] if semantic else []
     if signal == "progress":
         blocker = target.get("diagnosis_anchor", target["reference"])
-        speaker = parts[0]["speaker"]
+        if not (speaker := parts[0].get("speaker")):
+            return "observed"
         record.update(status="awaiting_repeat", blocker=blocker, speaker=speaker, receipts=receipts)
         matches = {key: row for key, row in inbox.items() if key != payload["message"] and row["run"] == run["key"]
                    and row["grant_revision"] == record["grant_revision"] and row.get("blocker") == blocker
+                   and row.get("semantic_analysis", {}).get("revision") == semantic_revision
                    and row.get("speaker") == speaker}
         conversation_events.reconcile(state, run, config)
         board = improvement_events._board(state, run)
@@ -108,10 +115,15 @@ def _complete(state, config, source, payload, run, inbox, record):
                 prior.pop(field)
         turn_ids.insert(0, key)
         receipts = list({item["reference"]: item for item in (*prior["receipts"], *receipts)}.values())
+        if semantic:
+            suggestions.insert(0, prior["semantic_analysis"]["suggestion"])
     message = str(uuid5(NAMESPACE_URL, f"rdplatform/conversation-turns/{state['workspace']}/{run['key']}/{source}/{payload['message']}"))
     binding = {key: target[key] for key in ("reference", "reference_revision") if key in target}
+    proof = {"turn_ids": turn_ids, "turn_receipts": receipts}
+    if semantic:
+        proof.update(semantic_revision=semantic_revision, turn_semantics=suggestions)
     result = conversation_events.receive(state, config, source, _relay(payload, "created", message, category=signal, **binding),
-                                         turn={"turn_ids": turn_ids, "turn_receipts": receipts})
+                                         turn=proof)
     if result == "accepted":
         record.update(status="candidate", event=improvement_events._id(conversation_events.INTAKE, (source, message)),
                       candidate_message=message, related_turns=turn_ids)
@@ -163,7 +175,7 @@ def receive(state, config, name, payload):
     piece = {"role": role}
     if role == "user":
         piece["signal"] = payload["signal"]
-        if piece["signal"] == "progress":
+        if "speaker" in payload:
             piece["speaker"] = payload["speaker"]
     else:
         receipt = conversation_events._reference(state, run, payload["reference"])
@@ -199,9 +211,13 @@ def public(state, run, config):
                 continue
             event = events.get(row.get("event"))
             active = enabled and grant["revision"] == row["grant_revision"] and (not event or event["active"])
-            if run["status"] == "superseded" and row["status"] in {"collecting", "awaiting_repeat"}:
+            analysis = row.get("semantic_analysis")
+            if analysis and (not grant.get("semantic_enabled") or grant["semantic_revision"] != analysis["revision"]):
+                active = False
+            if run["status"] == "superseded" and row["status"] in {"collecting", "awaiting_repeat", "awaiting_semantics"}:
                 active = False
             status = "withdrawn" if not active else "reviewed" if event and event["state"] == "done" else row["status"]
             result.append({"id": key, "source": source, "at": row["at"], "status": status, "signal": row.get("signal"),
+                           "semantic": analysis.get("suggestion") if active and analysis else None,
                            "received": len(row.get("parts", ())), "expected": row.get("count"), "event": row.get("event")})
     return sorted(result, key=lambda item: item["at"], reverse=True)[:30]

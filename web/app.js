@@ -1715,6 +1715,7 @@ async function action(name, payload, button) {
       route_delivery_improvement: "研判结果已保存", resolve_delivery_improvement: "改进子任务已处理",
       set_pr_review_automation: "本机研判策略已保存", retry_pr_review_automation: "评论已重新排队",
       set_conversation_source: "会话来源授权已保存",
+      set_conversation_semantic_policy: "本机语义研判授权已保存",
       propose_delivery_knowledge: "知识候选已保存", evaluate_delivery_knowledge: "独立校验已完成",
       approve_delivery_knowledge: "知识版本已生效", reject_delivery_knowledge: "知识候选已驳回",
       rollback_delivery_knowledge: "知识版本已回退",
@@ -1749,6 +1750,7 @@ async function action(name, payload, button) {
       "request_model_approval", "approve_model_approval", "reject_model_approval", "revoke_model_approval",
       "deploy", "retry_release", "deploy_test", "request_preproduction", "approve_preproduction", "reject_preproduction",
       "retry_workflow", "switch_development_model", "review_delivery_friction", "set_pr_review_automation", "set_conversation_source",
+      "set_conversation_semantic_policy",
       "retry_pr_review_automation"].includes(name)
       || name.endsWith("_delivery_knowledge") || name.endsWith("_delivery_improvement") || name.endsWith("_template_improvement")
       || (name === "start_workflow" && (payload.template_version != null || payload.development_model != null));
@@ -1803,6 +1805,13 @@ app.addEventListener("click", async (event) => {
     return dialog(enabled ? "授权会话反馈来源" : "撤销会话来源授权", "set_conversation_source",
       `<p>${esc(source)} · ${enabled ? "允许来源转发已选中的交付反馈回执。" : "移除该来源的会话关联，停止接收新反馈。"}</p>`,
       {project, source, revision, enabled}, enabled ? "确认授权" : "确认撤销");
+  }
+  if (name === "ui:set_conversation_semantic_policy") {
+    const {project, source, revision, grant_revision, enabled} = payload;
+    return dialog(enabled ? "授权本机语义研判" : "撤销本机语义授权", "set_conversation_semantic_policy",
+      `<p>${esc(source)} · ${enabled ? "允许来源提交选定节选，由本机 Qwen 研判。平台只保存类别和证据定位。"
+        : "停止研判该来源的节选，并撤销依赖语义研判的复核候选。"}</p>`,
+      {project, source, revision, grant_revision, enabled}, enabled ? "确认授权" : "确认撤销");
   }
   if (name.startsWith("ui:") && name.endsWith("_template_improvement")) {
     return templateImprovementDialog(name.slice(3), payload, data.runs[payload.run], {dialog, esc});

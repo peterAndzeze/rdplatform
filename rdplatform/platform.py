@@ -20,7 +20,7 @@ from .domain import (
 from .git_workspace import GitWorkspace, segment
 from . import access, deployments, development, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, remote_git, remote_pr, repair_exploration, repair_skills
-from . import conversation_events, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
+from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
 from .store import Store
 from .tracked import RepoBinding, TrackedDelivery, configured_integrations, default_bindings, default_integrations
@@ -43,7 +43,7 @@ OWNER = {
     "activate_release_skill", "rollback_release_skill", "set_release_skill_policy", "approve_repair_skill", "rollback_repair_skill",
     "set_repair_exploration_policy", "request_known_skill_regression",
 } | model_approvals.OWNER_ACTIONS | delivery_knowledge.OWNER_ACTIONS | template_improvements.OWNER_ACTIONS | {
-    pr_review_automation.SET_POLICY, conversation_events.SET_POLICY}
+    pr_review_automation.SET_POLICY, conversation_events.SET_POLICY, conversation_events.SET_SEMANTIC_POLICY}
 DELIVERY = {
     "start_delivery", "observe_receipt", "run_model", "handoff", "validate", "deploy", "retry_release",
     "preview_case", "preview_case_context",
@@ -70,7 +70,7 @@ RUN_ACTIONS = (DELIVERY - {"start_delivery"}) | set(ENVIRONMENT_OPERATIONS) | {
 PROJECT_ACTIONS = {
     "create_requirement", "template_override", "publish_template", "resolve_template", "set_template_reference",
     "set_test_approval_policy", "activate_release_skill", "rollback_release_skill", "set_release_skill_policy",
-    pr_review_automation.SET_POLICY, conversation_events.SET_POLICY,
+    pr_review_automation.SET_POLICY, conversation_events.SET_POLICY, conversation_events.SET_SEMANTIC_POLICY,
     "approve_repair_skill", "rollback_repair_skill", "set_repair_exploration_policy", "request_known_skill_regression",
 }
 SAMPLE_EMPLOYEE_ACTIONS = {
@@ -367,6 +367,8 @@ class Platform:
             return result
 
     def receive_conversation_event(self, source, event):
+        if event.get("action") == conversation_semantics.ANALYZE:
+            return conversation_semantics.receive(self, source, event)
         scope = self.conversation_sources[source]
         with self.store.transaction() as db:
             state = self.store.load(db, scope["workspace"])
@@ -458,6 +460,8 @@ class Platform:
                     result = pr_review_automation.set_policy(state, payload)
                 elif action == conversation_events.SET_POLICY:
                     result = conversation_events.set_policy(state, actor, payload, self.conversation_sources)
+                elif action == conversation_events.SET_SEMANTIC_POLICY:
+                    result = conversation_events.set_semantic_policy(state, actor, payload, self.conversation_sources)
                 elif action == pr_review_automation.RETRY:
                     run = self.tracked.find(state, payload.get("run"))
                     result = pr_review_automation.retry(state, run, payload)
