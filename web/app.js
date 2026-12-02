@@ -87,6 +87,9 @@ const repairComparisonVerdicts = {
   regressed: "有退步", no_improvement: "未验证出提升", inconclusive: "执行结果无法比较",
 };
 const repairComparisonOutcomes = {passed: "通过", failed: "未通过", inconclusive: "结果未确认"};
+const repairArmLabels = {v1: "当前 v1", diagnostic: "诊断修复", expected: "期望值修复", scoped: "表达式修复",
+  previous: "上一批准版本", active: "当前版本"};
+const repairSkillStates = {review: "待审批", active: "已启用", rolled_back: "已回退", inactive: "已停用", obsolete: "已失效"};
 const templateNodeLabels = {
   integration_review: "联调检查", requirements_review: "需求核对", test_deploy_policy: "测试部署",
 };
@@ -987,7 +990,9 @@ function trackedDetails(run) {
         "已登记本地仓库 · 测试在固定提交的独立快照上执行")}
       ${deliveryTraceCard(run)}
       ${deliveryFrictionCard(run)}
-      ${improvementCard(run, {esc, btn, card, time, canEdit: canEdit()})}
+      ${improvementCard(run, {esc, btn, card, time, table, project: data.requirements[run.requirement]?.project,
+        canEdit: canEdit(), repairLabels: {arms: repairArmLabels, outcomes: repairComparisonOutcomes,
+          reasons: repairComparisonReasons, verdicts: repairComparisonVerdicts, skills: repairSkillStates}})}
       ${templateImprovementCard(run, {esc, btn, card, empty, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}
       ${knowledgeEvolutionCard(run, {esc, btn, card, empty, time, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}
       ${readTest ? workflowCard(run) + repairCard(run) + developmentCard(run) + integrationCard(run) + remoteDeliveryCard(run) : ""}
@@ -1258,7 +1263,7 @@ function repairSkillComparison(record, versions, open) {
       esc(Number.isFinite(arm.elapsed_ms) ? (arm.elapsed_ms / 1000).toFixed(3) : "—"),
     ];
   });
-  const candidate = record.candidate && versions[record.candidate]?.status === "review" ? record.candidate : null;
+  const candidate = versions[record.candidate] ? record.candidate : null;
   return `<details class="details"${open ? " open" : ""}>
     <summary><span>${title ? `${esc(title)} · ` : ""}${esc(conclusion)}</span>${record.created_at ? ` · ${esc(time(record.created_at))}` : ""}</summary>
     ${table(["Skill", "结果", "修复轮数", "耗时（秒）"], rows)}
@@ -1267,7 +1272,7 @@ function repairSkillComparison(record, versions, open) {
     ${checkpoint.receipt_sha256 ? `<p>失败回执 SHA-256 · <span class="mono">${esc(checkpoint.receipt_sha256)}</span></p>` : ""}
     ${record.run ? `<p><a href="#delivery/${encodeURIComponent(record.run)}">查看对照来源交付</a></p>` : ""}
     ${record.blocked_by ? "<p>候选制品已登记退化，本次未生成待审批版本</p>" :
-      candidate ? `<p>待审批版本 · ${esc(candidate)}</p>` : ""}
+      candidate ? `<p>评测生成 Skill · ${esc(candidate)} · ${esc(repairSkillStates[versions[candidate]?.status] ?? "")}</p>` : ""}
     </details>`;
 }
 
@@ -1301,7 +1306,6 @@ function repairExplorationCard(project) {
   const budgetFull = ledger?.enabled && ledger.used_in_window >= ledger.daily_limit;
   const states = {queued: budgetFull ? "等待评测额度" : "排队中", running: "评测中",
     completed: "已登记", failed: "执行失败", cancelled: "已取消"};
-  const variants = {v1: "当前 v1", diagnostic: "诊断修复", expected: "期望值修复", scoped: "表达式修复"};
   const skills = data.repair_skills?.[project];
   const activation = (skills?.history ?? []).findLastIndex((record) =>
     record.version === skills.active && ["批准并启用", "回退"].includes(record.event)) + 1;
@@ -1309,8 +1313,10 @@ function repairExplorationCard(project) {
     const plan = job.revalidation;
     const archived = job.known_regression;
     const evidence = skills?.revalidations?.[job.comparison];
+    const connectedSkill = job.pending_version ?? job.regression_for ?? plan?.active_version;
+    const skillState = repairSkillStates[skills?.versions?.[connectedSkill]?.status];
     const labels = plan ? {previous: `上一批准版本 ${plan.previous_version}`, active: `当前版本 ${plan.active_version}`} :
-      archived ? {current: `当前版本 ${archived.current}`, candidate: `候选版本 ${archived.candidate}`} : variants;
+      archived ? {current: `当前版本 ${archived.current}`, candidate: `候选版本 ${archived.candidate}`} : repairArmLabels;
     const fallbackBlocked = skills?.activation_blocks?.[plan?.previous_sha256];
     const mayRollback = isOwner() && evidence?.verdict === "regressed" && !evidence.resolved_at
       && skills?.active === plan?.active_version && activation === plan?.activation && !fallbackBlocked;
@@ -1321,6 +1327,8 @@ function repairExplorationCard(project) {
         · ${job.order.map((name) => esc(labels[name] ?? name)).join(" / ")}
         ${job.trigger === "automatic" ? "· 自动安排" : ""}</p>
       <p class="micro mono">${esc(job.group)}</p>
+      ${job.diagnosis_event ? `<p class="micro"><a href="#delivery/${encodeURIComponent(job.run)}">查看来源诊断</a>
+        · <span class="mono">${esc(job.diagnosis_event)}</span></p>` : ""}
       ${job.arms ? table(["方案", "结果", "轮次", "耗时（秒）"], Object.entries(job.arms).map(([name, arm]) => [
         esc(labels[name] ?? name), esc(repairComparisonOutcomes[arm.outcome]), esc(arm.attempts), esc((arm.elapsed_ms / 1000).toFixed(3)),
       ])) : ""}
@@ -1331,7 +1339,7 @@ function repairExplorationCard(project) {
         && skills?.active === plan.active_version && activation === plan.activation ? "<p>上一版本制品已登记退化，无法回退至该版本</p>" : ""}
       ${mayRollback ? btn("审查回退", "ui:revalidation_rollback",
         {project, version: plan.active_version, revalidation: evidence.id}, "small") : ""}
-      ${job.pending_version ? `<p>待审批版本 · ${esc(job.pending_version)}</p>` : ""}
+      ${skillState ? `<p>Skill ${esc(connectedSkill)} · ${esc(skillState)}</p>` : ""}
       ${job.status === "completed" && job.blocked_by ? "<p>候选制品已登记退化，本次未生成待审批版本</p>" : ""}
       ${job.regression_registered ? "<p>独立回归证据已登记</p>" : ""}
       ${job.regression_registered === false ? "<p>独立回归未达标，结果已登记</p>" : ""}

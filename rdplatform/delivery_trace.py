@@ -131,6 +131,7 @@ def check(state, run, actor, stage, passed, *, integration=None, repositories=()
     event = _record(state, run, actor, "check", {"stage": stage, "passed": passed,
                                                  "group": proof.get("group"), "commits": commits})
     improvement_events.note_local_check(state, run, event, integration, repositories)
+    return event
 
 
 def public(state, run):

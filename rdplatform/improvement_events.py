@@ -8,6 +8,7 @@ from collections import Counter
 from hashlib import sha256
 from time import time
 
+from . import access, repair_skills
 from .coordination import commit_group
 from .domain import PlatformError, now, text
 
@@ -225,6 +226,10 @@ def note_knowledge(state, run, item):
     board["children"][event["child"]]["revision"] += 1
 
 
+def _contract_event(event):
+    return event["source"] == "local_validation" and bool(event["evidence"].get("receipt_sha256"))
+
+
 def note_local_check(state, run, trace, integration, results):
     if not trace["commits"]:
         return
@@ -232,8 +237,9 @@ def note_local_check(state, run, trace, integration, results):
         board = _board(state, run)
         for event in (board or {}).get("events", {}).values():
             failure = event["evidence"]
+            required_stage = "test" if _contract_event(event) else failure.get("stage")
             if (event["source"] == "local_validation" and event["state"] == "open"
-                    and failure["group"] == trace["group"] and failure["stage"] == trace["stage"]
+                    and failure["group"] == trace["group"] and required_stage == trace["stage"]
                     and failure["commits"].items() <= trace["commits"].items()):
                 _resolve_event(board, event, {"trace": trace["id"], "group": trace["group"], "commits": trace["commits"]})
         return
@@ -247,7 +253,39 @@ def note_local_check(state, run, trace, integration, results):
         evidence = {"trace": trace["id"], "stage": trace["stage"], "group": trace["group"],
                     "commits": {repo: trace["commits"][repo]} if repo in trace["commits"] else trace["commits"],
                     "suite": receipt.get("suite")}
+        if receipt is integration and receipt.get("failure_kind") == "contract":
+            evidence["receipt_sha256"] = repair_skills._digest(receipt)
         _insert(state, run, "local_validation", (trace["id"], repo), "diagnosis", repo, evidence)
+
+
+def contract_diagnosis(state, run, trace, failure):
+    identifier = _id("local_validation", (trace, failure.get("repo")))
+    return identifier if valid_repair_source(state, run, identifier, failure["group"], repair_skills._digest(failure)) else None
+
+
+def valid_repair_source(state, run, identifier, group, digest):
+    board = _board(state, run)
+    event = (board or {}).get("events", {}).get(identifier)
+    if not event or not event["active"] or not _contract_event(event):
+        return False
+    proof = event["evidence"]
+    return proof["group"] == group and proof.get("receipt_sha256") == digest
+
+
+def finish_contract_repair(state, run, trace):
+    board = _board(state, run)
+    head = run.get("commit_group")
+    if (not board or trace["passed"] is not True or not head or trace["group"] != head["id"]
+            or trace["commits"] != {row["repo"]: row["commit"] for row in head["commits"]}):
+        return
+    for attempt in reversed(run["workflow"]["repairs"]):
+        if attempt.get("fixed_group") != head:
+            break
+        event = board["events"].get(attempt.get("diagnosis_event"))
+        if event and event["active"] and event["state"] == "open":
+            _resolve_event(board, event, {"trace": trace["id"], "group": trace["group"], "commits": trace["commits"],
+                                          "repair_attempt": attempt["number"]})
+        head = attempt["prior_group"]
 
 
 def note_model_precheck(state, run, event, receipt):
@@ -280,9 +318,10 @@ def _active_events(board, child):
     return [item for item in board["events"].values() if item["child"] == child["id"] and item["active"]]
 
 
-def _present(board, child):
+def _present(board, child, evaluations=None):
     active = _active_events(board, child)
     status = "withdrawn" if not active else "open" if any(row["state"] == "open" for row in active) else "done"
+    manual_resolution = any(event["state"] == "open" and not _contract_event(event) for event in active)
     evidence = []
     for event in board["events"].values():
         past = [revision for revision in event.get("history", ()) if revision["child"] == child["id"]]
@@ -290,18 +329,38 @@ def _present(board, child):
             row = {key: value for key, value in event.items() if key not in {"history", "analysis"}}
             if analysis := event.get("analysis"):
                 row["analysis"] = {key: value for key, value in analysis.items() if key not in {"lease", "not_before"}}
+            if evaluations and event["id"] in evaluations:
+                row["repair_evaluation"] = evaluations[event["id"]]
             evidence.append(row)
         elif past:
             evidence.append({**past[-1], "active": False, "state": "withdrawn"})
     return {**child, **KINDS[child["kind"]], "status": status, "event_count": len(evidence),
-            "events": evidence[-20:], "decisions": child["decisions"][-10:]}
+            "manual_resolution_available": manual_resolution, "events": evidence[-20:], "decisions": child["decisions"][-10:]}
 
 
 def public(state, run):
     board = _board(state, run)
     if board is None or not board["children"]:
         return None
-    children = [_present(board, child) for child in board["children"].values()]
+    project = access.project_for_run(state, run)
+    jobs = state.get("repair_explorations", {}).get(project, {}).get("jobs", {})
+    versions = state.get("repair_skills", {}).get(project, {}).get("versions", {})
+    evaluations = {}
+    for job in jobs.values():
+        source = job.get("diagnosis_event")
+        if not source or job["run"] != run["key"] or not valid_repair_source(
+                state, run, source, job["group"], job["receipt_sha256"]):
+            continue
+        revalidation = job.get("revalidation") or {}
+        version = job.get("pending_version") or job.get("regression_for") or revalidation.get("active_version")
+        fields = ("id", "status", "group", "receipt_sha256", "order", "comparison", "verdict", "reason", "detail",
+                  "regression_registered", "arms")
+        evaluations[source] = {key: job[key] for key in fields if key in job}
+        if version in versions:
+            evaluations[source]["skill"] = {"version": version, "status": versions[version]["status"]}
+        if revalidation:
+            evaluations[source]["revalidation"] = {key: revalidation[key] for key in ("previous_version", "active_version")}
+    children = [_present(board, child, evaluations) for child in board["children"].values()]
     counts = Counter(row["status"] for row in children)
     return {"id": "IMP-" + run["key"], "status": "in_progress" if counts["open"] else "completed",
             "summary": {key: counts[key] for key in ("open", "done", "withdrawn")},
@@ -342,6 +401,9 @@ def decide(state, run, actor, action, payload):
     active = [event for event in _active_events(board, child) if event["state"] == "open"]
     if not active:
         raise PlatformError("当前没有待处理的事件", 409)
+    active = [event for event in active if not _contract_event(event)]
+    if not active:
+        raise PlatformError("原联调契约需由固定提交组的测试通过回执结清", 409)
     for event in active:
         suggestion = (event.get("analysis") or {}).get("suggestion") or {}
         if review and suggestion:

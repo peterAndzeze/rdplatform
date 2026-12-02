@@ -663,7 +663,8 @@ class Dispatcher:
                     LOGGER.warning("Model checkpoint could not be saved: %s", checkpoint_error)
             self._block(state, run, step, reason, employee)
             if repair and (check := (receipt or {}).get("patch_retry")):
-                self._queue_repair(db, state, run, step, repair["failure"], employee, source_stage=repair["stage"], check=check)
+                self._queue_repair(db, state, run, step, repair["failure"], employee, source_stage=repair["stage"],
+                                   check=check, diagnosis=repair.get("diagnosis_event"))
 
     def _save_model_checkpoint(self, state, run, step, results, lease):
         flow = run["workflow"]
@@ -691,7 +692,7 @@ class Dispatcher:
         step.pop("resume_model_checkpoint", None)
 
     def _finish_review(self, db, state, run, step, receipt, error, employee):
-        delivery_trace.check(state, run, employee, "review", receipt["passed"] if receipt else None, integration=receipt)
+        trace = delivery_trace.check(state, run, employee, "review", receipt["passed"] if receipt else None, integration=receipt)
         if receipt:
             step["receipt"] = receipt
             if run.get("commit_group"):
@@ -705,7 +706,7 @@ class Dispatcher:
             reason = error or "跨仓联调失败，详见研发岗回执"
             run.update(status="tracked_failed", validation_error=reason)
             self._block(state, run, step, reason, employee)
-            self._queue_repair(db, state, run, step, receipt, employee)
+            self._queue_repair(db, state, run, step, receipt, employee, trace=trace["id"])
 
     def _finish_tests(self, db, state, run, step, outcome, error, employee):
         if isinstance(outcome, dict):
@@ -720,14 +721,15 @@ class Dispatcher:
         if receipts:
             self.tracked.finish(state, run, receipts, actor=employee, integration=integration)
         observed = passed if receipts and (not repo_passed or integration is not None or not run.get("commit_group")) else None
-        delivery_trace.check(state, run, employee, "test", observed,
-                             integration=integration, repositories=receipts or ())
+        trace = delivery_trace.check(state, run, employee, "test", observed,
+                                     integration=integration, repositories=receipts or ())
         if passed:
             detail = "各仓预设测试及跨仓联调通过" if integration else "固定提交的仓库预设测试通过"
             self._complete(state, run, step, detail)
             run["workflow"]["status"] = "completed"
             if repair := _active_repair(run["workflow"]):
                 repair.update(status="passed", completed_at=now())
+                improvement_events.finish_contract_repair(state, run, trace)
                 repair_skills.observe(state, run)
             if run["workflow"].get("deploy_to_test"):
                 try:
@@ -744,9 +746,10 @@ class Dispatcher:
                 run.update(status="tracked_failed", validation_error=reason)
             self._block(state, run, step, reason, employee)
             failure = integration if repo_passed else None
-            self._queue_repair(db, state, run, step, failure, employee)
+            self._queue_repair(db, state, run, step, failure, employee, trace=trace["id"])
 
-    def _queue_repair(self, db, state, run, step, failure, employee, *, source_stage=None, check=None):
+    def _queue_repair(self, db, state, run, step, failure, employee, *, source_stage=None, check=None,
+                      trace=None, diagnosis=None):
         flow = run["workflow"]
         skill = flow.get("repair_skill")
         configuration = flow.get("development", {})
@@ -769,6 +772,8 @@ class Dispatcher:
         evidence = {"number": len(flow["repairs"]) + 1, "status": "queued", "stage": source_stage or step["id"],
                     "prior_group": deepcopy(group), "failure": deepcopy(failure), "skill": deepcopy(skill),
                     "authorization": authority, "created_at": now()}
+        if diagnosis := diagnosis or (trace and improvement_events.contract_diagnosis(state, run, trace, failure)):
+            evidence["diagnosis_event"] = diagnosis
         if check:
             evidence["previous_check"] = deepcopy(check)
         if not _repair_authorized(db, state, run, evidence):

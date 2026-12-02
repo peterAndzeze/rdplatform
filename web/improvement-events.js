@@ -44,6 +44,26 @@ function evidenceDetails(event, esc) {
     ${Object.entries(ref.commits ?? {}).map(([repo, commit]) => `<p class="micro mono">${esc(repo)} · ${esc(commit)}</p>`).join("")}`;
 }
 
+function repairEvaluation(job, ui) {
+  if (!job) return "";
+  const {esc, table, project, repairLabels} = ui;
+  const states = {queued: "已排队", running: "进行中", completed: "已登记", failed: "执行失败", cancelled: "已取消"};
+  const labels = job.revalidation ? {previous: `上一批准版本 ${job.revalidation.previous_version}`,
+    active: `当前版本 ${job.revalidation.active_version}`} : repairLabels.arms;
+  const conclusion = repairLabels.reasons[job.reason] ?? repairLabels.verdicts[job.verdict] ?? job.detail;
+  return `<div class="stack" id="${esc(job.id)}"><p class="body-text">隔离修复评测 · ${esc(states[job.status])}
+    ${job.skill ? ` · Skill ${esc(job.skill.version)} ${esc(repairLabels.skills[job.skill.status] ?? job.skill.status)}` : ""}</p>
+    <p class="micro mono">${esc(job.id)} · ${esc(job.receipt_sha256)}</p>
+    ${job.arms ? table(["方案", "结果", "轮次", "耗时（秒）"], Object.entries(job.arms).map(([key, arm]) => [
+      esc(labels[key] ?? key), esc(repairLabels.outcomes[arm.outcome]), esc(arm.attempts),
+      esc((arm.elapsed_ms / 1000).toFixed(3)),
+    ])) : ""}
+    ${conclusion ? `<p class="micro">${esc(conclusion)}</p>` : ""}
+    ${job.regression_registered !== undefined ? `<p class="micro">${job.regression_registered ? "独立回归通过" : "独立回归未达标"}</p>` : ""}
+    ${job.comparison ? `<p class="micro mono">${esc(job.comparison)}</p>` : ""}
+    <a href="#capability/${encodeURIComponent(project)}">查看修复评测和 Skill</a></div>`;
+}
+
 export function improvementCard(run, ui) {
   const board = run.improvement;
   if (!board) return "";
@@ -58,11 +78,13 @@ export function improvementCard(run, ui) {
       const proof = event.resolved_by;
       const result = proof?.knowledge ? `替换知识 ${proof.knowledge}`
         : proof?.template_change ? `项目模板变更 ${proof.template_change}`
+        : proof?.repair_attempt ? `交付已通过 · 第 ${proof.repair_attempt} 次修复 · ${proof.trace} · ${proof.group}`
         : proof ? `后续通过回执 ${proof.trace ?? `CI ${proof.id} · 第 ${proof.run_attempt} 次`}` : "";
       return `<article class="rail-item">
         ${evidenceDetails(event, esc)}${analysisDetails(event.analysis, esc)}
         <p class="micro">${esc(time(event.at))} · ${esc(statuses[event.state])}</p>
         ${result ? `<p class="micro">${esc(result)}</p>` : ""}
+        ${repairEvaluation(event.repair_evaluation, ui)}
         ${btn("提交 PR 知识候选", "ui:propose_delivery_knowledge",
           {run: run.key, candidate: event.id, source_kind: "pr_review", revision: source?.revision}, "small",
           editable && event.state === "open" && !!source)}
@@ -80,7 +102,8 @@ export function improvementCard(run, ui) {
       <p class="micro">负责岗位 ${esc(child.role)} · 来源事件 ${child.event_count} 条</p>${events}
       ${decisions ? `<details class="details"><summary>处理记录</summary>${decisions}</details>` : ""}
       ${btn(review ? analysis?.suggestion ? "复核分派建议" : "研判评论" : "标记已处理",
-        review ? "ui:route_delivery_improvement" : "ui:resolve_delivery_improvement", payload, "small", editable)}
+        review ? "ui:route_delivery_improvement" : "ui:resolve_delivery_improvement", payload, "small",
+        editable && (review || child.manual_resolution_available))}
       ${btn("重新排队", "retry_pr_review_automation", payload, "small", editable && analysis?.status === "handover" && analysis.reason !== "ambiguous_edit")}
     </details>`;
   }).join("");

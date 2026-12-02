@@ -7,7 +7,7 @@ from subprocess import SubprocessError
 from tempfile import TemporaryDirectory
 from time import time
 
-from . import access, maintenance, repair_evaluation, repair_skills, scoped_expression_repair
+from . import access, improvement_events, maintenance, repair_evaluation, repair_skills, scoped_expression_repair
 from .domain import Actor, PlatformError, activity, entity, now
 from .models import QWEN_MODEL
 
@@ -203,6 +203,8 @@ def discover(db, state, run):
     row = {"id": key, "run": run["key"], "requirement": run["requirement"], "version": run["version"],
            "status": "queued", "created_at": now(), "group": group["id"], "receipt_sha256": receipt,
            "order": list(order), "regression_for": candidate, "frozen_run": deepcopy(run)}
+    if diagnosis := first.get("diagnosis_event"):
+        row["diagnosis_event"] = diagnosis
     if plan:
         row["revalidation"] = plan
     ledger["jobs"][key] = row
@@ -245,6 +247,9 @@ class Worker:
                 access.execution_allowed(db, state, authority, project, repos=repos, write_repos=repos)
                 for authority in (flow["repair_authority"], flow["repairs"][0]["authorization"])):
             raise PlatformError("原交付版本或修复授权已变化", 403)
+        if (source := job.get("diagnosis_event")) and not improvement_events.valid_repair_source(
+                state, frozen, source, job["group"], job["receipt_sha256"]):
+            raise PlatformError("执行诊断来源与冻结的评测回执已不一致", 409)
         if job.get("revalidation") and repair_skills.revalidation_plan(state, project, frozen) != job["revalidation"]:
             raise PlatformError("复验绑定的 Skill 启用轮次或版本已变化", 409)
         if _blocked_candidate(state, project, job):

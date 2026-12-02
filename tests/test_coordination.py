@@ -283,6 +283,16 @@ class MultiRepositoryWorkflowTests(unittest.TestCase):
             self.platform.store.save(db, self.actor.workspace, state)
         self.action("set_repair_exploration_policy", project=self.project, enabled=True, daily_limit=1)
         self.start_repairable_workflow()
+        for _ in range(7):
+            self.platform.dispatch.tick()
+            current = self.platform.view(self.actor)["runs"][self.key].get("improvement")
+            if current:
+                break
+        child = next(row for row in current["children"] if row["kind"] == "diagnosis")
+        self.assertFalse(child["manual_resolution_available"])
+        with self.assertRaisesRegex(PlatformError, "测试通过回执"):
+            self.action("resolve_delivery_improvement", run=self.key, child=child["id"], revision=child["revision"],
+                        reason="提前关闭", resolution="done")
         run = self.pump()
         self.assertEqual(run["workflow"]["status"], "completed")
         collection = self.platform.view(self.actor)["repair_explorations"][self.project]
@@ -292,6 +302,15 @@ class MultiRepositoryWorkflowTests(unittest.TestCase):
         self.assertEqual(job["group"], failure["prior_group"]["id"])
         self.assertEqual(job["status"], "queued")
         self.assertNotIn("frozen_run", job)
+        child = next(row for row in run["improvement"]["children"] if row["kind"] == "diagnosis")
+        event, = child["events"]
+        self.assertEqual(job["diagnosis_event"], event["id"])
+        self.assertEqual(event["evidence"]["receipt_sha256"], job["receipt_sha256"])
+        self.assertEqual(event["repair_evaluation"]["id"], job["id"])
+        self.assertEqual(event["repair_evaluation"]["status"], "queued")
+        self.assertEqual(event["resolved_by"]["trace"], next(check["id"] for check in run["trace"]["events"]
+                         if check["kind"] == "check" and check["stage"] == "test" and check["passed"]))
+        self.assertNotEqual(event["resolved_by"]["group"], event["evidence"]["group"])
         with self.platform.store.transaction(write=False) as db:
             state = self.platform.store.load(db, self.actor.workspace)
             frozen = state["repair_explorations"][self.project]["jobs"][job["id"]]["frozen_run"]
@@ -301,6 +320,10 @@ class MultiRepositoryWorkflowTests(unittest.TestCase):
         self.assertFalse(self.platform.repair_exploration.tick())
         job, = self.platform.view(self.actor)["repair_explorations"][self.project]["jobs"].values()
         self.assertEqual(job["status"], "cancelled")
+        after = self.platform.view(self.actor)["runs"][self.key]["improvement"]
+        event = next(event for child in after["children"] for event in child["events"] if event["id"] == job["diagnosis_event"])
+        self.assertEqual(event["repair_evaluation"]["status"], "cancelled")
+        self.assertEqual(event["state"], "done")
 
     def test_archived_failure_restores_the_original_group_only_in_the_replay_copy(self):
         from rdplatform import repair_comparison
@@ -357,6 +380,9 @@ class MultiRepositoryWorkflowTests(unittest.TestCase):
         job, = jobs.values()
         self.assertEqual(job["order"], ["previous", "active"])
         self.assertEqual((job["revalidation"]["previous_version"], job["revalidation"]["active_version"]), ("v1", "v2"))
+        event = next(event for child in view["runs"][self.key]["improvement"]["children"] for event in child["events"]
+                     if event["id"] == job["diagnosis_event"])
+        self.assertEqual(event["repair_evaluation"]["skill"], {"version": "v2", "status": "active"})
         with self.platform.store.transaction(write=False) as db:
             state = self.platform.store.load(db, self.actor.workspace)
             frozen = state["repair_explorations"][self.project]["jobs"][job["id"]]["frozen_run"]
@@ -373,6 +399,11 @@ class MultiRepositoryWorkflowTests(unittest.TestCase):
         self.assertEqual(first["fixed_group"], second["prior_group"])
         self.assertEqual(second["fixed_group"], run["commit_group"])
         self.assertFalse(run["test_deployment_eligible"])
+        diagnosis = {event["id"]: event for child in run["improvement"]["children"] for event in child["events"]}
+        self.assertNotEqual(first["diagnosis_event"], second["diagnosis_event"])
+        for repair in (first, second):
+            self.assertEqual(diagnosis[repair["diagnosis_event"]]["state"], "open")
+            self.assertNotIn("repair_evaluation", diagnosis[repair["diagnosis_event"]])
         self.assertEqual(len(self.calls), 6)
         with self.assertRaises(PlatformError):
             self.action("retry_workflow", run=self.key)
