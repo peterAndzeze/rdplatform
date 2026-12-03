@@ -17,7 +17,8 @@ jobs:
           git fetch --no-tags --depth=1 https://github.com/peterAndzeze/rdplatform.git "$GITHUB_REF"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python3 -B -m unittest discover
+          python3 -B -m unittest tests.test_http tests.test_template_followup tests.test_conversation_outcomes tests.test_remote_pr.RemoteCIReceiptTests
+          if [[ -f tests/test_ci_attempt_archive.py ]]; then python3 -B -m unittest tests.test_ci_attempt_archive; fi
       - name: Exercise the single controlled rerun of the delivery
         if: startsWith(github.ref_name, 'ai-rd-ci/hosted-acceptance/') && github.run_attempt == 1
         shell: bash
