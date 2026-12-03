@@ -2,13 +2,13 @@ import unittest
 from unittest.mock import patch
 
 from rdplatform import delivery_trace, improvement_events, template_improvements, templates
-from rdplatform.domain import Actor
+from rdplatform.domain import Actor, PlatformError
 
 
 class TemplateFollowupTests(unittest.TestCase):
     def setUp(self):
         self.actor = Actor("Tester", "test", "editor", "tester")
-        self.state = {"requirements": {req: {"project": "project"} for req in ("REQ-ORIGIN", "REQ-LATER")}}
+        self.state = {"requirements": {req: {"project": "project", "active": 1} for req in ("REQ-ORIGIN", "REQ-LATER")}}
         self.origin = {"key": "origin", "requirement": "REQ-ORIGIN", "version": 1}
         failed = self.check(self.origin, "a", False)
         self.item = {"id": "change", "run": "origin", "node": "requirements_review", "value": "Check Git evidence",
@@ -17,8 +17,8 @@ class TemplateFollowupTests(unittest.TestCase):
         snapshot = {"project": "project", "nodes": {"requirements_review": {
             "improvement": "change", "value": self.item["value"]}}}
         snapshot["sha256"] = templates.snapshot_sha256(snapshot)
-        self.later = {"key": "later", "requirement": "REQ-LATER", "version": 1,
-                      "workflow": {"round": 1, "template": snapshot, "stages": [], "history": []}}
+        self.later = {"key": "later", "requirement": "REQ-LATER", "version": 1, "code_revision": 1,
+                      "workflow": {"round": 1, "code_revision": 1, "template": snapshot, "stages": [], "history": []}}
         self.state.update(runs={"origin": self.origin, "later": self.later},
                           template_improvements={"project": {"change": self.item}})
 
@@ -41,10 +41,29 @@ class TemplateFollowupTests(unittest.TestCase):
                                        "delivery": {"key": "later"}, "requirement": {"id": "REQ-LATER", "number": 1}}}]
 
     def worker_check(self, oid, passed, **kwargs):
+        self.later["tasks"] = [{"repo": repo, "change": {"commit": oid * 40}} for repo in ("matched", "other")]
         return self.check(self.later, oid, passed, **kwargs)
 
     def followup(self, visible=True):
         return template_improvements.followup(self.state, self.item, [self.later] if visible else [])
+
+    def recurrence(self):
+        self.accept()
+        with patch.object(template_improvements, "freeze", return_value=self.later["workflow"]["template"]):
+            self.worker_check("c", False)
+        board = improvement_events._board(self.state, self.later)
+        event = next(row for row in board["events"].values() if row["source"] == "template_followup_failure")
+        return board, event, board["children"][event["child"]]
+
+    def review_payload(self, event, child, *, resolution="verified", trace=None):
+        payload = {"event": event["id"], "child": child["id"], "revision": child["revision"],
+                   "resolution": resolution, "reason": "Reviewed the fixed Git scope"}
+        if trace:
+            payload["recovery"] = trace["id"]
+        return payload
+
+    def review(self, payload):
+        return template_improvements.apply(self.state, self.later, self.actor, "review_template_followup", payload)
 
     def test_freeze_accept_and_fixed_git_receipts_are_separate(self):
         self.worker_check("b", True)
@@ -101,3 +120,69 @@ class TemplateFollowupTests(unittest.TestCase):
         with patch.object(template_improvements, "freeze", return_value=self.later["workflow"]["template"]):
             integration_check(self.later, "d", "script", "contract")
         self.assertEqual(sum(e["source"] == "template_followup_failure" for e in events.values()), 1)
+
+    def test_generic_resolution_leaves_recurrence_for_individual_review(self):
+        _, event, child = self.recurrence()
+        improvement_events._insert(self.state, self.later, "confirmed_friction", "separate", "workflow", None, {})
+        improvement_events.decide(self.state, self.later, self.actor, improvement_events.RESOLVE,
+                                  {"child": child["id"], "revision": child["revision"],
+                                   "resolution": "done", "reason": "Only handled the other event"})
+        self.assertEqual(event["state"], "open")
+        self.assertEqual(self.followup()["pending_review"], 1)
+        decision = self.review(self.review_payload(event, child, resolution="dismiss"))
+        self.assertEqual(decision["followup_review"]["resolution"], "dismiss")
+        self.assertNotIn("recovery", decision["followup_review"])
+        self.assertEqual(self.followup()["dismissed_review"], 1)
+
+    def test_recovery_requires_latest_verified_receipt_and_human_confirmation(self):
+        _, event, child = self.recurrence()
+        passed = self.worker_check("d", True)
+        self.assertEqual(event["state"], "open")
+        self.assertEqual(self.followup()["verified_recovery"], 0)
+        self.worker_check("d", True, other=False)
+        with self.assertRaises(PlatformError) as stale:
+            self.review(self.review_payload(event, child, trace=passed))
+        self.assertEqual(stale.exception.status, 409)
+        self.worker_check("d", True)
+        self.later["workflow"]["round"] += 1
+        with self.assertRaises(PlatformError):
+            self.review(self.review_payload(event, child, trace=passed))
+        latest = self.worker_check("d", True)
+        payload = self.review_payload(event, child, trace=latest)
+        result = self.review(payload)
+        self.assertEqual(result["followup_review"]["recovery"]["trace"], latest["id"])
+        self.assertEqual(result["followup_review"]["recovery"]["kind"], "changed_commit")
+        self.assertEqual(result["followup_review"]["actor"]["id"], self.actor.identity)
+        self.assertEqual(self.review(payload), result)
+        self.assertEqual(self.followup()["verified_recovery"], 1)
+
+    def test_same_commit_rerun_is_distinct_from_changed_commit(self):
+        _, event, child = self.recurrence()
+        passed = self.worker_check("c", True)
+        review = self.review(self.review_payload(event, child, trace=passed))["followup_review"]
+        self.assertEqual(review["recovery"]["kind"], "rerun")
+
+    def test_reassociated_commit_is_stale_until_workflow_runs_new_checks(self):
+        _, event, child = self.recurrence()
+        passed = self.worker_check("d", True)
+        self.later["code_revision"] += 2
+        with self.assertRaises(PlatformError) as stale:
+            self.review(self.review_payload(event, child, trace=passed))
+        self.assertEqual(stale.exception.status, 409)
+
+    def test_a_fresh_same_commit_failure_reopens_the_reviewed_event_once(self):
+        board, event, child = self.recurrence()
+        passed = self.worker_check("c", True)
+        payload = self.review_payload(event, child, trace=passed)
+        self.review(payload)
+        with patch.object(template_improvements, "freeze", return_value=self.later["workflow"]["template"]):
+            new_failure = self.worker_check("c", False)
+            revision = child["revision"]
+            self.worker_check("c", False)
+        self.assertEqual(event["state"], "open")
+        self.assertEqual(event["evidence"]["trace"], new_failure["id"])
+        self.assertEqual(event["followup_history"][0]["recovery"]["trace"], passed["id"])
+        self.assertEqual(child["revision"], revision)
+        self.assertEqual(sum(row["source"] == "template_followup_failure" for row in board["events"].values()), 1)
+        with self.assertRaises(PlatformError):
+            self.review(payload)

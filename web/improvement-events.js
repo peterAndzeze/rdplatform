@@ -18,6 +18,7 @@ const sources = {
 const categories = {knowledge: "知识改进", diagnosis: "执行诊断", workflow: "流程与工具改进", dismiss: "无需跟进"};
 const conversationKinds = {session: "研发会话", group: "群聊"};
 const feedbackTypes = {correction: "纠正", context: "补充上下文", progress: "推进或阻塞"};
+const followupRecoveryKinds = {rerun: "失败相关提交未变", changed_commit: "变更提交后通过"};
 const turnStatuses = {collecting: "收集片段", evidence_only: "已重建", awaiting_repeat: "等待重复信号",
   awaiting_semantics: "等待本机研判", candidate: "已生成复核任务", reviewed: "已复核", withdrawn: "已撤回", stale: "证据已换版"};
 const analysisStatuses = {queued: "等待研判", running: "研判中", retry_wait: "等待重试", handover: "需人工接管",
@@ -64,6 +65,37 @@ function evidenceDetails(event, esc) {
     ${Object.entries(ref.commits ?? {}).map(([repo, commit]) => `<p class="micro mono">${esc(repo)} · ${esc(commit)}</p>`).join("")}`;
 }
 
+function followupRecoveryEvidence(recovery, label, esc, time) {
+  if (!recovery) return "";
+  if (typeof recovery === "string") return `<p class="micro mono">${label} ${esc(recovery)}</p>`;
+  const kind = followupRecoveryKinds[recovery.kind];
+  return `<details class="details"><summary>${label}${kind ? ` · ${kind}` : ""}</summary>
+    ${recovery.at ? `<p class="micro">检查时间 ${esc(time(recovery.at))}</p>` : ""}
+    ${templateFollowupCheckEvidence(recovery, esc)}</details>`;
+}
+
+function followupDecisionDetails(review, esc, time) {
+  return `<p class="micro">${review.resolution === "verified" ? "恢复已核实" : "已排除"}
+    · ${esc(review.actor.name)} · ${esc(time(review.at))}</p>
+    <p class="body-text">${esc(review.reason)}</p>
+    ${review.failure ? `<details class="details"><summary>查看当时的失败回执</summary>
+      ${templateFollowupCheckEvidence(review.failure, esc)}</details>` : ""}
+    ${followupRecoveryEvidence(review.recovery, "查看复核采用的通过回执", esc, time)}`;
+}
+
+function followupReviewDetails(event, esc, time) {
+  const previous = event.followup_history ?? [];
+  const history = previous.length ? `<details class="details"><summary>以往复核记录</summary>
+    ${[...previous].reverse().map(review => `<div class="rail-item">${followupDecisionDetails(review, esc, time)}</div>`).join("")}</details>` : "";
+  if (event.state === "open") {
+    const pending = event.recovery ? `<p class="micro">已找到可比通过回执，待人工复核。</p>
+      ${followupRecoveryEvidence(event.recovery, "查看可比通过回执", esc, time)}`
+      : '<p class="micro">暂无可比通过回执，待人工复核。</p>';
+    return pending + history;
+  }
+  return (event.followup_review ? followupDecisionDetails(event.followup_review, esc, time) : "") + history;
+}
+
 function repairEvaluation(job, ui) {
   if (!job) return "";
   const {esc, table, project, repairLabels} = ui;
@@ -100,10 +132,11 @@ export function improvementCard(run, ui) {
     const canRecordOutcome = canEdit && run.status !== "superseded" && semantic?.state === "done" &&
       child.decisions.at(-1)?.resolution !== "dismiss" && !semantic.conversation_outcome && hasFailureEvidence;
     const events = child.events.map(event => {
+      const followup = event.source === "template_followup_failure";
       const source = run.knowledge_evolution?.pr_sources?.[event.id];
       const workflow = run.template_improvement?.sources?.[event.id];
       const rework = workflow?.kind === "conversation_rework" ? workflow.conversation : null;
-      const proof = event.resolved_by;
+      const proof = followup ? null : event.resolved_by;
       const outcome = event.conversation_outcome;
       const hosted = event.channels?.includes("actions_api");
       const result = proof?.knowledge ? `替换知识 ${proof.knowledge}`
@@ -118,6 +151,7 @@ export function improvementCard(run, ui) {
         ${hosted && event.state === "open" ? '<p class="micro">等待托管 API 核实同一提交组的重跑结果。</p>' : ""}
         <p class="micro">${esc(time(event.at))} · ${esc(statuses[event.state])}</p>
         ${result ? `<p class="micro">${esc(result)}</p>` : ""}
+        ${followup ? followupReviewDetails(event, esc, time) : ""}
         ${outcome ? `<p class="micro">已验证返工 · ${esc(outcome.recorded_by.name)} · ${esc(time(outcome.at))}</p>
           <p class="micro mono">失败 ${esc(outcome.failed.id)} · 通过 ${esc(outcome.passed.id)}</p>
           <p class="body-text">${esc(outcome.reason)}</p>` : ""}
@@ -125,6 +159,8 @@ export function improvementCard(run, ui) {
           · ${esc(feedbackTypes[link.category])} · <span class="mono">${esc(link.message)}</span></p>`).join("")}
         ${repairEvaluation(event.repair_evaluation, ui)}
         ${conversationReworkEvidence(rework, esc, time)}
+        ${btn("复核同套件失败", "ui:review_template_followup", {...payload, event: event.id}, "small",
+          followup && editable && event.active && event.state === "open" && run.status !== "superseded")}
         ${btn("提交 PR 知识候选", "ui:propose_delivery_knowledge",
           {run: run.key, candidate: event.id, source_kind: "pr_review", revision: source?.revision}, "small",
           editable && event.state === "open" && !!source)}
@@ -157,6 +193,25 @@ export function improvementCard(run, ui) {
     ${review.withdrawn ? ` · 已撤销 ${esc(review.withdrawn)}` : ""}</p>` : "";
   return card("事件驱动改进", reviewCounts + children +
     (board.truncated ? '<p class="micro">优先显示待处理，本页显示前 60 个子任务。</p>' : ""), "", summary);
+}
+
+export function templateFollowupReviewDialog(payload, {dialog, esc, run, time, canEdit}) {
+  if (!canEdit || run?.status === "superseded") return;
+  const child = run?.improvement?.children.find(item => item.id === payload.child);
+  if (!child || child.status !== "open" || child.revision !== payload.revision) return;
+  const event = child.events.find(item => item.id === payload.event && item.source === "template_followup_failure");
+  if (!event?.active || event.state !== "open") return;
+  const recovery = event.recovery?.trace ? event.recovery : null;
+  const target = {run: run.key, child: child.id, event: event.id, revision: child.revision};
+  return dialog("复核同套件失败", "review_template_followup",
+    `<details class="details"><summary>查看失败回执</summary>${templateFollowupCheckEvidence(event.evidence, esc)}</details>
+     ${recovery ? followupRecoveryEvidence(recovery, "查看可比通过回执", esc, time) : '<p class="micro">暂无可比通过回执。</p>'}
+     <label>复核结果<select name="resolution" required><option value="">请选择</option>
+       ${recovery ? '<option value="verified">确认恢复</option>' : ""}
+       <option value="dismiss">排除该失败事件</option>
+     </select></label>
+     <label>复核依据<textarea name="reason" maxlength="400" required></textarea></label>`,
+    recovery ? {...target, recovery: recovery.trace} : target, "保存复核");
 }
 
 export function conversationOutcomeDialog(payload, {dialog, esc, run}) {

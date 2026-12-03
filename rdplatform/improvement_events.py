@@ -17,6 +17,7 @@ from .git_workspace import GIT_OBJECT_ID
 RESOLVE = "resolve_delivery_improvement"
 ROUTE = "route_delivery_improvement"
 RECORD_CONVERSATION_OUTCOME = "record_conversation_outcome"
+TEMPLATE_FOLLOWUP_FAILURE = "template_followup_failure"
 ACTIONS = {RESOLVE, ROUTE, RECORD_CONVERSATION_OUTCOME}
 KINDS = {
     "review": {"label": "评审评论待研判", "role": "研发"},
@@ -267,7 +268,8 @@ def _verified_ci(event):
 
 
 def _manual_event(event):
-    return event["state"] == "open" and not (_contract_event(event) or _verified_ci(event))
+    return (event["state"] == "open" and event["source"] != TEMPLATE_FOLLOWUP_FAILURE
+            and not (_contract_event(event) or _verified_ci(event)))
 
 
 def note_local_check(state, run, trace, integration, results):
@@ -586,6 +588,8 @@ def decide(state, run, actor, action, payload):
     manual = [event for event in active if _manual_event(event)]
     if not manual and any(_verified_ci(event) for event in active):
         raise PlatformError("该 CI 诊断须由同组的托管重跑通过回执结清", 409)
+    if not manual and any(event["source"] == TEMPLATE_FOLLOWUP_FAILURE for event in active):
+        raise PlatformError("模板同套件失败须逐条复核", 409)
     if not manual:
         raise PlatformError("原联调契约需由固定提交组的测试通过回执结清", 409)
     for event in manual:

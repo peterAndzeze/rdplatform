@@ -24,7 +24,7 @@ export function templateFollowupCheckEvidence(check, esc) {
 
 function templateFollowup(followup, esc) {
   if (!followup) return "";
-  const {frozen, accepted, checked, passed, failed, checks = []} = followup;
+  const {frozen, accepted, checked, passed, failed, pending_review, verified_recovery, dismissed_review, checks = []} = followup;
   const latest = checks.map(check => `<details class="details">
     <summary><span class="body-text">${esc(check.requirement)}</span> · v${esc(check.version)} ·
       <span class="badge ${check.passed ? "success" : "danger"}">${check.passed ? "通过" : "失败"}</span></summary>
@@ -34,6 +34,7 @@ function templateFollowup(followup, esc) {
   return `<div class="rail-item"><h3>后续交付核对</h3>
     <p class="micro">可见交付 · 已冻结 ${esc(frozen)} · 已接手 ${esc(accepted)} · 已检查 ${esc(checked)}</p>
     <p class="micro">通过 ${esc(passed)} · 失败 ${esc(failed)} · 同一交付可计入通过和失败</p>
+    ${pending_review != null ? `<p class="micro">失败事件 · 待复核 ${esc(pending_review)} · 恢复已核实 ${esc(verified_recovery)} · 已排除 ${esc(dismissed_review)}</p>` : ""}
     ${checks.length ? `<details class="details"><summary>最近 ${esc(checks.length)} 条检查回执</summary>${latest}</details>`
       : '<p class="micro">暂无同套件检查回执。</p>'}</div>`;
 }

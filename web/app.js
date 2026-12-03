@@ -1,6 +1,7 @@
 import {templateImprovementCard, templateImprovementDialog, updateTemplateImprovementValue} from "./template-improvements.js";
 import {caseDelivery, caseRelease, caseReleaseControls, caseTask} from "./case-delivery.js";
-import {conversationOutcomeDialog, conversationSourcesCard, conversationTurnsCard, improvementCard, improvementDialog, prReviewPolicyCard, prReviewPolicyDialog} from "./improvement-events.js";
+import {conversationOutcomeDialog, conversationSourcesCard, conversationTurnsCard, improvementCard, improvementDialog,
+  prReviewPolicyCard, prReviewPolicyDialog, templateFollowupReviewDialog} from "./improvement-events.js";
 import {caseRequirement, requirementImpact} from "./case-requirement.js";
 import {knowledgeEvolutionCard, knowledgeEvolutionDialog, knowledgeEvolutionIndex, knowledgeReferences} from "./knowledge-evolution.js";
 import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowledge.js";
@@ -1713,7 +1714,7 @@ async function action(name, payload, button) {
       record_delivery_feedback: "人工反馈已保存",
       review_delivery_friction: "摩擦复核已保存",
       route_delivery_improvement: "研判结果已保存", resolve_delivery_improvement: "改进子任务已处理",
-      record_conversation_outcome: "返工结果已保存",
+      record_conversation_outcome: "返工结果已保存", review_template_followup: "同套件失败复核已保存",
       set_pr_review_automation: "本机研判策略已保存", retry_pr_review_automation: "评论已重新排队",
       set_conversation_source: "会话来源授权已保存",
       set_conversation_semantic_policy: "本机语义研判授权已保存",
@@ -1751,7 +1752,7 @@ async function action(name, payload, button) {
       "request_model_approval", "approve_model_approval", "reject_model_approval", "revoke_model_approval",
       "deploy", "retry_release", "deploy_test", "request_preproduction", "approve_preproduction", "reject_preproduction",
       "retry_workflow", "switch_development_model", "review_delivery_friction", "set_pr_review_automation", "set_conversation_source",
-      "set_conversation_semantic_policy", "record_conversation_outcome",
+      "set_conversation_semantic_policy", "record_conversation_outcome", "review_template_followup",
       "retry_pr_review_automation"].includes(name)
       || name.endsWith("_delivery_knowledge") || name.endsWith("_delivery_improvement") || name.endsWith("_template_improvement")
       || (name === "start_workflow" && (payload.template_version != null || payload.development_model != null));
@@ -1800,6 +1801,9 @@ app.addEventListener("click", async (event) => {
   }
   if (name === "ui:record_conversation_outcome") {
     return conversationOutcomeDialog(payload, {dialog, esc, run: data.runs[payload.run]});
+  }
+  if (name === "ui:review_template_followup") {
+    return templateFollowupReviewDialog(payload, {dialog, esc, time, canEdit: canEdit(), run: data.runs[payload.run]});
   }
   if (name === "ui:set_pr_review_automation") {
     return prReviewPolicyDialog(data.pr_review_policies?.[payload.project], payload, {dialog, esc});
@@ -1963,6 +1967,7 @@ app.addEventListener("submit", async (event) => {
   const stored = JSON.parse(form.dataset.payload || "{}");
   if (form.dataset.form === "access") return action(form.dataset.verb, grantPayload(stored, fields), form.querySelector("button[type=submit]"));
   const payload = {...stored, ...Object.fromEntries(fields)};
+  if (form.dataset.verb === "review_template_followup" && payload.resolution === "dismiss") delete payload.recovery;
   if (["evaluate_delivery_knowledge", "evaluate_template_improvement"].includes(form.dataset.verb)) {
     const [requirement, version] = payload.fixture.split(":");
     delete payload.fixture;

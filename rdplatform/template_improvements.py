@@ -13,7 +13,8 @@ EVALUATE = "evaluate_template_improvement"
 APPROVE = "approve_template_improvement"
 REJECT = "reject_template_improvement"
 ROLLBACK = "rollback_template_improvement"
-EDITOR_ACTIONS = {PROPOSE, EVALUATE}
+REVIEW_FOLLOWUP = "review_template_followup"
+EDITOR_ACTIONS = {PROPOSE, EVALUATE, REVIEW_FOLLOWUP}
 OWNER_ACTIONS = {APPROVE, REJECT, ROLLBACK}
 ACTIONS = EDITOR_ACTIONS | OWNER_ACTIONS
 POLICY = "test_deploy_policy"
@@ -250,6 +251,8 @@ def _decide(state, run, actor, item, action, payload):
 
 
 def apply(state, run, actor, action, payload):
+    if action == REVIEW_FOLLOWUP:
+        return _review_followup(state, run, actor, payload)
     project = access.project_for_run(state, run)
     if action == PROPOSE:
         return _proposal(state, run, actor, project, payload)
@@ -370,13 +373,106 @@ def observe_check(state, run, trace, *, integration=None, repositories=()):
         if repeated and item["status"] == "approved":
             current = freeze(state, snapshot["project"])["nodes"][item["node"]]
             if current.get("improvement") == item["id"] and not current.get("suspended"):
-                key = (item["id"], trace["stage"], trace["commits"])
-                improvement_events._insert(state, run, "template_followup_failure", key, "workflow", None,
-                                           {**proof, "suites": repeated, "change": item["id"], "node": item["node"]})
+                _note_recurrence(state, run, {**proof, "suites": repeated, "change": item["id"], "node": item["node"]})
+
+
+def _note_recurrence(state, run, proof):
+    source = improvement_events.TEMPLATE_FOLLOWUP_FAILURE
+    key = (proof["change"], proof["stage"], proof["commits"])
+    if improvement_events._insert(state, run, source, key, "workflow", None, proof):
+        return
+    board = improvement_events._board(state, run)
+    event = board["events"][improvement_events._id(source, key)]
+    review = event.get("followup_review") or {}
+    if event["state"] == "done" and review.get("resolution") == "verified":
+        event.setdefault("followup_history", []).append({**review, "failure": event["evidence"]})
+        del event["followup_review"]
+        event.update(evidence=proof, at=proof["at"])
+        improvement_events._assign(board, event, "workflow", None)
+
+
+def _current_run(state, run):
+    return (run.get("status") != "superseded" and
+            state["requirements"][run["requirement"]]["active"] == run["version"])
+
+
+def _recovery(state, run, event):
+    if not event["active"] or event["state"] != "open" or not _current_run(state, run):
+        return None
+    failure = event["evidence"]
+    traces = state.get("delivery_interactions", {}).get(run["key"], {})
+    timeline = [row for row in traces.values() if row["kind"] == "check" and row["stage"] == failure["stage"]]
+    if not timeline or not any(row["id"] == failure["trace"] and row["passed"] is False for row in timeline[:-1]):
+        return None
+    latest = timeline[-1]
+    if latest["passed"] is not True:
+        return None
+    receipts = state.get("template_followup", {}).get(run["key"], {}).get(failure["change"], {})
+    proof = receipts.get(latest["id"])
+    flow = run.get("workflow") or {}
+    commits = {task["repo"]: (task.get("change") or {}).get("commit") for task in run["tasks"]}
+    if (not proof or proof["passed"] is not True or proof["round"] != flow.get("round")
+            or flow.get("code_revision") != run.get("code_revision", 0)
+            or proof["commits"] != latest["commits"] or proof["commits"] != commits
+            or commits.keys() != failure["commits"].keys()
+            or proof["template_sha256"] != failure["template_sha256"]
+            or proof["template_sha256"] != (flow.get("template") or {}).get("sha256")
+            or proof.get("integration_script_sha256") != failure.get("integration_script_sha256")
+            or not failure["suites"].items() <= proof["suites"].items()):
+        return None
+    affected = commits if "integration" in failure["suites"] else [key.removeprefix("repo:") for key in failure["suites"]]
+    changed = any(commits[repo] != failure["commits"][repo] for repo in affected)
+    return {**proof, "kind": "changed_commit" if changed else "rerun"}
+
+
+def present_recoveries(state, run, board):
+    for child in board["children"]:
+        for event in child["events"]:
+            if event["source"] == improvement_events.TEMPLATE_FOLLOWUP_FAILURE and (proof := _recovery(state, run, event)):
+                event["recovery"] = proof
+    return board
+
+
+def _review_followup(state, run, actor, payload):
+    board = improvement_events._board(state, run)
+    identifier = text(payload, "event", 32)
+    child_id = text(payload, "child", 32)
+    event = (board or {}).get("events", {}).get(identifier)
+    if not event or event["source"] != improvement_events.TEMPLATE_FOLLOWUP_FAILURE or event["child"] != child_id:
+        raise PlatformError("同套件失败事件不存在或超出当前交付范围", 404)
+    revision = payload.get("revision")
+    if type(revision) is not int or revision < 1:
+        raise PlatformError("复核任务版本无效", 400)
+    resolution = payload.get("resolution")
+    if resolution not in ("verified", "dismiss"):
+        raise PlatformError("请选择复核结论", 400)
+    reason = _reason(payload)
+    requested = text(payload, "recovery", 80) if resolution == "verified" else None
+    if resolution == "dismiss" and payload.get("recovery"):
+        raise PlatformError("无需跟进的结论不可附通过回执", 400)
+    if previous := event.get("followup_review"):
+        if ((previous["actor"]["id"], previous["revision"], previous["resolution"], previous["reason"],
+             (previous.get("recovery") or {}).get("trace")) == (actor.identity, revision, resolution, reason, requested)):
+            return event
+        raise PlatformError("该失败事件已复核", 409)
+    if not _current_run(state, run):
+        raise PlatformError("当前需求版本已变化，历史失败复核记录仅供查看", 409)
+    if not event["active"] or event["state"] != "open" or board["children"][child_id]["revision"] != revision:
+        raise PlatformError("复核事件状态已变化，请刷新后处理", 409)
+    review = {"actor": _actor(actor), "revision": revision, "resolution": resolution, "reason": reason, "at": now()}
+    if resolution == "verified":
+        proof = _recovery(state, run, event)
+        if not proof or proof["trace"] != requested:
+            raise PlatformError("当前提交与轮次缺少同阶段、同套件的有效通过回执，请刷新后核对", 409)
+        review["recovery"] = proof
+    event["followup_review"] = review
+    improvement_events._resolve_event(board, event, {"action": REVIEW_FOLLOWUP})
+    return event
 
 
 def followup(state, item, visible_runs):
-    summary = dict.fromkeys(("frozen", "accepted", "checked", "passed", "failed"), 0)
+    summary = dict.fromkeys(("frozen", "accepted", "checked", "passed", "failed",
+                             "pending_review", "verified_recovery", "dismissed_review"), 0)
     checks = []
     for run in visible_runs:
         if not (snapshot := _frozen_node(run, item)):
@@ -391,6 +487,14 @@ def followup(state, item, visible_runs):
         summary["failed"] += any(not row["passed"] for row in receipts.values())
         checks.extend({**row, "run": run["key"], "requirement": run["requirement"], "version": run["version"]}
                       for row in receipts.values())
+        board = improvement_events._board(state, run) or {}
+        for event in board.get("events", {}).values():
+            if event["source"] != improvement_events.TEMPLATE_FOLLOWUP_FAILURE or event["evidence"]["change"] != item["id"]:
+                continue
+            summary["pending_review"] += event["state"] == "open" and event["active"]
+            resolution = (event.get("followup_review") or {}).get("resolution")
+            summary["verified_recovery"] += resolution == "verified"
+            summary["dismissed_review"] += resolution == "dismiss"
     return {**summary, "checks": sorted(reversed(checks), key=lambda row: row["at"], reverse=True)[:20]}
 
 

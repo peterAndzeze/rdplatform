@@ -298,7 +298,7 @@ class Platform:
                 if candidate := template_improvements.public(state, stored, visible_followups=visible_followups.get(project, ())):
                     run["template_improvement"] = candidate
                 if improvement := improvement_events.public(state, stored):
-                    run["improvement"] = improvement
+                    run["improvement"] = template_improvements.present_recoveries(state, stored, improvement)
                 if turns := conversation_turns.public(state, stored, self.conversation_sources):
                     run["conversation_turns"] = turns
             if run.get("commit_group") and access.allowed(state, actor, project, environment="test"):
