@@ -3,14 +3,45 @@ const screens = {eligible: "已配置联调的新交付", ineligible: "缺少联
 const rowValue = (spec, value) => spec?.options?.find(option => option.value === value)?.label ?? value;
 const title = (item, board) => `${board.nodes[item.node].label} · ${rowValue(board.nodes[item.node], item.value)}`;
 
-const reworkNodes = new Set(["requirements_review", "integration_review"]);
+const handoffNodes = new Set(["requirements_review", "integration_review"]);
 const checkStages = {review: "联调检查", test: "测试验收"};
 
 function fixedCheckEvidence(receipt, esc) {
   return `${receipt.group ? `<p class="micro mono">提交组 ${esc(receipt.group)}</p>` : ""}
     ${Object.entries(receipt.commits ?? {}).map(([repo, commit]) => `<p class="micro mono">${esc(repo)} · ${esc(commit)}</p>`).join("")}
-    ${Object.entries(receipt.suites ?? {}).map(([key, suite]) =>
-      `<p class="micro body-text">套件 · ${esc(key === "integration" ? "跨仓联调" : key.replace(/^repo:/, ""))} · ${esc(suite)}</p>`).join("")}`;
+    ${Object.entries(receipt.suites ?? {}).map(([key, suite]) => {
+      const label = receipt.failing_suites?.[key] === suite ? "失败套件" : "套件";
+      const target = key === "integration" ? "跨仓联调" : key.replace(/^repo:/, "");
+      return `<p class="micro body-text">${label} · ${esc(target)} · ${esc(suite)}</p>`;
+    }).join("")}`;
+}
+
+function failureBaselineEvidence(receipt, esc) {
+  return `<p class="micro mono">失败回执 ${esc(receipt.id)} · ${esc(checkStages[receipt.stage] ?? receipt.stage)}</p>
+    ${receipt.at ? `<p class="micro">检查时间 <time datetime="${esc(receipt.at)}">${esc(receipt.at)}</time></p>` : ""}
+    ${fixedCheckEvidence(receipt, esc)}
+    ${receipt.integration_script_sha256 ? `<p class="micro mono">联调脚本 SHA-256 ${esc(receipt.integration_script_sha256)}</p>` : ""}`;
+}
+
+function proposalFailureField(source, node, esc) {
+  const hidden = handoffNodes.has(node) ? "" : " hidden";
+  if (source?.kind === "friction" && source.failure_baseline) {
+    return `<div data-template-improvement-failure${hidden}>
+      <p class="micro">提交时关联该摩擦直接引用的本机 Git 失败回执。</p>
+      <details class="details"><summary>查看摩擦引用的失败回执</summary>
+        ${failureBaselineEvidence(source.failure_baseline, esc)}</details></div>`;
+  }
+  if (source?.kind !== "pr_review") return "";
+  const options = source.failure_options ?? [];
+  if (!options.length) return `<p class="micro" data-template-improvement-failure${hidden}>暂无可关联的本机 Git 失败回执。</p>`;
+  return `<div data-template-improvement-failure${hidden}>
+    <label>失败基线（可选）<select name="failure"${hidden ? " disabled" : ""}>
+      <option value="">暂不关联失败回执</option>
+      ${options.map(check => `<option value="${esc(check.id)}">${esc(checkStages[check.stage] ?? check.stage)} · ${esc(check.id)}</option>`).join("")}
+    </select></label>
+    <p class="micro">关联本机 Git 失败回执后，可比较后续同套件检查。留空仍可提交候选。</p>
+    <details class="details"><summary>查看可关联的失败回执</summary>
+      ${options.map(check => `<div class="rail-item">${failureBaselineEvidence(check, esc)}</div>`).join("")}</details></div>`;
 }
 
 export function templateFollowupCheckEvidence(check, esc) {
@@ -25,6 +56,11 @@ export function templateFollowupCheckEvidence(check, esc) {
 function templateFollowup(followup, esc) {
   if (!followup) return "";
   const {frozen, accepted, checked, passed, failed, pending_review, verified_recovery, dismissed_review, checks = []} = followup;
+  const coverage = `可见交付 · 已冻结 ${esc(frozen)} · 已接手 ${esc(accepted)}`;
+  if (followup.comparison === "missing_baseline") {
+    return `<div class="rail-item"><h3>后续交付核对</h3><p class="micro">${coverage}</p>
+      <p class="micro">缺少失败基线，无法比较后续同套件检查。</p></div>`;
+  }
   const latest = checks.map(check => `<details class="details">
     <summary><span class="body-text">${esc(check.requirement)}</span> · v${esc(check.version)} ·
       <span class="badge ${check.passed ? "success" : "danger"}">${check.passed ? "通过" : "失败"}</span></summary>
@@ -32,7 +68,7 @@ function templateFollowup(followup, esc) {
     ${check.at ? `<p class="micro">检查时间 <time datetime="${esc(check.at)}">${esc(check.at)}</time></p>` : ""}
     ${templateFollowupCheckEvidence(check, esc)}</details>`).join("");
   return `<div class="rail-item"><h3>后续交付核对</h3>
-    <p class="micro">可见交付 · 已冻结 ${esc(frozen)} · 已接手 ${esc(accepted)} · 已检查 ${esc(checked)}</p>
+    <p class="micro">${coverage} · 已检查 ${esc(checked)}</p>
     <p class="micro">通过 ${esc(passed)} · 失败 ${esc(failed)} · 同一交付可计入通过和失败</p>
     ${pending_review != null ? `<p class="micro">失败事件 · 待复核 ${esc(pending_review)} · 恢复已核实 ${esc(verified_recovery)} · 已排除 ${esc(dismissed_review)}</p>` : ""}
     ${checks.length ? `<details class="details"><summary>最近 ${esc(checks.length)} 条检查回执</summary>${latest}</details>`
@@ -93,6 +129,8 @@ export function templateImprovementCard(run, ui) {
       <p class="body-text">${esc(item.reason)}</p><p class="micro">${esc(source)}</p>
       ${pr ? `<p class="micro mono">${esc(pr.group)} · ${esc(pr.head)}</p>` : ""}
       ${conversationReworkEvidence(rework, esc)}
+      ${!rework && handoffNodes.has(item.node) && item.failure_baseline ? `<details class="details"><summary>查看失败基线</summary>
+        ${failureBaselineEvidence(item.failure_baseline, esc)}</details>` : ""}
       ${item.status === "submitted" && !item.usable ? '<p class="micro">模板或事件来源已变化，请依据当前记录重提。</p>' : ""}
       ${item.active && item.suspended ? `<p class="micro">改进暂停用于新交付。${item.node === "test_deploy_policy" ? "测试部署使用手动方式。" : "岗位交接使用默认指引。"}历史交付保留冻结值。</p>` : ""}
       ${item.rollback ? `<p class="body-text">${esc(item.rollback.reason)}</p>` : ""}
@@ -115,6 +153,14 @@ export function updateTemplateImprovementValue(select, run, esc) {
   const spec = run?.template_improvement?.nodes[select.value];
   const field = select.form.querySelector("[data-template-improvement-value]");
   if (spec && field) field.innerHTML = valueInput(spec, "value", "候选值", esc);
+  const baseline = select.form.querySelector("[data-template-improvement-failure]");
+  if (!baseline) return;
+  baseline.hidden = !handoffNodes.has(select.value);
+  const failure = baseline.querySelector('[name="failure"]');
+  if (failure) {
+    failure.disabled = baseline.hidden;
+    if (failure.disabled) failure.value = "";
+  }
 }
 
 export function templateImprovementDialog(name, payload, run, ui) {
@@ -125,12 +171,13 @@ export function templateImprovementDialog(name, payload, run, ui) {
   if (name === "propose_template_improvement") {
     const source = board.sources?.[payload.event];
     const rework = source?.kind === "conversation_rework";
-    const options = Object.entries(board.nodes).filter(([id]) => !rework || reworkNodes.has(id));
+    const options = Object.entries(board.nodes).filter(([id]) => !rework || handoffNodes.has(id));
     if (!options.length) return;
     return dialog("提交模板改进候选", name, `${rework ? conversationReworkEvidence(source.conversation, esc) : ""}
       <label>模板节点<select id="template-improvement-node" name="node" required>
       ${options.map(([id, spec]) => `<option value="${esc(id)}">${esc(spec.label)}</option>`).join("")}</select></label>
-      <div data-template-improvement-value>${valueInput(options[0][1], "value", "候选值", esc)}</div>${reason}`, payload, "提交候选");
+      <div data-template-improvement-value>${valueInput(options[0][1], "value", "候选值", esc)}</div>
+      ${proposalFailureField(source, options[0][0], esc)}${reason}`, payload, "提交候选");
   }
   const item = board.candidates.find(row => row.id === payload.change);
   if (!item) return;

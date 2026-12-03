@@ -132,8 +132,14 @@ def check(state, run, actor, stage, passed, *, integration=None, repositories=()
     if proof.get("suite"):
         suites["integration"] = proof["suite"]
     details = {"stage": stage, "passed": passed, "group": proof.get("group"), "commits": commits, "suites": suites}
+    git_checks = {"repo:" + row["repo"]: row["passed"] for row in repositories
+                  if row.get("input") == "git_archive" and row.get("suite") and type(row.get("passed")) is bool}
     if proof.get("script_sha256"):
         details["integration_script_sha256"] = proof["script_sha256"]
+        if proof.get("suite") and (proof.get("passed") is True or proof.get("failure_kind") == "contract"):
+            git_checks["integration"] = proof["passed"]
+    if git_checks:
+        details["git_checks"] = git_checks
     event = _record(state, run, actor, "check", details)
     improvement_events.note_local_check(state, run, event, integration, repositories)
     return event

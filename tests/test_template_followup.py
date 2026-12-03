@@ -9,7 +9,8 @@ class TemplateFollowupTests(unittest.TestCase):
     def setUp(self):
         self.actor = Actor("Tester", "test", "editor", "tester")
         self.state = {"requirements": {req: {"project": "project", "active": 1} for req in ("REQ-ORIGIN", "REQ-LATER")}}
-        self.origin = {"key": "origin", "requirement": "REQ-ORIGIN", "version": 1}
+        self.origin = {"key": "origin", "requirement": "REQ-ORIGIN", "version": 1,
+                       "tasks": [{"repo": repo} for repo in ("matched", "other")]}
         failed = self.check(self.origin, "a", False)
         self.item = {"id": "change", "run": "origin", "node": "requirements_review", "value": "Check Git evidence",
                      "applied_revision": 2, "status": "approved", "source": {"kind": "conversation_rework",
@@ -186,3 +187,43 @@ class TemplateFollowupTests(unittest.TestCase):
         self.assertEqual(sum(row["source"] == "template_followup_failure" for row in board["events"].values()), 1)
         with self.assertRaises(PlatformError):
             self.review(payload)
+
+    def test_pr_baseline_matches_the_full_registered_commit_map_and_failing_pr_repository(self):
+        self.origin["tasks"] = [{"repo": name, "change": {"commit": "b" * 40}} for name in ("matched", "other")]
+        source = {"kind": "pr_review", "pr": {"repo": "matched", "head": "b" * 40, "group": "group"}}
+        wrong_sha = self.check(self.origin, "a", False)
+        wrong_repo = self.check(self.origin, "b", True, other=False)
+        unproven = self.check(self.origin, "b", False, archive=False)
+        legacy = self.check(self.origin, "b", False, archive=False)
+        del legacy["suites"]
+        matching = self.check(self.origin, "b", False)
+        with patch.object(improvement_events, "registered_group", return_value={"id": "group", "commits": [
+                {"repo": task["repo"], "commit": task["change"]["commit"]} for task in self.origin["tasks"]]}):
+            self.assertIsNone(template_improvements._source_failure(self.state, self.origin, source, wrong_sha["id"]))
+            self.assertIsNone(template_improvements._source_failure(self.state, self.origin, source, wrong_repo["id"]))
+            self.assertIsNone(template_improvements._source_failure(self.state, self.origin, source, unproven["id"]))
+            options = template_improvements._baseline_source(self.state, self.origin, source)["failure_options"]
+            self.assertEqual([option["id"] for option in options], [matching["id"]])
+            proof = template_improvements._source_failure(self.state, self.origin, source, matching["id"])
+            self.assertEqual(proof["failing_suites"], {"repo:matched": "matched-tests"})
+            self.assertEqual(proof["commits"], {"matched": "b" * 40, "other": "b" * 40})
+
+    def test_friction_baseline_only_uses_directly_confirmed_failed_git_trace(self):
+        old = self.check(self.origin, "b", False)
+        chosen = self.check(self.origin, "c", False)
+        source = {"kind": "friction", "evidence": ["review", chosen["id"], "feedback"]}
+        self.assertIsNone(template_improvements._source_failure(self.state, self.origin, source, old["id"]))
+        self.assertEqual(template_improvements._source_failure(self.state, self.origin, source, chosen["id"])["id"],
+                         chosen["id"])
+
+    def test_non_conversation_template_tracks_use_with_and_without_baseline(self):
+        self.accept()
+        original = self.item["source"]["conversation"]["failed"]
+        source = self.item["source"] = {"kind": "friction", "evidence": ["review", original["id"], "feedback"]}
+        self.worker_check("b", True)
+        self.assertEqual(self.followup()["comparison"], "missing_baseline")
+        self.assertEqual((self.followup()["accepted"], self.followup()["checked"]), (1, 0))
+        self.item["failure_baseline"] = template_improvements._source_failure(self.state, self.origin, source, original["id"])
+        self.worker_check("c", True)
+        self.assertEqual(self.followup()["comparison"], "ready")
+        self.assertEqual((self.followup()["checked"], self.followup()["passed"]), (1, 1))

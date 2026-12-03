@@ -1,6 +1,7 @@
 import hmac
 import json
 import os
+from dataclasses import replace
 from hashlib import sha256
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -812,6 +813,78 @@ class RemotePublicationTests(unittest.TestCase):
         scoped = self.platform.view(viewer)["runs"][self.run]
         self.assertNotIn("remote_delivery", scoped)
         self.assertNotIn("workflow", scoped)
+
+    def test_reviewed_pr_template_requires_an_explicit_failure_from_its_own_fixed_git_scope(self):
+        self.launch()
+        self.assertTrue(self.platform.dispatch.tick())
+        self.assertTrue(self.platform.dispatch.tick())
+        binding_key = (self.owner.workspace, "one")
+        binding = self.platform.tracked.repos[binding_key]
+        failing = replace(binding, test_command=(sys.executable, "-B", "-c",
+                          'from pathlib import Path; assert "before" in Path("check.py").read_text()'))
+        self.platform.tracked.repos[binding_key] = failing
+        origin = self.drain()
+        self.assertEqual(origin["workflow"]["status"], "blocked")
+        red, = [row for row in origin["trace"]["events"] if row["kind"] == "check" and row["passed"] is False]
+        self.assertEqual(red["git_checks"], {"repo:one": False, "repo:two": True})
+        targets = {row["repo"]: row for row in origin["remote_delivery"]["repositories"]}
+        for index, target in enumerate(targets.values(), 200):
+            self.assertEqual(self.submit_review_comment(target, index, "Check the original repository receipts."), "accepted")
+        board = self.platform.view(self.owner)["runs"][self.run]["improvement"]
+        for child in (child for child in board["children"] if child["kind"] == "review"):
+            self.op("route_delivery_improvement", run=self.run, child=child["id"], revision=child["revision"],
+                    resolution="workflow", reason="对照 PR 固定的交付证据")
+        sources = self.platform.view(self.owner)["runs"][self.run]["template_improvement"]["sources"]
+        eligible, blocked = (next(identifier for identifier, source in sources.items() if source["pr"]["repo"] == name)
+                             for name in self.repos)
+        self.assertEqual([row["id"] for row in sources[eligible]["failure_options"]], [red["id"]])
+        self.assertEqual(sources[blocked]["failure_options"], [])
+        value = "核对 PR 原固定提交与各仓测试回执。"
+        fields = {"run": self.run, "revision": 1, "node": "requirements_review", "value": value, "reason": "复核 PR 回执"}
+        with self.assertRaisesRegex(PlatformError, "失败回执"):
+            self.op("propose_template_improvement", **fields, event=blocked, failure=red["id"])
+        optional = self.op("propose_template_improvement", **fields, event=eligible)
+        self.assertNotIn("failure_baseline", optional)
+        candidate = self.op("propose_template_improvement", **fields, event=eligible, failure=red["id"])
+        self.assertEqual(candidate["failure_baseline"]["failing_suites"], {"repo:one": binding.suite})
+        actor = Actor("独立核对员", self.owner.workspace, "editor", "pr-baseline-reviewer")
+        maintenance.register_bootstrap(self.platform.store, (self.owner, actor))
+        self.op("set_access_grant", project=self.project, kind="member", subject=actor.identity,
+                repos=list(self.repos), environments={"test": ["read"]})
+        requirement = self.op("create_requirement", project=self.project, title="PR 指引后续交付", source=value)
+        self.op("confirm", requirement=requirement["id"], version=1)
+        evidence = self.platform.apply(actor, "evaluate_template_improvement", {
+            "run": self.run, "change": candidate["id"], "requirement": requirement["id"], "version": 1,
+            "excerpt": value, "expected": value, "reason": "固定独立交接预期"})
+        self.assertTrue(evidence["passed"])
+        self.op("approve_template_improvement", run=self.run, change=candidate["id"])
+        later = self.op("start_delivery", requirement=requirement["id"], version=1)["key"]
+        self.platform.tracked.repos[binding_key] = binding
+        self.op("start_workflow", run=later, development_model=self.model,
+                source_paths="one:check.py\ntwo:check.py", dependencies="two:one")
+        self.assertTrue(self.platform.dispatch.tick())
+        self.assertTrue(self.platform.dispatch.tick())
+        self.platform.tracked.repos[binding_key] = failing
+        for _ in range(4):
+            self.platform.dispatch.tick()
+        view = self.platform.view(self.owner)
+        self.assertTrue(any(event["source"] == "template_followup_failure" for child in
+                            view["runs"][later]["improvement"]["children"] for event in child["events"]))
+        approved = next(row for row in view["runs"][self.run]["template_improvement"]["candidates"]
+                        if row["id"] == candidate["id"])
+        self.assertEqual((approved["followup"]["comparison"], approved["followup"]["failed"]), ("ready", 1))
+        pr = sources[eligible]["pr"]
+        target = targets[pr["repo"]]
+        scope = {"workspace": self.owner.workspace, "project": self.project, "repo": target["repo"],
+                 "remote_repository": target["repository"]}
+        edit = {"repository": {"full_name": target["repository"]}, "action": "edited",
+                "pull_request": {"number": pr["pull"], "head": {"sha": pr["head"], "ref": pr["branch"]}},
+                "comment": {"id": pr["comment"], "commit_id": pr["head"], "user": {"type": "User"},
+                            "body": "Updated PR evidence scope.", "updated_at": "2026-12-03T00:01:00Z"}}
+        self.assertEqual(self.platform.receive_improvement_event(scope, "pull_request_review_comment", edit), "accepted")
+        view = self.platform.view(self.owner)
+        self.assertIn("requirements_review", view["template_suspensions"][self.project])
+        self.assertEqual(view["runs"][later]["workflow"]["template"]["nodes"]["requirements_review"]["value"], value)
 
     def test_provider_failure_and_rerun_update_same_diagnosis_and_resume_fixed_delivery(self):
         real_runs = self.forge.workflow_runs

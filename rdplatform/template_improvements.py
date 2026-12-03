@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from hashlib import sha256
+from itertools import islice
 from uuid import uuid4
 
 from . import access, improvement_events, templates
@@ -36,6 +37,9 @@ def _supported(state, run, item):
         return False
     if frozen["kind"] == "conversation_rework":
         return frozen == {**source, "event": frozen["event"], "run": run["key"]}
+    if baseline := item.get("failure_baseline"):
+        return (frozen == {**source, "event": frozen["event"], "run": run["key"]}
+                and baseline == _source_failure(state, run, source, baseline["id"]))
     return True
 
 
@@ -81,6 +85,54 @@ def _node_value(value, node):
     return normalized
 
 
+def _source_failure(state, run, source, identifier, *, pr_group=None):
+    trace = state.get("delivery_interactions", {}).get(run["key"], {}).get(identifier, {})
+    if trace.get("kind") != "check" or trace.get("passed") is not False or trace.get("stage") not in ("review", "test"):
+        return None
+    suites, commits, outcomes = (trace.get(key) for key in ("suites", "commits", "git_checks"))
+    if (not all(isinstance(field, dict) and field for field in (suites, commits, outcomes))
+            or set(commits) != set(access.repositories(run)) or not suites.keys() <= outcomes.keys()):
+        return None
+    if source["kind"] == "friction":
+        if source["evidence"][1:2] != [identifier]:
+            return None
+        eligible = suites.keys()
+    elif source["kind"] == "pr_review":
+        pr = source["pr"]
+        group = pr_group or improvement_events.registered_group(state, run)
+        if (not group or group["id"] != pr["group"] or commits.get(pr["repo"]) != pr["head"]
+                or commits != {row["repo"]: row["commit"] for row in group["commits"]}
+                or trace["group"] not in (None, group["id"])):
+            return None
+        eligible = {"repo:" + pr["repo"], "integration"}
+    else:
+        return None
+    failing = {name: suite for name, suite in suites.items() if name in eligible and outcomes.get(name) is False}
+    if not failing:
+        return None
+    anchor = {key: trace[key] for key in ("id", "stage", "group", "commits", "suites", "at")}
+    if "integration" in suites:
+        if not trace.get("integration_script_sha256") or not trace["group"]:
+            return None
+        anchor["integration_script_sha256"] = trace["integration_script_sha256"]
+    return {**anchor, "failing_suites": failing}
+
+
+def _baseline_source(state, run, source):
+    if source["kind"] == "friction" and len(source["evidence"]) > 1:
+        if baseline := _source_failure(state, run, source, source["evidence"][1]):
+            return {**source, "failure_baseline": baseline}
+    if source["kind"] == "pr_review":
+        group = improvement_events.registered_group(state, run)
+        if not group:
+            return {**source, "failure_options": []}
+        traces = state.get("delivery_interactions", {}).get(run["key"], {})
+        choices = (proof for identifier in reversed(traces)
+                   if (proof := _source_failure(state, run, source, identifier, pr_group=group)))
+        return {**source, "failure_options": list(islice(choices, 20))}
+    return source
+
+
 def _proposal(state, run, actor, project, payload):
     event = text(payload, "event", 32)
     source = improvement_events.workflow_source(state, run, event)
@@ -89,6 +141,16 @@ def _proposal(state, run, actor, project, payload):
     if type(payload.get("revision")) is not int or payload["revision"] != source["revision"]:
         raise PlatformError("流程改进事件版本已变化，请刷新", 409)
     node = templates._node({"node": payload.get("node")})
+    failure = payload.get("failure", "")
+    if not isinstance(failure, str) or (failure and (node not in STAGES or source["kind"] != "pr_review")):
+        raise PlatformError("固定失败回执仅可由 PR 岗位交接候选明确选用", 400)
+    baseline = None
+    if failure:
+        baseline = _source_failure(state, run, source, text(payload, "failure", 80))
+        if not baseline:
+            raise PlatformError("失败回执须来自当前交付的同一组 PR 提交，且覆盖相同仓库的本机 Git 失败", 409)
+    elif node in STAGES and source["kind"] == "friction" and len(source["evidence"]) > 1:
+        baseline = _source_failure(state, run, source, source["evidence"][1])
     if source["kind"] == "conversation_rework":
         if node not in STAGES:
             raise PlatformError("会话返工证据可用于需求评审或联调评审指引", 400)
@@ -108,8 +170,11 @@ def _proposal(state, run, actor, project, payload):
     ledger = state.setdefault("template_improvements", {}).setdefault(project, {})
     proof = deepcopy({**source, "event": event, "run": run["key"]})
     supplied = {"source": proof, "node": node, "value": value, "reason": reason, "before": before, "author": _actor(actor)}
+    if baseline:
+        supplied["failure_baseline"] = deepcopy(baseline)
     for prior in ledger.values():
-        if prior["status"] == "submitted" and all(prior[key] == value for key, value in supplied.items()):
+        if (prior["status"] == "submitted" and prior.get("failure_baseline") == baseline
+                and all(prior.get(key) == value for key, value in supplied.items())):
             return prior
         if source["kind"] == "conversation_rework" and prior["status"] == "submitted" and prior["source"] == proof:
             raise PlatformError("这组会话返工回执已有待审模板候选", 409)
@@ -336,6 +401,19 @@ def _original_failures(state, item):
     return suites
 
 
+def _comparison_baseline(state, item):
+    if item["source"]["kind"] != "conversation_rework":
+        return item.get("failure_baseline")
+    original = item["source"]["conversation"]["failed"]
+    if not original.get("suites"):
+        return None
+    prior = state.get("delivery_interactions", {}).get(item["run"], {}).get(original["id"], {})
+    script = prior.get("integration_script_sha256")
+    if "integration" in original["suites"] and not script:
+        return None
+    return {**original, "failing_suites": _original_failures(state, item), "integration_script_sha256": script}
+
+
 def observe_check(state, run, trace, *, integration=None, repositories=()):
     snapshot = run["workflow"].get("template") or {}
     if not snapshot.get("sha256") or type(trace["passed"]) is not bool or not trace["commits"]:
@@ -347,21 +425,20 @@ def observe_check(state, run, trace, *, integration=None, repositories=()):
         receipts["integration"] = integration
     for node in snapshot.get("nodes", {}).values():
         item = _ledger(state, snapshot["project"]).get(node.get("improvement"))
-        if not item or not item.get("applied_revision") or item["source"]["kind"] != "conversation_rework":
+        if not item or not item.get("applied_revision") or item["node"] not in STAGES:
             continue
         if not _frozen_node(run, item) or not (handoff := _accepted_handoff(run, item, snapshot, run["workflow"]["stages"])):
             continue
-        original = item["source"]["conversation"]["failed"]
+        if not (original := _comparison_baseline(state, item)):
+            continue
         suites = original["suites"]
         if (original["stage"] != trace["stage"] or original["commits"].keys() != trace["commits"].keys()
                 or not suites or any(receipts.get(key, {}).get("suite") != suite
                                     or type(receipts[key].get("passed")) is not bool for key, suite in suites.items())):
             continue
-        if "integration" in suites:
-            prior = state.get("delivery_interactions", {}).get(item["run"], {}).get(original["id"], {})
-            if prior.get("integration_script_sha256") != integration["script_sha256"]:
-                continue
-        repeated = {key: suite for key, suite in _original_failures(state, item).items()
+        if "integration" in suites and original.get("integration_script_sha256") != integration["script_sha256"]:
+            continue
+        repeated = {key: suite for key, suite in original["failing_suites"].items()
                     if key in suites and receipts[key]["suite"] == suite and receipts[key]["passed"] is False
                     and (key != "integration" or integration.get("failure_kind") == "contract")}
         proof = {key: trace[key] for key in ("at", "round", "stage", "passed", "group", "commits")}
@@ -495,7 +572,9 @@ def followup(state, item, visible_runs):
             resolution = (event.get("followup_review") or {}).get("resolution")
             summary["verified_recovery"] += resolution == "verified"
             summary["dismissed_review"] += resolution == "dismiss"
-    return {**summary, "checks": sorted(reversed(checks), key=lambda row: row["at"], reverse=True)[:20]}
+    comparison = "ready" if _comparison_baseline(state, item) else "missing_baseline"
+    return {**summary, "comparison": comparison,
+            "checks": sorted(reversed(checks), key=lambda row: row["at"], reverse=True)[:20]}
 
 
 def public(state, run, *, visible_followups=()):
@@ -503,7 +582,7 @@ def public(state, run, *, visible_followups=()):
     board = improvement_events._board(state, run)
     if not board:
         return None
-    sources = {identifier: source for identifier in (board or {}).get("events", {})
+    sources = {identifier: _baseline_source(state, run, source) for identifier in board["events"]
                if (source := improvement_events.workflow_source(state, run, identifier))}
     items = [item for item in _ledger(state, project).values() if item["run"] == run["key"]]
     if not sources and not items:
@@ -520,7 +599,7 @@ def public(state, run, *, visible_followups=()):
                            and item["before"] == _baseline(state, project, item["node"]),
                            "can_rollback": active and current["nodes"][item["node"]]["override"] == item.get("applied_override")
                            and current["nodes"][item["node"]]["inherited"] == item["before"]["node"]["inherited"]})
-        if item.get("applied_revision") and item["source"]["kind"] == "conversation_rework":
+        if item.get("applied_revision") and item["node"] in STAGES:
             candidates[-1]["followup"] = followup(state, item, visible_followups)
     targets = [{"id": req["id"], "title": req["title"], "version": req["active"]}
                for req in state["requirements"].values() if req["project"] == project and req["id"] != run["requirement"]
