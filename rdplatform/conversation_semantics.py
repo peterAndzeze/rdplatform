@@ -16,7 +16,7 @@ ANALYZE = "analyze_turn_semantics"
 CHOICES = ("correction", "context", "progress", "neutral")
 LEASE_SECONDS = 60
 USER_BLOCKER = re.compile(
-    r"卡(?:住|在|着)|阻塞|停(?:下|在|了|住)|中断|搁置|做到一半|(?:尚|仍|还)?(?:没(?:有|能)?|未)"
+    r"卡(?:住|在|着)|阻塞|停(?:下|在|了|住)|中断|搁置|做到一半|失败|漏(?:写|填|检)|(?:尚|仍|还)?(?:没(?:有|能)?|未)"
     r"(?:完成|走完|跑完|跑通|做完|推进|修好|解决|处理|恢复|通过|解除)|无法(?:继续|推进)|"
     r"\b(?:stuck|blocked|unfinished|interrupted|still pending|not (?:finished|resolved|working))\b",
     re.IGNORECASE,
@@ -25,10 +25,41 @@ STATUS_QUESTION = re.compile(
     r"(?:跑完|跑通|完成|结束|恢复|通过|解决)(?:了)?(?:没有|没\b|了吗|吗|了没)"
     r"|(?:是否|有没有)(?:已经|顺利)?(?:跑完|跑通|完成|结束|恢复|通过|解决)"
     r"|(?:处理到|进行到|跑到)(?:了)?哪(?:里|儿|一步)"
+    r"|(?:什么时候|何时|还能)(?:能)?(?:修好|恢复|跑完|解决|通过)"
+    r"|(?:怎么|为什么|为何|为啥)(?:还|仍|至今)?(?:没(?:有|能)?|未)(?:跑完|跑通|完成|恢复|通过|修好|解决)"
     r"|\b(?:has|have|did)\b.{0,28}\b(?:finished|completed|resumed|passed)\b",
     re.IGNORECASE,
 )
-FOLLOWUP_QUESTION = re.compile(r"^\s*(?:那)?(?:现在|这次|这项|这个|刚才|它|目前)")
+FOLLOWUP_QUESTION = re.compile(
+    r"^\s*(?:(?:那)?(?:现在|这次|这项|这个|刚才|它|目前|怎么|为什么|为何|为啥)"
+    r"|(?:请|麻烦)?(?:接着|继续)(?:把|处理|修复|完成|跟进|解决)?(?:这个|这项|原|上轮|刚才|它))"
+)
+REPAIR_REQUEST = re.compile(
+    r"(?:先|优先|请|麻烦|帮我|尽快|接着|继续)(?:先|本轮)?\s*"
+    r"(?:解决|修复|修好|处理|恢复|排查|定位|跑完|跑通|做完|完成|复跑|重跑|开发|检查|往下推)"
+    r"|(?:接着|继续)\s*(?:(?:这|本)(?:轮|次|项)|(?:把|将)[^，,。！？!?]{1,28}"
+    r"(?:跑完|跑通|做完|修好|处理完|完成|恢复))"
+    r"|\b(?:please |first )?(?:resume|rerun|fix)\b",
+    re.IGNORECASE,
+)
+QUOTED = re.compile(r'「[^」]*」|『[^』]*』|“[^”]*”|"[^"\n]*"|`[^`]*`')
+MARKDOWN_QUOTE = re.compile(
+    r"^[ \t]*>[^\n]*|^[ \t]*(?P<fence>```|~~~)[^\n]*(?:\n[\s\S]*?(?:^[ \t]*(?P=fence)[ \t]*$|\Z))?",
+    re.MULTILINE,
+)
+EXAMPLE = re.compile(r"(?:示例|例句|用例|举例|例如|引用)(?:如下)?\s*[：:]|^\s*(?:假如|假设|设想|如果(?:下回|下次|以后))")
+REAL_WORK = re.compile(r"(?:实际情况|实际问题|实际工作|实际上|当前实际|真实(?:问题|情况)|回到当前)[：:]?")
+NEW_WORK = re.compile(r"新(?:的)?(?:任务|需求|工作|项目)|下一(?:项|个|轮)|另(?:一|个)(?:项)?(?:任务|需求)")
+RESOLVED = re.compile(r"(?:已经|现已|已)(?:恢复|通过|解决|跑通|完成|修复|修好|结束)|(?:恢复|通过|跑通)了")
+WORK_OBJECT = re.compile(r"联调|测试|检查|回归|验收|交付|构建|提交|回执|部署|流水线")
+WORK_REFERENCE = re.compile(
+    r"这(?:次|轮|项|个(?:失败|问题|阻塞))|原(?:需求|检查|失败|基线|步骤|任务|联调|测试|验收)"
+    r"|同(?:一|组)|固定(?:检查|提交|基线)|(?:之前|先前)让你|^\s*(?:接着|继续)(?:开发工作|工作)\s*$"
+)
+DIRECT_STATUS = re.compile(
+    r"^\s*(?:那)?(?:现在|刚才|目前)?\s*(?:是否|还|已经)?\s*(?:跑完|完成|恢复|通过|跑通)"
+    r"|^\s*(?:怎么|为什么|为何|为啥)(?:还|仍|至今)?(?:没(?:有|能)?|未)(?:跑完|跑通|完成|恢复|通过|修好|解决)"
+)
 
 
 def _payload(payload):
@@ -106,6 +137,8 @@ def _progress_segment(model, evidence, eligible, authorize):
         "并要求继续处理或询问是否完成，选择能证明该事项受阻的片段编号。两种信息允许在不同片段。"
         "「昨天的检查一直卡着，什么时候修好？」应该选择指出检查卡住的片段。"
         "「任务还没走完你就停了，请接着将这次交付跑完」也应该选择指出停下的片段。"
+        "既有检查失败、要求按原范围修好并复跑，或者修复当前回执遗漏再完成原验收，都属于催续。"
+        "用户同时给出修复方法时，仍可选择明确指向原未结事项的片段。"
         "单纯确认、致谢、请开始新工作、安排后续、询问剩余计划、引用他人或举例，返回编号 0。"
         "「收到，感谢你提供当前状态」「先保留这份样例，明天开始」「继续吧，下一步接入一个来源」都返回 0。"
         "只把 AI 回复作为背景。用户没有明确提及已经开始且受阻的工作时，即使存在未结回执，也返回 0。"
@@ -116,6 +149,60 @@ def _progress_segment(model, evidence, eligible, authorize):
     if type(segment) is not int or segment not in choices:
         raise ValueError("invalid progress confirmation")
     return segment
+
+
+def _current_work_clauses(user, spans):
+    def mask(quote):
+        return " " * len(quote[0])
+
+    unquoted = QUOTED.sub(mask, MARKDOWN_QUOTE.sub(mask, user))
+    clauses = []
+    example = False
+    for offset, original in spans:
+        clause = unquoted[offset:offset + len(original)]
+        opening = EXAMPLE.search(clause)
+        if opening or example:
+            start = opening.end() if opening else 0
+            actual = REAL_WORK.search(clause, start)
+            prefix = clause[:opening.start()] if opening and not example else ""
+            if actual:
+                offset += actual.start()
+                clause = clause[actual.start():]
+            else:
+                clause = prefix
+            example = actual is None
+        if actual_new := NEW_WORK.search(clause):
+            clause = clause[:actual_new.start()]
+        if resolved := RESOLVED.search(clause):
+            offset += resolved.end()
+            clause = clause[resolved.end():]
+        offset += len(clause) - len(clause.lstrip())
+        clauses.append((offset, clause.strip()))
+    return clauses
+
+
+def _work_link(failure, action):
+    return bool(WORK_REFERENCE.search(action) or DIRECT_STATUS.match(action)
+                or set(WORK_OBJECT.findall(failure)) & set(WORK_OBJECT.findall(action)))
+
+
+def _paired_work(clauses):
+    blocks = [re.split(r"[,，]", line) for line in clauses]
+    actions = [[part for part in row if STATUS_QUESTION.search(part) or REPAIR_REQUEST.search(part)] for row in blocks]
+    eligible = []
+    for index, clause in enumerate(clauses):
+        failure = [part for part in blocks[index] if USER_BLOCKER.search(part)]
+        if not failure:
+            continue
+        here = any(item in failure or _work_link(clause, item) for item in actions[index])
+        following = index + 1
+        after = following < len(clauses) and any(
+            FOLLOWUP_QUESTION.match(item) and _work_link(clause, item) for item in actions[following])
+        before = index > 0 and any(STATUS_QUESTION.search(item) and FOLLOWUP_QUESTION.match(item)
+                                   and _work_link(clause, item) for item in actions[index - 1])
+        if here or after or before:
+            eligible.append(index + 1)
+    return eligible
 
 
 def _suggest(model, excerpts, blocked, authorize, *, progress_allowed=True):
@@ -148,35 +235,29 @@ def _suggest(model, excerpts, blocked, authorize, *, progress_allowed=True):
             or not 0 <= segment <= len(spans) or (category == "neutral") != (segment == 0)):
         raise ValueError("ungrounded semantic response")
     progress_check = None
-    eligible = [row["number"] for row in segments if USER_BLOCKER.search(row["text"])]
-    recover = []
-    if category == "neutral" and blocked and progress_allowed:
-        for number in eligible:
-            current = spans[number - 1][1]
-            following = spans[number][1] if number < len(spans) else ""
-            if STATUS_QUESTION.search(current) or (FOLLOWUP_QUESTION.match(following) and STATUS_QUESTION.search(following)):
-                recover.append(number)
-    if recover:
-        segment = _progress_segment(model, evidence, recover, authorize)
-        if segment:
-            category = "progress"
-        progress_check = "recovered_neutral" if segment else "routine_or_unclear"
+    retained = _current_work_clauses(excerpts["user"], spans)
+    clauses = [clause for _, clause in retained]
+    eligible = _paired_work(clauses) if blocked and progress_allowed else []
+    if eligible and category in {"progress", "neutral", "context"}:
+        intent_evidence = {**evidence, "user_segments": [
+            {"number": index, "text": line} for index, line in enumerate(clauses, 1) if line.strip()]}
+        confirmed = _progress_segment(model, intent_evidence, eligible, authorize)
+        progress_check = "routine_or_unclear"
+        if confirmed:
+            progress_check = "confirmed" if category == "progress" else f"recovered_{category}"
+            category, segment = "progress", confirmed
+        elif category == "progress":
+            category, segment = "neutral", 0
     elif category == "progress":
         if not blocked:
             progress_check = "no_open_blocker"
-            segment = 0
         elif not progress_allowed:
             progress_check = "ambiguous_open_blocker"
-            segment = 0
-        elif not eligible:
-            progress_check = "no_user_blocker_evidence"
-            segment = 0
         else:
-            segment = _progress_segment(model, evidence, eligible, authorize)
-            progress_check = "confirmed" if segment else "routine_or_unclear"
-        if not segment:
-            category = "neutral"
-    offset, phrase = spans[segment - 1] if segment else (None, "")
+            progress_check = "no_current_repair_evidence"
+        category, segment = "neutral", 0
+    coordinates = retained if category == "progress" else spans
+    offset, phrase = coordinates[segment - 1] if segment else (None, "")
     suggestion = {"category": category, "method": "local_model", "model": model["model"],
                   "evidence_offset": offset, "evidence_length": len(phrase)}
     if progress_check:
