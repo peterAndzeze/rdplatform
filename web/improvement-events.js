@@ -85,10 +85,17 @@ export function improvementCard(run, ui) {
     const conversation = child.kind === "conversation_review";
     const review = child.kind === "review" || conversation;
     const payload = {run: run.key, child: child.id, revision: child.revision};
+    const semantic = conversation ? child.events.find(event => event.active && event.evidence.turn_semantics) : null;
+    const origins = semantic ? [semantic.evidence, ...(semantic.evidence.turn_receipts ?? [])] : [];
+    const hasFailureEvidence = origins.some(row => row.reference_source === "local_validation" || row.diagnosis_anchor ||
+      row.reference_source === "check" && !run.trace?.events.some(event => event.id === row.reference && event.passed === true));
+    const canRecordOutcome = canEdit && run.status !== "superseded" && semantic?.state === "done" &&
+      child.decisions.at(-1)?.resolution !== "dismiss" && !semantic.conversation_outcome && hasFailureEvidence;
     const events = child.events.map(event => {
       const source = run.knowledge_evolution?.pr_sources?.[event.id];
       const workflow = run.template_improvement?.sources?.[event.id];
       const proof = event.resolved_by;
+      const outcome = event.conversation_outcome;
       const hosted = event.channels?.includes("actions_api");
       const result = proof?.knowledge ? `替换知识 ${proof.knowledge}`
         : proof?.template_change ? `项目模板变更 ${proof.template_change}`
@@ -102,6 +109,9 @@ export function improvementCard(run, ui) {
         ${hosted && event.state === "open" ? '<p class="micro">等待托管 API 核实同一提交组的重跑结果。</p>' : ""}
         <p class="micro">${esc(time(event.at))} · ${esc(statuses[event.state])}</p>
         ${result ? `<p class="micro">${esc(result)}</p>` : ""}
+        ${outcome ? `<p class="micro">已验证返工 · ${esc(outcome.recorded_by.name)} · ${esc(time(outcome.at))}</p>
+          <p class="micro mono">失败 ${esc(outcome.failed.id)} · 通过 ${esc(outcome.passed.id)}</p>
+          <p class="body-text">${esc(outcome.reason)}</p>` : ""}
         ${(event.conversation_links ?? []).map(link => `<p class="micro">关联${esc(conversationKinds[link.conversation_kind])}反馈
           · ${esc(feedbackTypes[link.category])} · <span class="mono">${esc(link.message)}</span></p>`).join("")}
         ${repairEvaluation(event.repair_evaluation, ui)}
@@ -124,6 +134,7 @@ export function improvementCard(run, ui) {
       ${btn(conversation ? "复核会话反馈" : review ? analysis?.suggestion ? "复核分派建议" : "研判评论" : "标记已处理",
         review ? "ui:route_delivery_improvement" : "ui:resolve_delivery_improvement", payload, "small",
         editable && (review || child.manual_resolution_available))}
+      ${btn("登记返工结果", "ui:record_conversation_outcome", payload, "small", canRecordOutcome)}
       ${btn("重新排队", "retry_pr_review_automation", payload, "small", editable && analysis?.status === "handover" && analysis.reason !== "ambiguous_edit")}
     </details>`;
   }).join("");
@@ -131,9 +142,42 @@ export function improvementCard(run, ui) {
   const review = board.conversation_review;
   const reviewCounts = review ? `<p class="micro">会话语义候选 · 待复核 ${esc(review.pending)}
     · ${review.reviewed ? `人工采纳 ${esc(review.adopted)} / ${esc(review.reviewed)} · 驳回 ${esc(review.dismissed)}` : "尚无复核结果"}
+    ${board.conversation_outcomes ? ` · 已验证返工 ${esc(board.conversation_outcomes.measured)}` : ""}
     ${review.withdrawn ? ` · 已撤销 ${esc(review.withdrawn)}` : ""}</p>` : "";
   return card("事件驱动改进", reviewCounts + children +
     (board.truncated ? '<p class="micro">优先显示待处理，本页显示前 60 个子任务。</p>' : ""), "", summary);
+}
+
+export function conversationOutcomeDialog(payload, {dialog, esc, run}) {
+  const child = run?.improvement?.children.find(item => item.id === payload.child);
+  const proof = child?.events.find(event => event.active && event.evidence.turn_semantics)?.evidence;
+  if (!proof) return;
+  const events = run.improvement.children.flatMap(item => item.events);
+  const related = new Set([proof, ...(proof.turn_receipts ?? [])].flatMap(row => [row.reference, row.diagnosis_anchor])
+    .filter(Boolean));
+  for (const event of events) {
+    if (related.has(event.id) && event.evidence.trace) related.add(event.evidence.trace);
+  }
+  const checks = (run.trace?.events ?? []).filter(event => event.kind === "check");
+  const failed = checks.filter(event => event.passed === false && related.has(event.id));
+  const decision = child.decisions.at(-1);
+  const timeline = run.trace?.events ?? [];
+  const watermark = timeline.findIndex(event => event.id === decision?.outcome_after);
+  const passed = checks.filter(event => event.passed === true &&
+    (watermark >= 0 ? timeline.indexOf(event) < watermark : event.at > decision?.at) &&
+    failed.some(receipt => receipt.stage === event.stage &&
+      Object.entries(receipt.commits).some(([repo, commit]) => event.commits[repo] !== commit) &&
+      Object.entries(receipt.suites ?? {}).every(([key, suite]) => event.suites?.[key] === suite)));
+  const options = rows => rows.map(row => `<option value="${esc(row.id)}">${esc(Object.values(row.commits)
+    .map(commit => commit.slice(0, 12)).join(" · "))}</option>`).join("");
+  return dialog("登记返工结果", "record_conversation_outcome",
+    `<p>选择该候选关联的失败检查，以及人工分派后登记的同阶段、新提交通过回执。</p>
+    <label>失败检查回执<input name="failed" list="conversation-failed" maxlength="80" required
+      value="${failed.length === 1 ? esc(failed[0].id) : ""}"></label>
+    <datalist id="conversation-failed">${options(failed)}</datalist>
+    <label>通过检查回执<input name="passed" list="conversation-passed" maxlength="80" required></label>
+    <datalist id="conversation-passed">${options(passed)}</datalist>
+    <label>返工说明<input name="reason" maxlength="400" required></label>`, payload, "保存返工结果");
 }
 
 export function improvementDialog(route, payload, ui) {

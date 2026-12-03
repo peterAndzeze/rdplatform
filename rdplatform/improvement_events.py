@@ -16,7 +16,8 @@ from .git_workspace import GIT_OBJECT_ID
 
 RESOLVE = "resolve_delivery_improvement"
 ROUTE = "route_delivery_improvement"
-ACTIONS = {RESOLVE, ROUTE}
+RECORD_CONVERSATION_OUTCOME = "record_conversation_outcome"
+ACTIONS = {RESOLVE, ROUTE, RECORD_CONVERSATION_OUTCOME}
 KINDS = {
     "review": {"label": "评审评论待研判", "role": "研发"},
     "conversation_review": {"label": "会话反馈待复核", "role": "研发"},
@@ -401,6 +402,8 @@ def public(state, run):
               "truncated": len(children) > 60}
     if review_counts := _conversation_review_counts(board):
         result["conversation_review"] = review_counts
+        result["conversation_outcomes"] = {
+            "measured": sum("conversation_outcome" in event for event in board["events"].values())}
     return result
 
 
@@ -410,6 +413,111 @@ def observe_review_automation(state, run, kind, method, *, adopted=None):
     clock = time()
     records = [entry for entry in ledger.get(project, ()) if entry["at"] > clock - 172_800]
     ledger[project] = [*records, {"at": clock, "kind": kind, "method": method, "adopted": adopted}]
+
+
+def _conversation_failure_references(board, intake):
+    proof = intake["evidence"]
+    references = set()
+    for receipt in (proof, *proof.get("turn_receipts", ())):
+        for key in ("reference", "diagnosis_anchor"):
+            identifier = receipt.get(key)
+            if not identifier:
+                continue
+            references.add(identifier)
+            event = board["events"].get(identifier)
+            if event and event["source"] == "local_validation" and event["evidence"].get("trace"):
+                references.add(event["evidence"]["trace"])
+    return references
+
+
+def _failure_diagnoses(board, receipt):
+    return [event for event in board["events"].values()
+            if event["source"] == "local_validation" and event["evidence"].get("trace") == receipt["id"]]
+
+
+def _conversation_failure_suites(board, receipt, diagnoses):
+    if suites := receipt.get("suites"):
+        return suites
+    suites = {}
+    for event in diagnoses:
+        proof = event["evidence"]
+        if proof.get("suite"):
+            repo = board["children"][event["child"]]["repo"]
+            suites["repo:" + repo if repo else "integration"] = proof["suite"]
+    return suites
+
+
+def _record_conversation_outcome(state, run, board, child, actor, revision, reason, payload):
+    failed_id = text(payload, "failed", 80)
+    passed_id = text(payload, "passed", 80)
+    intake = next(iter(_active_events(board, child)), None)
+    decision = child["decisions"][-1] if child["decisions"] else {}
+    requirement = state["requirements"][run["requirement"]]
+    if (run.get("kind") != "tracked" or run["status"] == "superseded" or requirement["active"] != run["version"]
+            or child["kind"] != "conversation_review" or not intake or intake["source"] != "conversation_feedback"
+            or not intake["evidence"].get("turn_semantics") or intake["state"] != "done"
+            or decision.get("resolution") not in ("knowledge", "diagnosis", "workflow") or not decision.get("actor")):
+        raise PlatformError("当前交付的模型语义候选须经人工分派后才能登记返工结果", 409)
+
+    recorder = {"id": actor.identity, "name": actor.name}
+    if previous := intake.get("conversation_outcome"):
+        if (previous["failed"]["id"], previous["passed"]["id"], previous["recorded_by"]["id"],
+                previous["reason"], previous["revision"]) == (failed_id, passed_id, actor.identity, reason, revision):
+            return previous
+        raise PlatformError("该会话候选已经登记返工结果", 409)
+    if revision != child["revision"]:
+        raise PlatformError("改进任务已有新的事件，请刷新后处理", 409)
+
+    receipts = state.get("delivery_interactions", {}).get(run["key"], {})
+    failed, passed = receipts.get(failed_id), receipts.get(passed_id)
+    if not failed or not passed:
+        raise PlatformError("所选验收回执不属于当前交付", 404)
+    if failed_id not in _conversation_failure_references(board, intake):
+        raise PlatformError("失败回执须来自该会话候选固定的证据", 409)
+    repos = set(access.repositories(run))
+    failed_commits, passed_commits = failed.get("commits", {}), passed.get("commits", {})
+    if (failed["kind"] != "check" or passed["kind"] != "check" or failed.get("passed") is not False
+            or passed.get("passed") is not True or failed.get("stage") not in ("review", "test")
+            or failed["stage"] != passed.get("stage") or not failed_commits
+            or failed_commits.keys() != passed_commits.keys() or not failed_commits.keys() <= repos
+            or failed_commits == passed_commits or any(not isinstance(commit, str) or not GIT_OBJECT_ID.fullmatch(commit)
+                for commit in (*failed_commits.values(), *passed_commits.values()))):
+        raise PlatformError("返工须引用同阶段和仓库范围、提交发生变化的失败与通过回执", 409)
+    diagnoses = _failure_diagnoses(board, failed)
+    proof = intake["evidence"]
+    anchor = proof.get("diagnosis_anchor", proof["reference"])
+    targeted = next((event for event in diagnoses if event["id"] == anchor), None)
+    failed_repos = {board["children"][event["child"]]["repo"] for event in ([targeted] if targeted else diagnoses)}
+    failed_repos.intersection_update(failed_commits)
+    if failed_repos and not any(failed_commits[repo] != passed_commits[repo] for repo in failed_repos):
+        raise PlatformError("通过回执须包含失败诊断对应仓库的变更提交", 409)
+    failed_suites = _conversation_failure_suites(board, failed, diagnoses)
+    passed_suites = passed.get("suites", {})
+    if not failed_suites or not failed_suites.items() <= passed_suites.items():
+        raise PlatformError("通过回执须覆盖失败检查使用的测试套件", 409)
+
+    timeline = list(receipts)
+    passed_order = timeline.index(passed_id)
+    if "outcome_after" in decision:
+        last_receipt = decision["outcome_after"]
+        after_route = last_receipt is None or (last_receipt in receipts and timeline.index(last_receipt) < passed_order)
+    else:
+        after_route = passed["at"] > decision["at"]
+    if timeline.index(failed_id) >= passed_order or not after_route:
+        raise PlatformError("通过回执须发生在失败检查及人工分派之后", 409)
+    for event in board["events"].values():
+        if (outcome := event.get("conversation_outcome")) and (
+                outcome["failed"]["stage"], outcome["failed"]["commits"], outcome["passed"]["commits"]
+        ) == (failed["stage"], failed_commits, passed_commits):
+            raise PlatformError("此交付的同一组返工提交已关联到另一条候选", 409)
+
+    fields = ("id", "stage", "group", "commits", "at")
+    outcome = {"failed": {key: failed[key] for key in fields} | {"suites": failed_suites},
+               "passed": {key: passed[key] for key in fields} | {"suites": passed_suites},
+               "recorded_by": recorder, "reason": reason, "revision": revision, "at": now()}
+    intake["conversation_outcome"] = outcome
+    child["revision"] += 1
+    return outcome
 
 
 def decide(state, run, actor, action, payload):
@@ -423,6 +531,8 @@ def decide(state, run, actor, action, payload):
     reason = text(payload, "reason", 400)
     if not reason.isprintable():
         raise PlatformError("处理依据使用单行可见文本", 400)
+    if action == RECORD_CONVERSATION_OUTCOME:
+        return _record_conversation_outcome(state, run, board, child, actor, version, reason, payload)
     route = payload.get("resolution")
     conversation = child["kind"] == "conversation_review"
     review = child["kind"] == "review" or conversation
@@ -452,6 +562,8 @@ def decide(state, run, actor, action, payload):
             observe_review_automation(state, run, "reviewed", suggestion["method"], adopted=accepted)
         if conversation and route != "dismiss":
             proof = event["evidence"]
+            if proof.get("turn_semantics"):
+                decision["outcome_after"] = next(reversed(state.get("delivery_interactions", {}).get(run["key"], {})), None)
             if route == "diagnosis" and proof.get("multiple_diagnoses"):
                 raise PlatformError("该回执关联多条诊断，请用明确的诊断证据重新提交", 409)
             reference = proof.get("diagnosis_anchor", proof["reference"])

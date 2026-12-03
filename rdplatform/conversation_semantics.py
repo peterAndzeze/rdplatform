@@ -21,6 +21,14 @@ USER_BLOCKER = re.compile(
     r"\b(?:stuck|blocked|unfinished|interrupted|still pending|not (?:finished|resolved|working))\b",
     re.IGNORECASE,
 )
+STATUS_QUESTION = re.compile(
+    r"(?:跑完|跑通|完成|结束|恢复|通过|解决)(?:了)?(?:没有|没\b|了吗|吗|了没)"
+    r"|(?:是否|有没有)(?:已经|顺利)?(?:跑完|跑通|完成|结束|恢复|通过|解决)"
+    r"|(?:处理到|进行到|跑到)(?:了)?哪(?:里|儿|一步)"
+    r"|\b(?:has|have|did)\b.{0,28}\b(?:finished|completed|resumed|passed)\b",
+    re.IGNORECASE,
+)
+FOLLOWUP_QUESTION = re.compile(r"^\s*(?:那)?(?:现在|这次|这项|这个|刚才|它|目前)")
 
 
 def _payload(payload):
@@ -140,8 +148,20 @@ def _suggest(model, excerpts, blocked, authorize, *, progress_allowed=True):
             or not 0 <= segment <= len(spans) or (category == "neutral") != (segment == 0)):
         raise ValueError("ungrounded semantic response")
     progress_check = None
-    if category == "progress":
-        eligible = [row["number"] for row in segments if USER_BLOCKER.search(row["text"])]
+    eligible = [row["number"] for row in segments if USER_BLOCKER.search(row["text"])]
+    recover = []
+    if category == "neutral" and blocked and progress_allowed:
+        for number in eligible:
+            current = spans[number - 1][1]
+            following = spans[number][1] if number < len(spans) else ""
+            if STATUS_QUESTION.search(current) or (FOLLOWUP_QUESTION.match(following) and STATUS_QUESTION.search(following)):
+                recover.append(number)
+    if recover:
+        segment = _progress_segment(model, evidence, recover, authorize)
+        if segment:
+            category = "progress"
+        progress_check = "recovered_neutral" if segment else "routine_or_unclear"
+    elif category == "progress":
         if not blocked:
             progress_check = "no_open_blocker"
             segment = 0

@@ -1,0 +1,184 @@
+"""In-memory fixture coverage for staff-recorded conversation outcomes."""
+
+import unittest
+
+from rdplatform import delivery_trace, improvement_events
+from rdplatform.domain import Actor, PlatformError
+from rdplatform.platform import authorize_action
+
+
+RECORD_OUTCOME = "record_conversation_outcome"
+
+
+class ConversationOutcomeTests(unittest.TestCase):
+    def setUp(self):
+        self.actor = Actor("Fixture reviewer", "test-workspace", "editor", "fixture-reviewer")
+        self.run = {"key": "req-fixture-v1", "requirement": "REQ-FIXTURE", "kind": "tracked",
+                    "version": 1, "status": "tracked_verified", "tasks": [{"repo": "repo"}]}
+        self.state = {"requirements": {"REQ-FIXTURE": {"project": "project", "active": 1}}}
+        self.failed = self.check(False, "a")
+        self.event = self.intake("first", self.failed)
+
+    def check(self, passed, character, *, stage="test", repo="repo", run=None, suite="fixture-repository-test"):
+        target = self.run if run is None else run
+        return delivery_trace.check(self.state, target, self.actor, stage, passed,
+                                    repositories=[{"repo": repo, "commit": character * 40, "passed": passed,
+                                                   "suite": suite}])["id"]
+
+    def intake(self, message, reference, *, semantic=True, turn_reference=None):
+        proof = {"reference": reference, "reference_source": "check", "conversation_source": "fixture",
+                 "conversation_kind": "local", "message": message, "category": "correction"}
+        if semantic:
+            proof["turn_semantics"] = [{"category": "correction", "evidence_sha256": "a" * 64}]
+        if turn_reference:
+            proof["turn_receipts"] = [{"reference": turn_reference}]
+        key = ("fixture", message)
+        improvement_events._insert(self.state, self.run, "conversation_feedback", key,
+                                   "conversation_review", "repo", proof)
+        identifier = improvement_events._id("conversation_feedback", key)
+        return self.board()["events"][identifier]
+
+    def board(self):
+        return improvement_events._board(self.state, self.run)
+
+    def child(self, event=None):
+        return self.board()["children"][(event or self.event)["child"]]
+
+    def route(self, event=None, resolution="diagnosis"):
+        child = self.child(event)
+        return improvement_events.decide(self.state, self.run, self.actor, improvement_events.ROUTE,
+                                        {"child": child["id"], "revision": child["revision"],
+                                         "resolution": resolution, "reason": "Fixture staff decision"})
+
+    def record(self, *, event=None, failed=None, passed, revision=None):
+        child = self.child(event)
+        return improvement_events.decide(self.state, self.run, self.actor, RECORD_OUTCOME,
+                                        {"child": child["id"], "revision": revision or child["revision"],
+                                         "failed": failed or self.failed, "passed": passed,
+                                         "reason": "Fixture record linking check evidence"})
+
+    def test_staff_routed_semantic_outcome_is_measured_and_idempotent(self):
+        self.route()
+        revision = self.child()["revision"]
+        passed = self.check(True, "b")
+        first = self.record(passed=passed, revision=revision)
+        self.assertEqual(first, self.record(passed=passed, revision=revision))
+        self.assertEqual(first["failed"]["id"], self.failed)
+        self.assertEqual(first["passed"]["commits"], {"repo": "b" * 40})
+        self.assertEqual(first["recorded_by"]["id"], self.actor.identity)
+        public = improvement_events.public(self.state, self.run)
+        self.assertEqual(public["conversation_review"],
+                         {"pending": 0, "reviewed": 1, "adopted": 1, "dismissed": 0, "withdrawn": 0})
+        self.assertEqual(public["conversation_outcomes"], {"measured": 1})
+        child = next(row for row in public["children"] if row["id"] == self.event["child"])
+        self.assertEqual(child["events"][0]["conversation_outcome"], first)
+
+    def test_existing_pass_must_be_after_route_and_on_changed_git_commits(self):
+        before_route = self.check(True, "b")
+        self.route()
+        for passed in (before_route, self.check(True, "a"), self.check(True, "c", stage="review"),
+                       self.check(True, "d", repo="other"), self.check(True, "e", suite="unrelated-check")):
+            with self.subTest(passed=passed), self.assertRaises(PlatformError) as error:
+                self.record(passed=passed)
+            self.assertEqual(error.exception.status, 409)
+        self.assertEqual(improvement_events.public(self.state, self.run)["conversation_outcomes"], {"measured": 0})
+
+    def test_historical_failure_uses_its_recorded_diagnosis_suite(self):
+        delivery_trace.evidence(self.state, self.run)[self.failed].pop("suites", None)
+        self.route()
+        with self.assertRaises(PlatformError):
+            self.record(passed=self.check(True, "b", suite="unrelated-check"))
+        passed = self.check(True, "c")
+        self.assertEqual(self.record(passed=passed)["passed"]["id"], passed)
+
+    def test_unrelated_failure_cross_delivery_pass_and_stale_child_are_rejected(self):
+        unrelated = self.check(False, "c")
+        self.route()
+        passed = self.check(True, "b")
+        cross = self.check(True, "e", run={**self.run, "key": "other-run"})
+        for kwargs in ({"failed": unrelated, "passed": passed}, {"passed": cross},
+                       {"passed": passed, "revision": self.child()["revision"] - 1}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(PlatformError) as error:
+                self.record(**kwargs)
+            self.assertIn(error.exception.status, {404, 409})
+
+    def test_unreviewed_dismissed_nonsemantic_and_withdrawn_intake_cannot_be_measured(self):
+        dismissed = self.intake("dismissed", self.failed)
+        nonsemantic = self.intake("nonsemantic", self.failed, semantic=False)
+        withdrawn = self.intake("withdrawn", self.failed)
+        self.route(dismissed, "dismiss")
+        self.route(nonsemantic)
+        self.route(withdrawn)
+        withdrawn.update(active=False, state="withdrawn")
+        passed = self.check(True, "b")
+        for event in (self.event, dismissed, nonsemantic, withdrawn):
+            with self.subTest(event=event["id"]), self.assertRaises(PlatformError) as error:
+                self.record(event=event, passed=passed)
+            self.assertEqual(error.exception.status, 409)
+
+    def test_multiple_candidates_do_not_double_count_the_same_receipt_pair(self):
+        second = self.intake("second", self.failed)
+        self.route()
+        self.route(second)
+        passed = self.check(True, "b")
+        self.record(passed=passed)
+        with self.assertRaises(PlatformError) as error:
+            self.record(event=second, passed=passed)
+        self.assertEqual(error.exception.status, 409)
+        with self.assertRaises(PlatformError):
+            self.record(event=second, passed=self.check(True, "b"))
+        self.assertEqual(improvement_events.public(self.state, self.run)["conversation_outcomes"], {"measured": 1})
+
+    def test_unrelated_repository_change_is_not_rework_on_the_failed_repository(self):
+        self.run["tasks"].append({"repo": "other"})
+
+        def check(passed, left, right):
+            return delivery_trace.check(self.state, self.run, self.actor, "test", passed, repositories=[
+                {"repo": "repo", "commit": left * 40, "passed": passed, "suite": "repository-check"},
+                {"repo": "other", "commit": right * 40, "passed": True, "suite": "other-check"},
+            ])["id"]
+
+        failed = check(False, "a", "b")
+        event = self.intake("multi-repo", failed)
+        self.route(event)
+        with self.assertRaises(PlatformError):
+            self.record(event=event, failed=failed, passed=check(True, "a", "c"))
+        passed = check(True, "d", "c")
+        self.assertEqual(self.record(event=event, failed=failed, passed=passed)["passed"]["id"], passed)
+
+    def test_failure_can_be_anchored_by_a_turn_receipt_or_its_local_diagnosis(self):
+        diagnosis = next(event for event in self.board()["events"].values() if event["source"] == "local_validation")
+        event = self.intake("via-diagnosis", "model-fixture", turn_reference=diagnosis["id"])
+        self.route(event)
+        passed = self.check(True, "b")
+        self.assertEqual(self.record(event=event, passed=passed)["failed"]["id"], self.failed)
+
+    def test_project_repo_and_test_scope_guard_the_staff_link(self):
+        self.state["runs"] = {self.run["key"]: self.run}
+        self.state["projects"] = {"project": {"repos": [{"name": "repo"}]}}
+        grant = {"repos": ["repo"], "write_repos": [], "environments": {}}
+        self.state["access"] = {"grants": {"project": {"member": {self.actor.identity: grant}}}}
+        payload = {"run": self.run["key"]}
+        with self.assertRaises(PlatformError) as no_environment:
+            authorize_action(self.state, self.actor, RECORD_OUTCOME, payload)
+        self.assertEqual(no_environment.exception.status, 403)
+        grant["environments"] = {"test": ["read"]}
+        authorize_action(self.state, self.actor, RECORD_OUTCOME, payload)
+        grant["repos"] = []
+        with self.assertRaises(PlatformError) as no_repository:
+            authorize_action(self.state, self.actor, RECORD_OUTCOME, payload)
+        self.assertEqual(no_repository.exception.status, 403)
+
+    def test_old_staff_decision_requires_a_provably_later_check(self):
+        self.route()
+        decision = self.child()["decisions"][-1]
+        decision.pop("outcome_after")
+        decision["at"] = "2026-12-01T09:00:00+00:00"
+        passed = self.check(True, "b")
+        receipt = delivery_trace.evidence(self.state, self.run)[passed]
+        receipt["at"] = decision["at"]
+        with self.assertRaises(PlatformError) as same_second:
+            self.record(passed=passed)
+        self.assertEqual(same_second.exception.status, 409)
+        receipt["at"] = "2026-12-01T09:00:01+00:00"
+        self.assertEqual(self.record(passed=passed)["passed"]["id"], passed)

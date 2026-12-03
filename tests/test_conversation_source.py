@@ -100,3 +100,34 @@ class ConversationSourceTests(unittest.TestCase):
         with patch("rdplatform.conversation_turns._blocked", return_value=True):
             self.assertIsNone(conversation_semantics._progress_anchor({}, {}, receipts))
             self.assertEqual(conversation_semantics._progress_anchor({}, {}, [receipts[0], receipts[2]]), "A")
+
+    def test_neutral_first_call_recovers_an_explicit_status_question_only(self):
+        inquiry = "先确认一下刚刚中断的集成检查跑完没有。通过后再登记发布回执。"
+        split = "上一轮固定检查做到一半停了。现在跑完了吗？"
+        cases = (
+            (inquiry, True, True, 1, "progress", 2),
+            (split, True, True, 1, "progress", 2),
+            (inquiry, True, True, 0, "neutral", 2),
+            (inquiry, True, False, 1, "neutral", 1),
+            (inquiry, False, True, 1, "neutral", 1),
+            ("收到，感谢同步检查中断。", True, True, 1, "neutral", 1),
+            ("新一轮检查什么时候跑完？", True, True, 1, "neutral", 1),
+            ("上轮检查中断了。新任务什么时候能跑完吗？", True, True, 1, "neutral", 1),
+            ("请留存示例：之前中断的检查跑完没有？", True, True, 0, "neutral", 2),
+        )
+        for user, blocked, allowed, verification, category, calls in cases:
+            with self.subTest(user=user, blocked=blocked, allowed=allowed, verification=verification), patch(
+                "rdplatform.model_transport.chat", side_effect=[
+                    self.model_result({"category": "neutral", "segment": 0}),
+                    self.model_result({"segment": verification}),
+                ],
+            ) as chat:
+                result = conversation_semantics._suggest(
+                    {"provider": "local", "model": "Qwen"}, {"user": user, "assistant": "已登记检查回执。"},
+                    blocked, nullcontext, progress_allowed=allowed,
+                )
+                self.assertEqual(result["category"], category)
+                self.assertEqual(chat.call_count, calls)
+                if category == "progress":
+                    self.assertEqual(result["progress_check"], "recovered_neutral")
+                    self.assertEqual(result["evidence_length"], len(user.split("。")[0]) + 1)

@@ -128,8 +128,11 @@ def check(state, run, actor, stage, passed, *, integration=None, repositories=()
     proof = integration or {}
     commits = {row["repo"]: row["commit"] for row in proof.get("commits", ())}
     commits.update({row["repo"]: row["commit"] for row in repositories})
+    suites = {"repo:" + row["repo"]: row["suite"] for row in repositories if row.get("suite")}
+    if proof.get("suite"):
+        suites["integration"] = proof["suite"]
     event = _record(state, run, actor, "check", {"stage": stage, "passed": passed,
-                                                 "group": proof.get("group"), "commits": commits})
+                                                 "group": proof.get("group"), "commits": commits, "suites": suites})
     improvement_events.note_local_check(state, run, event, integration, repositories)
     return event
 
