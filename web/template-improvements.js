@@ -3,6 +3,26 @@ const screens = {eligible: "已配置联调的新交付", ineligible: "缺少联
 const rowValue = (spec, value) => spec?.options?.find(option => option.value === value)?.label ?? value;
 const title = (item, board) => `${board.nodes[item.node].label} · ${rowValue(board.nodes[item.node], item.value)}`;
 
+const reworkNodes = new Set(["requirements_review", "integration_review"]);
+const checkStages = {review: "联调检查", test: "测试验收"};
+
+export function conversationReworkEvidence(proof, esc, time = value => value) {
+  if (!proof?.failed || !proof.passed) return "";
+  const checks = [["失败回执", proof.failed], ["通过回执", proof.passed]];
+  return `<div class="rail-item">
+    <p class="body-text">已验证返工</p>
+    ${checks.map(([label, receipt]) => `<p class="micro mono">${label} ${esc(receipt.id)}</p>`).join("")}
+    ${proof.reviewed_by ? `<p class="micro">会话复核 ${esc(proof.reviewed_by.name)}${proof.reviewed_at ? ` · ${esc(time(proof.reviewed_at))}` : ""}</p>` : ""}
+    <details class="details"><summary>查看固定提交与检查套件</summary>
+      ${proof.intake ? `<p class="micro mono">会话证据 ${esc(proof.intake)}</p>` : ""}
+      ${checks.map(([label, receipt]) => `<p class="micro">${label} · ${esc(checkStages[receipt.stage] ?? receipt.stage)}</p>
+        ${receipt.group ? `<p class="micro mono">提交组 ${esc(receipt.group)}</p>` : ""}
+        ${Object.entries(receipt.commits ?? {}).map(([repo, commit]) => `<p class="micro mono">${esc(repo)} · ${esc(commit)}</p>`).join("")}
+        ${Object.entries(receipt.suites ?? {}).map(([key, suite]) =>
+          `<p class="micro">套件 · ${esc(key === "integration" ? "跨仓联调" : key.replace(/^repo:/, ""))} · ${esc(suite)}</p>`).join("")}`).join("")}
+    </details></div>`;
+}
+
 function comparison(proof, spec, esc) {
   const values = Object.keys(proof.after).filter(key => key !== "value");
   const label = value => typeof value === "boolean" ? (value ? "自动排队" : "不自动排队") : (value ?? "岗位默认提示");
@@ -24,8 +44,9 @@ export function templateImprovementCard(run, ui) {
   const entries = [...board.candidates].reverse().map(item => {
     const payload = {run: run.key, change: item.id};
     const pr = item.source.pr;
+    const rework = item.source.kind === "conversation_rework" ? item.source.conversation : null;
     const source = pr ? `${pr.repo} · PR #${pr.pull} · 评论 #${pr.comment} · 来源 v${item.source.revision}`
-      : `摩擦复核 v${item.source.revision}`;
+      : rework ? `会话返工来源 v${item.source.revision}` : `摩擦复核 v${item.source.revision}`;
     const active = item.active ? item.suspended ? " · 暂停使用" : " · 生效中" : "";
     const controls = [
       btn("独立核对", "ui:evaluate_template_improvement", payload, "small", item.usable && canEdit && item.author.id !== actor),
@@ -41,6 +62,7 @@ export function templateImprovementCard(run, ui) {
         项目修订 ${esc(item.before.project_revision)}</p>
       <p class="body-text">${esc(item.reason)}</p><p class="micro">${esc(source)}</p>
       ${pr ? `<p class="micro mono">${esc(pr.group)} · ${esc(pr.head)}</p>` : ""}
+      ${conversationReworkEvidence(rework, esc)}
       ${item.status === "submitted" && !item.usable ? '<p class="micro">模板或事件来源已变化，请依据当前记录重提。</p>' : ""}
       ${item.active && item.suspended ? `<p class="micro">改进暂停用于新交付。${item.node === "test_deploy_policy" ? "测试部署使用手动方式。" : "岗位交接使用默认指引。"}历史交付保留冻结值。</p>` : ""}
       ${item.rollback ? `<p class="body-text">${esc(item.rollback.reason)}</p>` : ""}
@@ -70,8 +92,12 @@ export function templateImprovementDialog(name, payload, run, ui) {
   if (!board) return;
   const reason = '<label>处理依据<input name="reason" maxlength="400" required></label>';
   if (name === "propose_template_improvement") {
-    const options = Object.entries(board.nodes);
-    return dialog("提交模板改进候选", name, `<label>模板节点<select id="template-improvement-node" name="node" required>
+    const source = board.sources?.[payload.event];
+    const rework = source?.kind === "conversation_rework";
+    const options = Object.entries(board.nodes).filter(([id]) => !rework || reworkNodes.has(id));
+    if (!options.length) return;
+    return dialog("提交模板改进候选", name, `${rework ? conversationReworkEvidence(source.conversation, esc) : ""}
+      <label>模板节点<select id="template-improvement-node" name="node" required>
       ${options.map(([id, spec]) => `<option value="${esc(id)}">${esc(spec.label)}</option>`).join("")}</select></label>
       <div data-template-improvement-value>${valueInput(options[0][1], "value", "候选值", esc)}</div>${reason}`, payload, "提交候选");
   }

@@ -1,3 +1,5 @@
+import {conversationReworkEvidence} from "./template-improvements.js";
+
 const statuses = {open: "待处理", done: "已处理", withdrawn: "已撤销"};
 const sources = {
   confirmed_friction: "已确认摩擦",
@@ -94,6 +96,7 @@ export function improvementCard(run, ui) {
     const events = child.events.map(event => {
       const source = run.knowledge_evolution?.pr_sources?.[event.id];
       const workflow = run.template_improvement?.sources?.[event.id];
+      const rework = workflow?.kind === "conversation_rework" ? workflow.conversation : null;
       const proof = event.resolved_by;
       const outcome = event.conversation_outcome;
       const hosted = event.channels?.includes("actions_api");
@@ -115,10 +118,11 @@ export function improvementCard(run, ui) {
         ${(event.conversation_links ?? []).map(link => `<p class="micro">关联${esc(conversationKinds[link.conversation_kind])}反馈
           · ${esc(feedbackTypes[link.category])} · <span class="mono">${esc(link.message)}</span></p>`).join("")}
         ${repairEvaluation(event.repair_evaluation, ui)}
+        ${conversationReworkEvidence(rework, esc, time)}
         ${btn("提交 PR 知识候选", "ui:propose_delivery_knowledge",
           {run: run.key, candidate: event.id, source_kind: "pr_review", revision: source?.revision}, "small",
           editable && event.state === "open" && !!source)}
-        ${btn("提交模板改进", "ui:propose_template_improvement",
+        ${btn(rework ? "按返工证据提交模板改进" : "提交模板改进", "ui:propose_template_improvement",
           {run: run.key, event: event.id, revision: workflow?.revision}, "small",
           editable && event.state === "open" && !!workflow)}
         </article>`;
@@ -127,8 +131,9 @@ export function improvementCard(run, ui) {
     const decisions = child.decisions.map(decision => `<article class="rail-item">
       <p class="micro">${esc(decision.actor.name)} · ${esc(time(decision.at))}</p><p class="body-text">${esc(decision.reason)}</p>
     </article>`).join("");
+    const hasRework = child.events.some(event => run.template_improvement?.sources?.[event.id]?.kind === "conversation_rework");
     return `<details class="details" data-improvement-child="${esc(child.id)}"><summary>${esc(child.label)}${child.repo ? ` · ${esc(child.repo)}` : ""}
-      · ${esc(statuses[child.status])}</summary>
+      · ${esc(statuses[child.status])}${hasRework ? " · 已验证返工" : ""}</summary>
       <p class="micro">负责岗位 ${esc(child.role)} · 来源事件 ${child.event_count} 条</p>${events}
       ${decisions ? `<details class="details"><summary>处理记录</summary>${decisions}</details>` : ""}
       ${btn(conversation ? "复核会话反馈" : review ? analysis?.suggestion ? "复核分派建议" : "研判评论" : "标记已处理",

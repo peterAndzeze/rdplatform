@@ -29,8 +29,13 @@ def _ledger(state, project):
 
 
 def _supported(state, run, item):
-    source = improvement_events.workflow_source(state, run, item["source"]["event"])
-    return bool(source and source["revision"] == item["source"]["revision"])
+    frozen = item["source"]
+    source = improvement_events.workflow_source(state, run, frozen["event"])
+    if not source or source["revision"] != frozen["revision"]:
+        return False
+    if frozen["kind"] == "conversation_rework":
+        return frozen == {**source, "event": frozen["event"], "run": run["key"]}
+    return True
 
 
 def _active(view, item):
@@ -83,6 +88,12 @@ def _proposal(state, run, actor, project, payload):
     if type(payload.get("revision")) is not int or payload["revision"] != source["revision"]:
         raise PlatformError("流程改进事件版本已变化，请刷新", 409)
     node = templates._node({"node": payload.get("node")})
+    if source["kind"] == "conversation_rework":
+        if node not in STAGES:
+            raise PlatformError("会话返工证据可用于需求评审或联调评审指引", 400)
+        board = improvement_events._board(state, run)
+        if board["events"][event]["state"] != "open":
+            raise PlatformError("该会话返工来源已完成改进", 409)
     value = _node_value(payload.get("value"), node)
     reason = _reason(payload)
     before = _baseline(state, project, node)
@@ -94,11 +105,13 @@ def _proposal(state, run, actor, project, payload):
     if before["node"]["effective"] == value and not suspended:
         raise PlatformError("候选值与当前值相同", 409)
     ledger = state.setdefault("template_improvements", {}).setdefault(project, {})
-    proof = {**source, "event": event, "run": run["key"]}
+    proof = deepcopy({**source, "event": event, "run": run["key"]})
     supplied = {"source": proof, "node": node, "value": value, "reason": reason, "before": before, "author": _actor(actor)}
     for prior in ledger.values():
         if prior["status"] == "submitted" and all(prior[key] == value for key, value in supplied.items()):
             return prior
+        if source["kind"] == "conversation_rework" and prior["status"] == "submitted" and prior["source"] == proof:
+            raise PlatformError("这组会话返工回执已有待审模板候选", 409)
     record = {**supplied, "id": "TC-" + uuid4().hex, "project": project, "run": run["key"], "status": "submitted",
               "evaluations": [], "at": now()}
     ledger[record["id"]] = record

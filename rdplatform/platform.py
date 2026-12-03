@@ -188,6 +188,8 @@ class Platform:
             for workspace in self.store.workspaces(db):
                 state = self.store.load(db, workspace)
                 if state and conversation_events.revoke_drifted_sources(state, self.conversation_sources):
+                    for project in state.get("template_improvements", {}):
+                        template_improvements.reconcile(state, project)
                     self.store.save(db, workspace, state)
         self.development = development.Development(self.tracked, self.models, development_proposal)
         self.test_deployments = deployments.TestDeployments(
@@ -211,6 +213,8 @@ class Platform:
     def _public_workspace(self, db, state, actor, membership):
         projects = {key: view for key, row in state["projects"].items()
                     if (view := access.project_view(state, actor, row)) is not None}
+        for project in projects:
+            conversation_events.reconcile_project(state, project, self.conversation_sources, stamp=False)
         requirements = {key: row for key, row in state["requirements"].items() if row["project"] in projects}
         owner = actor.role == "owner"
         workspace = {"workspace": actor.workspace, "actor": {"id": actor.identity, "name": actor.name, "role": actor.role,
@@ -286,7 +290,6 @@ class Platform:
                 run["knowledge_evolution"] = delivery_knowledge.public(state, stored)
                 if candidate := template_improvements.public(state, stored):
                     run["template_improvement"] = candidate
-                conversation_events.reconcile(state, stored, self.conversation_sources, stamp=False)
                 if improvement := improvement_events.public(state, stored):
                     run["improvement"] = improvement
                 if turns := conversation_turns.public(state, stored, self.conversation_sources):
@@ -354,6 +357,10 @@ class Platform:
                 result["usable"] = True
         return result
 
+    def _reconcile_conversation_improvements(self, state, project):
+        conversation_events.reconcile_project(state, project, self.conversation_sources)
+        template_improvements.reconcile(state, project)
+
     def receive_improvement_event(self, scope, event_type, event):
         with self.store.transaction() as db:
             state = self.store.load(db, scope["workspace"])
@@ -361,8 +368,7 @@ class Platform:
                 return "ignored"
             result = improvement_events.receive(state, scope, event_type, event)
             if result in {"accepted", "observed", "queued"}:
-                template_improvements.reconcile(state, scope["project"])
-                conversation_events.reconcile_project(state, scope["project"], self.conversation_sources)
+                self._reconcile_conversation_improvements(state, scope["project"])
                 self.store.save(db, scope["workspace"], state)
             return result
 
@@ -377,6 +383,8 @@ class Platform:
             receiver = conversation_turns if event.get("action") in conversation_turns.ACTIONS else conversation_events
             result = receiver.receive(state, self.conversation_sources, source, event)
             if result in {"accepted", "observed"}:
+                if event.get("action") in {"withdrawn", conversation_turns.WITHDRAW}:
+                    self._reconcile_conversation_improvements(state, scope["project"])
                 self.store.save(db, scope["workspace"], state)
             return result
 
@@ -460,8 +468,10 @@ class Platform:
                     result = pr_review_automation.set_policy(state, payload)
                 elif action == conversation_events.SET_POLICY:
                     result = conversation_events.set_policy(state, actor, payload, self.conversation_sources)
+                    self._reconcile_conversation_improvements(state, payload["project"])
                 elif action == conversation_events.SET_SEMANTIC_POLICY:
                     result = conversation_events.set_semantic_policy(state, actor, payload, self.conversation_sources)
+                    self._reconcile_conversation_improvements(state, payload["project"])
                 elif action == pr_review_automation.RETRY:
                     run = self.tracked.find(state, payload.get("run"))
                     result = pr_review_automation.retry(state, run, payload)
@@ -471,6 +481,7 @@ class Platform:
                     result = improvement_events.decide(state, run, actor, action, payload)
                 elif action in template_improvements.ACTIONS:
                     run = self.tracked.find(state, payload.get("run"), current=False)
+                    self._reconcile_conversation_improvements(state, access.project_for_run(state, run))
                     result = template_improvements.apply(state, run, actor, action, payload)
                 elif action in delivery_knowledge.ACTIONS:
                     run = self.tracked.find(state, payload.get("run"), current=False)
@@ -499,6 +510,7 @@ class Platform:
                         else:
                             options = self._development_options(db, state, run, payload, actor)
                             project = state["requirements"][run["requirement"]]["project"]
+                            self._reconcile_conversation_improvements(state, project)
                             frozen = template_improvements.freeze(state, project)
                             templates.require_preview(frozen, payload)
                             if frozen["nodes"]["test_deploy_policy"].get("suspended") and payload.get("deploy_to_test") in (True, "true"):

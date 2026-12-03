@@ -305,9 +305,9 @@ def reconcile(state, run, config, *, stamp=True):
             _withdraw(board, event, "reference_changed", stamp=stamp)
 
 
-def reconcile_project(state, project, config):
+def reconcile_project(state, project, config, *, stamp=True):
     if not state.get("conversation_receipts", {}).get(project):
         return
     for run in state["runs"].values():
         if state["requirements"][run["requirement"]]["project"] == project:
-            reconcile(state, run, config)
+            reconcile(state, run, config, stamp=stamp)

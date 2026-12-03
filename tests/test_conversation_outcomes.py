@@ -2,8 +2,8 @@
 
 import unittest
 
-from rdplatform import delivery_trace, improvement_events
-from rdplatform.domain import Actor, PlatformError
+from rdplatform import delivery_trace, improvement_events, template_improvements
+from rdplatform.domain import Actor, PlatformError, revision, seed
 from rdplatform.platform import authorize_action
 
 
@@ -152,6 +152,75 @@ class ConversationOutcomeTests(unittest.TestCase):
         self.route(event)
         passed = self.check(True, "b")
         self.assertEqual(self.record(event=event, passed=passed)["failed"]["id"], self.failed)
+
+    def test_verified_workflow_conversation_becomes_a_scoped_template_source(self):
+        self.route(resolution="workflow")
+        workflow = next(event for event in self.board()["events"].values()
+                        if event["source"] == "reviewed_conversation_feedback")
+        self.assertIsNone(improvement_events.workflow_source(self.state, self.run, workflow["id"]))
+        revision = self.board()["children"][workflow["child"]]["revision"]
+        passed = self.check(True, "b")
+        outcome = self.record(passed=passed)
+        source = improvement_events.workflow_source(self.state, self.run, workflow["id"])
+        self.assertEqual(source["kind"], "conversation_rework")
+        self.assertEqual(source["conversation"]["failed"], outcome["failed"])
+        self.assertEqual(source["conversation"]["passed"], outcome["passed"])
+        self.assertEqual(source["conversation"]["reviewed_by"]["id"], self.actor.identity)
+        self.assertNotIn("reason", source["conversation"])
+        self.assertEqual(self.board()["children"][workflow["child"]]["revision"], revision + 1)
+        self.record(passed=passed, revision=outcome["revision"])
+        self.assertEqual(improvement_events.workflow_source(self.state, self.run, workflow["id"]), source)
+        self.assertEqual(self.board()["children"][workflow["child"]]["revision"], revision + 1)
+        self.event.update(active=False, state="withdrawn")
+        self.assertIsNone(improvement_events.workflow_source(self.state, self.run, workflow["id"]))
+        self.assertEqual(self.event["conversation_outcome"], outcome)
+
+    def test_template_from_verified_rework_requires_independent_approval_and_current_evidence(self):
+        seeded = seed(self.actor.workspace)
+        self.state.update({key: seeded[key] for key in ("activity", "template", "workspace")})
+        self.state["projects"] = {"project": {"id": "project"}}
+        self.state["runs"] = {self.run["key"]: self.run}
+        self.state["requirements"][self.run["requirement"]]["id"] = self.run["requirement"]
+        self.state["requirements"]["REQ-OTHER"] = {
+            "id": "REQ-OTHER", "project": "project", "active": 1, "title": "独立核对",
+            "revisions": [revision(1, "交接前核对同套件通过回执", status="confirmed")],
+        }
+        self.route(resolution="workflow")
+        self.record(passed=self.check(True, "b"))
+        board = template_improvements.public(self.state, self.run)
+        event, source = next(iter(board["sources"].items()))
+        self.assertEqual(board["candidates"], [])
+        value = "交接前核对同套件通过回执。"
+        proposal = {"event": event, "revision": source["revision"], "node": "requirements_review",
+                    "value": value, "reason": "交接核对"}
+
+        def act(action, actor=self.actor, **payload):
+            return template_improvements.apply(self.state, self.run, actor, action, payload)
+
+        with self.assertRaises(PlatformError):
+            act(template_improvements.PROPOSE, **(proposal | {"node": "test_deploy_policy", "value": "automatic"}))
+        candidate = act(template_improvements.PROPOSE, **proposal)
+        self.assertEqual(candidate["id"], act(template_improvements.PROPOSE, **proposal)["id"])
+        with self.assertRaises(PlatformError):
+            act(template_improvements.PROPOSE, **(proposal | {"node": "integration_review"}))
+        owner = Actor("Owner", self.actor.workspace, "owner", "fixture-owner")
+        with self.assertRaises(PlatformError):
+            act(template_improvements.APPROVE, owner, change=candidate["id"])
+        reviewer = Actor("Independent reviewer", self.actor.workspace, "editor", "independent-reviewer")
+        review = act(template_improvements.EVALUATE, reviewer, change=candidate["id"], requirement="REQ-OTHER",
+                     version=1, excerpt="交接前核对同套件通过回执", expected=value, reason="核对后续需求")
+        self.assertTrue(review["passed"])
+        act(template_improvements.APPROVE, owner, change=candidate["id"])
+        prior = template_improvements.freeze(self.state, "project")
+        self.assertEqual(prior["nodes"]["requirements_review"]["value"], value)
+        self.event.update(active=False, state="withdrawn")
+        template_improvements.reconcile(self.state, "project")
+        current = template_improvements.freeze(self.state, "project")
+        self.assertTrue(current["nodes"]["requirements_review"]["suspended"])
+        self.assertEqual(prior["nodes"]["requirements_review"]["value"], value)
+        self.assertTrue(any(row["source"] == "template_source_recheck" for row in self.board()["events"].values()))
+        rolled = act(template_improvements.ROLLBACK, owner, change=candidate["id"], reason="回退来源失效的指引")
+        self.assertEqual(rolled["status"], "rolled_back")
 
     def test_project_repo_and_test_scope_guard_the_staff_link(self):
         self.state["runs"] = {self.run["key"]: self.run}

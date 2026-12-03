@@ -140,6 +140,35 @@ def knowledge_source(state, run, identifier):
     return reviewed_pr_source(state, run, identifier, "knowledge")
 
 
+def _conversation_workflow_source(state, run, board, event):
+    intake_id = event["evidence"].get("intake")
+    intake = board["events"].get(intake_id)
+    if (not intake or intake["source"] != "conversation_feedback" or not intake["active"]
+            or intake["state"] != "done" or event["id"] != _id("reviewed_conversation_feedback", intake_id)
+            or event["state"] == "open" and run.get("status") == "superseded"
+            or event["state"] != "open" and not event.get("template_changes")):
+        return None
+    outcome = intake.get("conversation_outcome")
+    decisions = board["children"][intake["child"]]["decisions"]
+    if not outcome or not decisions or decisions[-1]["resolution"] != "workflow":
+        return None
+    failed, passed = outcome["failed"], outcome["passed"]
+    receipts = state.get("delivery_interactions", {}).get(run["key"], {})
+    for frozen, expected in ((failed, False), (passed, True)):
+        actual = receipts.get(frozen["id"], {})
+        if (actual.get("kind") != "check" or actual.get("passed") is not expected
+                or any(actual.get(key) != frozen[key] for key in ("stage", "group", "commits"))):
+            return None
+        if actual.get("suites") and not frozen["suites"].items() <= actual["suites"].items():
+            return None
+    decision = decisions[-1]
+    return {"kind": "conversation_rework", "revision": outcome["revision"],
+            "evidence": [intake_id, event["id"], failed["id"], passed["id"]],
+            "conversation": {"intake": intake_id, "failed": failed, "passed": passed,
+                             "reviewed_by": decision["actor"], "reviewed_at": decision["at"],
+                             "review_revision": decision["revision"]}}
+
+
 def workflow_source(state, run, identifier):
     board = _board(state, run)
     event = (board or {}).get("events", {}).get(identifier)
@@ -148,6 +177,8 @@ def workflow_source(state, run, identifier):
     if event["source"] == "reviewed_pr_comment":
         candidate = reviewed_pr_source(state, run, identifier, "workflow")
         return {**candidate, "kind": "pr_review"} if candidate else None
+    if event["source"] == "reviewed_conversation_feedback":
+        return _conversation_workflow_source(state, run, board, event)
     if event["source"] != "confirmed_friction" or (event["state"] != "open" and not event.get("template_changes")):
         return None
     proof = event["evidence"]
@@ -517,6 +548,10 @@ def _record_conversation_outcome(state, run, board, child, actor, revision, reas
                "recorded_by": recorder, "reason": reason, "revision": revision, "at": now()}
     intake["conversation_outcome"] = outcome
     child["revision"] += 1
+    if decision["resolution"] == "workflow":
+        event = board["events"].get(_id("reviewed_conversation_feedback", intake["id"]))
+        if event and event["active"] and event["state"] == "open":
+            board["children"][event["child"]]["revision"] += 1
     return outcome
 
 
