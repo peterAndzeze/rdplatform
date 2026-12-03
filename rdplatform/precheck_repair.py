@@ -171,14 +171,23 @@ def _loop_edits(value, slots, source, record, fields):
             or len(set(identity)) != len(identity) or not isinstance(message, str) or len(message) > 100):
         raise error("invalid_identity", "Select unique available record fields for the identity")
     used = set(re.findall(r"\b\w+\b", source))
-    seen, key = "_precheck_seen", "_precheck_key"
+    seen, key, freeze = "_precheck_seen", "_precheck_key", "_precheck_freeze"
     while seen in used:
         seen += "_"
     while key in used:
         key += "_"
-    reads = ", ".join(f"{record}.get({field!r})" for field in identity)
+    while freeze in used:
+        freeze += "_"
+    setup = (f"def {freeze}(value):\n"
+             "    if isinstance(value, dict):\n"
+             f"        return dict, frozenset((name, {freeze}(item)) for name, item in value.items())\n"
+             "    if isinstance(value, list):\n"
+             f"        return list, tuple({freeze}(item) for item in value)\n"
+             "    return value\n\n"
+             f"{seen} = set()")
+    reads = ", ".join(f"{freeze}({record}.get({field!r}))" for field in identity)
     step = f"{key} = ({reads},)\nif {key} in {seen}:\n    raise ValueError({message!r})\n{seen}.add({key})"
-    return {"edits": [{"line": slots["setup"], "remove": 0, "code": f"{seen} = set()"},
+    return {"edits": [{"line": slots["setup"], "remove": 0, "code": setup},
                       {"line": slots["step"], "remove": 0, "code": step}]}
 
 

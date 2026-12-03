@@ -172,10 +172,18 @@ class PrecheckRepairTests(unittest.TestCase):
         original_request = chat.call_args_list[0].args[1]
         self.assertEqual(original_request["response_format"]["json_schema"]["name"], "loop_precheck_patch")
         self.assertEqual(json.loads(original_request["messages"][1]["content"])["before_accumulation"], "total += item['count']")
-        self.assertEqual(proposal["edits"][0]["new"], source.replace(
-            "    for item", "    _precheck_seen = set()\n    for item").replace(
-            "        total +=", "        _precheck_key = (item.get('label'),)\n        if _precheck_key in _precheck_seen:\n"
-            "            raise ValueError('repeated label')\n        _precheck_seen.add(_precheck_key)\n        total +="))
+        self.assertEqual(proposal["edits"][0]["old"], source)
+        updated = proposal["edits"][0]["new"]
+        self.assertTrue(updated.endswith("        total += item['count']\n    return total\n"))
+        namespace = {}
+        exec(updated, namespace)
+        summarize = namespace["summarize"]
+        first_item = {"label": {"id": [1, 2], "kind": "history"}, "count": 2}
+        different_item = {"label": {"id": [2, 1], "kind": "history"}, "count": 4}
+        self.assertEqual(summarize([first_item, different_item]), 6)
+        same_item = {"label": {"kind": "history", "id": [1, 2]}, "count": 100}
+        with self.assertRaisesRegex(ValueError, "repeated label"):
+            summarize([first_item, same_item])
 
     def test_external_and_unmanaged_models_are_rejected_before_transport(self):
         external = {"id": "external", "model": "remote", "provider": "chat", "base_url": "https://example.test/v1"}
