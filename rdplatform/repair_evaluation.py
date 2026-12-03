@@ -31,7 +31,7 @@ def attributable_patch_failure(check):
     diagnostic = check.get("diagnostic") or {}
     return (isinstance(output, str)
             and not re.search(r"\b(?:ImportError|ModuleNotFoundError|PermissionError|FileNotFoundError):", output)
-            and (bool(re.search(r"^(?:FAIL:|AssertionError(?::|$)|(?:SyntaxError|IndentationError|NameError|UnboundLocalError):)",
+            and (bool(re.search(r"^(?:FAIL:|AssertionError(?::|$)|(?:SyntaxError|IndentationError|TabError|NameError|UnboundLocalError):)",
                                 output, re.MULTILINE))
                  or (isinstance(diagnostic.get("path"), str) and diagnostic.get("kind") in {
                      "TypeError", "KeyError", "ValueError", "IndexError", "AttributeError", "ZeroDivisionError", "RuntimeError"})))

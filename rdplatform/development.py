@@ -595,10 +595,11 @@ def _capture_precheck(receipt, proposal, paths, command):
 
 
 class Development:
-    def __init__(self, tracked, models, proposal=propose):
+    def __init__(self, tracked, models, proposal=propose, *, precheck_proposal=None):
         self.tracked = tracked
         self.models = models
         self.propose = proposal
+        self.precheck_proposal = precheck_proposal
 
     def configure(self, workspace, run, payload, *, preview=False):
         identifier = payload.get("development_model")
@@ -873,6 +874,8 @@ class Development:
             elif previous and not diagnostic and models.is_local(model):
                 proposal, call = self._local_repair_proposal(model, requirement, task["base"], files, original,
                                                              require_current, candidate_write)
+            elif feedback and self.precheck_proposal is not None:
+                proposal, call = self.precheck_proposal(model, requirement, task["base"], files, authorize=candidate_write)
             elif models.is_local(model):
                 proposal, call = self.propose(model, requirement, task["base"], files)
             else:
@@ -916,7 +919,8 @@ class Development:
                 if feedback:
                     try:
                         updated = _read_files(root, changed, maximum=MODEL_RESULT_BYTES)
-                        diagnostic_repair.check_syntax(_compatible_python_sources(files, updated))
+                        original = {path: before[path].decode("utf-8") for path in changed}
+                        diagnostic_repair.check_syntax(_compatible_python_sources(original, updated))
                     except diagnostic_repair.DiagnosticPatchError as error:
                         raise RepairPatchError(str(error), diagnostic=error.diagnostic, model_receipt=call) from error
             reused = previous is not None and not changed
@@ -947,6 +951,8 @@ class Development:
             receipt["knowledge_versions"] = call["knowledge_versions"]
         if call.get("precheck_input"):
             receipt["precheck_input"] = call["precheck_input"]
+        if call.get("precheck_attempts"):
+            receipt["precheck_attempts"] = call["precheck_attempts"]
         if previous:
             receipt.update(previous_commit=source_commit, reused=reused)
         if repair.get("reuse_reason"):

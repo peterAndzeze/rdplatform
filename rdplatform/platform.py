@@ -166,7 +166,7 @@ def document_source(payload):
 
 class Platform:
     def __init__(self, data_dir, tracked_repos=None, development_proposal=development.propose,
-                 integration_bindings=None):
+                 integration_bindings=None, *, precheck_proposal=None):
         base = Path(data_dir).resolve()
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.store = Store(base / "platform.sqlite3")
@@ -191,7 +191,8 @@ class Platform:
                     for project in state.get("template_improvements", {}):
                         template_improvements.reconcile(state, project)
                     self.store.save(db, workspace, state)
-        self.development = development.Development(self.tracked, self.models, development_proposal)
+        self.development = development.Development(self.tracked, self.models, development_proposal,
+                                                   precheck_proposal=precheck_proposal)
         self.test_deployments = deployments.TestDeployments(
             self.store, self.tracked, base / "test-environments", deployments.configured_smoke(),
             on_healthy_change=promotions.expire_requests)

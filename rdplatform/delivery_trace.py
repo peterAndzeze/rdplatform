@@ -116,6 +116,10 @@ def _model(state, run, actor, model, repo, request, outcome, receipt):
         data["knowledge_versions"] = receipt["knowledge_versions"]
     if receipt.get("precheck_input"):
         data["precheck_input"] = receipt["precheck_input"]
+    if receipt.get("precheck_attempts"):
+        data["precheck_attempts"] = [
+            {key: attempt[key] for key in ("ordinal", "request", "status", "input_tokens", "output_tokens", "finish_reason")
+             if key in attempt} for attempt in receipt["precheck_attempts"]]
     fresh = identifier not in evidence(state, run)
     event = _record(state, run, actor, "model", data, identifier=identifier)
     if fresh and isinstance(receipt.get("check"), dict) and not receipt.get("rejected"):
