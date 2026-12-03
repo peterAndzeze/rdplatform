@@ -212,6 +212,8 @@ python3 -m rdplatform.server --port 8789 --data-dir .data
 
 研发岗和测试岗读取托管 CI 时，会登记冻结候选的失败运行和尝试轮次。签名通知与 API 回执按固定仓库、提交组、工作流、运行和轮次归并。API 确认的失败由同组的后续 API 通过回执结清。原交付等待托管重跑，签名成功可提前唤醒核对。所有必需 CI 和本机测试通过后，交付按原提交组继续。
 
+交付详情的托管 CI 尝试归档保留已由 Actions API 确认的结论、运行编号、尝试轮次和固定提交。相同尝试的签名通知可补充来源标记。收到重复或冲突通知时，平台仍以已核对的 API 结论为准。需求换版后，历史交付保留已归档的尝试，查看仍需具备整个交付的仓库和测试证据权限。
+
 可选会话接入由可信转发器提交显式选中的反馈。`AI_RD_CONVERSATION_SOURCES_JSON` 按来源别名登记 `workspace`、`project`、`kind`（`session` 或 `group`）、`channel` 与 `secret_env`。每个通道单独使用签名密钥，项目所有者在能力中心授权。`POST /api/improvement/conversations/<来源别名>` 使用 `X-Conversation-Signature-256` 对请求原始字节签名。创建请求只接收 `action: "created"`、来源别名 `source`、`channel`、UUID `message`、`run`、`version`、`grant_revision`、`category`（`correction`、`context` 或 `progress`）及本轮证据 `reference`。引用原始或已分派的 PR 评论时，签名还须包含该评论的 `reference_revision`。撤回请求使用 `action: "withdrawn"`，省略 `category`、`reference` 和 `reference_revision`。平台保留授权代次和回执，正文、附件及人员信息留在来源端。
 
 复核可把反馈附到原 CI 或执行诊断，或交给相应改进岗位。消息撤回、来源撤权或关联 PR 评论换版后，当前会话关联停用，原 CI、PR 和 Git 证据仍可独立查看。现有入口约定可信转发器发送最少字段，具体消息服务的取数和消息选择由对应适配器负责。

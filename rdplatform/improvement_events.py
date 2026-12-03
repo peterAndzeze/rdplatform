@@ -19,6 +19,10 @@ ROUTE = "route_delivery_improvement"
 RECORD_CONVERSATION_OUTCOME = "record_conversation_outcome"
 TEMPLATE_FOLLOWUP_FAILURE = "template_followup_failure"
 ACTIONS = {RESOLVE, ROUTE, RECORD_CONVERSATION_OUTCOME}
+CI_ATTEMPT_KEY = ("repo", "group", "workflow_id", "id", "run_attempt")
+CI_ATTEMPT_FIELDS = (*CI_ATTEMPT_KEY, "pull", "head", "branch", "conclusion")
+CI_NOTICE_FIELDS = ("repo", "workflow_id", "id", "run_attempt", "head", "branch", "conclusion")
+VISIBLE_CI_ATTEMPTS = 30
 KINDS = {
     "review": {"label": "评审评论待研判", "role": "研发"},
     "conversation_review": {"label": "会话反馈待复核", "role": "研发"},
@@ -401,7 +405,7 @@ def _conversation_review_counts(board):
 
 def public(state, run):
     board = _board(state, run)
-    if board is None or not board["children"]:
+    if not board or not (board["children"] or board.get("ci_attempts")):
         return None
     project = access.project_for_run(state, run)
     jobs = state.get("repair_explorations", {}).get(project, {}).get("jobs", {})
@@ -433,6 +437,9 @@ def public(state, run):
               "summary": {key: counts[key] for key in ("open", "done", "withdrawn")},
               "children": sorted(children, key=lambda row: row["status"] != "open")[:60],
               "truncated": len(children) > 60}
+    if attempts := board.get("ci_attempts"):
+        result["ci_attempts"] = {"total": len(attempts),
+                                 "attempts": [attempts[key] for key in list(reversed(attempts))[:VISIBLE_CI_ATTEMPTS]]}
     if review_counts := _conversation_review_counts(board):
         result["conversation_review"] = review_counts
         result["conversation_outcomes"] = {
@@ -712,6 +719,65 @@ def _github_evidence(scope, event_type, raw):
     return None
 
 
+def _ci_attempt_id(evidence):
+    return _id(*(evidence[key] for key in CI_ATTEMPT_KEY))
+
+
+def _ci_notice_fingerprint(evidence):
+    return _id(*(evidence[key] for key in CI_ATTEMPT_FIELDS))
+
+
+def _archive_ci_attempt(board, evidence):
+    identifier = _ci_attempt_id(evidence)
+    archive = board.setdefault("ci_attempts", {})
+    if identifier in archive:
+        return archive[identifier]
+    signed = board.get("ci_webhook_fingerprints", {}).pop(identifier, ())
+    channels = ["actions_api"]
+    if _ci_notice_fingerprint(evidence) in signed:
+        channels.append("webhook")
+    archive[identifier] = {**{key: evidence[key] for key in CI_ATTEMPT_FIELDS},
+                           "observed_at": now(), "channels": channels}
+    return archive[identifier]
+
+
+def _confirm_ci_notice(row, evidence, fields):
+    if any(row[field] != evidence[field] for field in fields):
+        return "ignored"
+    if "webhook" in row["channels"]:
+        return "duplicate"
+    row["channels"].append("webhook")
+    return "observed"
+
+
+def _current_ci_notice(state, run, evidence):
+    board = _board(state, run, create=True)
+    identifier = _ci_attempt_id(evidence)
+    if row := board.get("ci_attempts", {}).get(identifier):
+        receipt_status = _confirm_ci_notice(row, evidence, CI_ATTEMPT_FIELDS)
+        if receipt_status == "ignored":
+            return receipt_status
+    else:
+        signed = board.setdefault("ci_webhook_fingerprints", {}).setdefault(identifier, [])
+        fingerprint = _ci_notice_fingerprint(evidence)
+        receipt_status = "duplicate" if fingerprint in signed else "observed"
+        if receipt_status == "observed":
+            signed.append(fingerprint)
+    status = _workflow_event(state, run, evidence)
+    return receipt_status if status == "duplicate" else status
+
+
+def _historical_ci_notice(state, run, repo, evidence):
+    matching = {**evidence, "repo": repo}
+    attempts = (_board(state, run) or {}).get("ci_attempts", {})
+    result = "ignored"
+    for row in attempts.values():
+        status = _confirm_ci_notice(row, matching, CI_NOTICE_FIELDS)
+        if status == "observed" or result == "ignored":
+            result = status
+    return result
+
+
 def _workflow_event(state, run, evidence, *, via="webhook"):
     repo = evidence["repo"]
     workflow = evidence["workflow_id"]
@@ -751,6 +817,9 @@ def _workflow_event(state, run, evidence, *, via="webhook"):
         return "duplicate"
     channels.append(via)
     if authoritative:
+        archived = board.get("ci_attempts", {}).get(_ci_attempt_id(evidence))
+        if archived and "webhook" not in archived["channels"] and "webhook" in channels:
+            channels.remove("webhook")
         event["evidence"] = evidence
         if event["state"] == "done" and (event.get("resolved_by") or {}).get("via") != "actions_api":
             _assign(board, event, "diagnosis", repo)
@@ -809,11 +878,17 @@ def note_remote_ci(state, run, observations):
         previous = latest.get(stream)
         if previous:
             prior_order, current_order = remote_pr.ci_order(previous), remote_pr.ci_order(evidence)
-            if prior_order > current_order or prior_order == current_order and (
-                    previous["status"] == "completed" or evidence["status"] != "completed"):
+            if prior_order > current_order:
+                continue
+            if prior_order == current_order and previous["status"] == "completed":
+                if evidence["status"] == "completed" and all(previous[key] == evidence[key] for key in CI_ATTEMPT_FIELDS):
+                    _archive_ci_attempt(board, evidence)
+                continue
+            if prior_order == current_order and evidence["status"] != "completed":
                 continue
         latest[stream] = evidence
         if evidence["status"] == "completed":
+            _archive_ci_attempt(board, evidence)
             _workflow_event(state, run, evidence, via="actions_api")
 
 
@@ -943,7 +1018,7 @@ def _accept_remote(state, run, repo, event_type, evidence, kind, *, stage):
         if target and (kind != "review" or (target["pull"], target["commit"]) == (evidence["pull"], evidence.get("comment_commit", head))):
             reference = {**evidence, "repo": repo, "pull": target["pull"], "group": group["id"]}
             if kind == "diagnosis":
-                return _workflow_event(state, run, reference)
+                return _current_ci_notice(state, run, reference)
             return _comment_event(state, run, event_type, reference)
     if kind == "review":
         result = _invalidate_moved_review(state, run, repo, event_type, evidence)
@@ -998,7 +1073,7 @@ def receive(state, scope, event_type, raw):
         if req["project"] != scope["project"] or run.get("kind") != "tracked":
             continue
         current = req["active"] == run["version"]
-        if not current and kind != "lifecycle":
+        if not current and kind not in {"lifecycle", "diagnosis"}:
             if kind != "review" or evidence.get("comment_action") not in {"edited", "deleted"}:
                 continue
             identifier = _id(event_type, (repo, evidence["pull"], evidence["comment"]))
@@ -1009,8 +1084,17 @@ def receive(state, scope, event_type, raw):
         allowed = kind != "diagnosis" or evidence["workflow_id"] in policy.get("workflows", ())
         if not allowed or policy.get("repository", "").casefold() != scope["remote_repository"].casefold():
             continue
+        if kind == "diagnosis" and (not current or run.get("status") == "superseded"):
+            result = _historical_ci_notice(state, run, repo, evidence)
+            if result != "ignored":
+                return result
+            continue
         result = (_pull_lifecycle(state, run, repo, evidence) if kind == "lifecycle"
                   else _accept_remote(state, run, repo, event_type, evidence, kind, stage=current))
+        if kind == "diagnosis":
+            archive_status = _historical_ci_notice(state, run, repo, evidence)
+            if result == "ignored" or (result == "duplicate" and archive_status == "observed"):
+                result = archive_status
         if kind == "lifecycle" and current and result == "ignored":
             result = _stage_event(state, run, repo, event_type, evidence, kind)
         if result != "ignored":

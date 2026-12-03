@@ -19,6 +19,7 @@ const categories = {knowledge: "知识改进", diagnosis: "执行诊断", workfl
 const conversationKinds = {session: "研发会话", group: "群聊"};
 const feedbackTypes = {correction: "纠正", context: "补充上下文", progress: "推进或阻塞"};
 const followupRecoveryKinds = {rerun: "失败相关提交未变", changed_commit: "变更提交后通过"};
+const ciConclusions = {success: "通过", failure: "失败", timed_out: "超时", action_required: "需处理"};
 const turnStatuses = {collecting: "收集片段", evidence_only: "已重建", awaiting_repeat: "等待重复信号",
   awaiting_semantics: "等待本机研判", candidate: "已生成复核任务", reviewed: "已复核", withdrawn: "已撤回", stale: "证据已换版"};
 const analysisStatuses = {queued: "等待研判", running: "研判中", retry_wait: "等待重试", handover: "需人工接管",
@@ -116,6 +117,19 @@ function repairEvaluation(job, ui) {
     <a href="#capability/${encodeURIComponent(project)}">查看修复评测和 Skill</a></div>`;
 }
 
+function ciAttemptArchive(archive, esc, time) {
+  if (!archive) return "";
+  const count = archive.attempts.length;
+  const rows = archive.attempts.map(attempt => `<article class="rail-item">
+    <h3 class="body-text">${esc(attempt.repo)} · 工作流 ${esc(attempt.workflow_id)} · ${esc(ciConclusions[attempt.conclusion] ?? attempt.conclusion)}</h3>
+    <p class="micro body-text">运行 ${esc(attempt.id)} · 第 ${esc(attempt.run_attempt)} 次 · PR #${esc(attempt.pull)}
+      · ${esc(time(attempt.observed_at))} · 托管 API${attempt.channels.includes("webhook") ? " · 签名通知" : ""}</p>
+    <p class="micro mono">${esc(attempt.group)}</p>
+    <p class="micro mono">${esc(attempt.branch)} · ${esc(attempt.head)}</p></article>`).join("");
+  return `<details class="details"><summary>托管 CI 尝试归档 · ${esc(archive.total)} 条</summary>
+    ${count < archive.total ? `<p class="micro">显示最近 ${esc(count)} 条。</p>` : ""}${rows}</details>`;
+}
+
 export function improvementCard(run, ui) {
   const board = run.improvement;
   if (!board) return "";
@@ -191,7 +205,7 @@ export function improvementCard(run, ui) {
     · ${review.reviewed ? `人工采纳 ${esc(review.adopted)} / ${esc(review.reviewed)} · 驳回 ${esc(review.dismissed)}` : "尚无复核结果"}
     ${board.conversation_outcomes ? ` · 已验证返工 ${esc(board.conversation_outcomes.measured)}` : ""}
     ${review.withdrawn ? ` · 已撤销 ${esc(review.withdrawn)}` : ""}</p>` : "";
-  return card("事件驱动改进", reviewCounts + children +
+  return card("事件驱动改进", reviewCounts + children + ciAttemptArchive(board.ci_attempts, esc, time) +
     (board.truncated ? '<p class="micro">优先显示待处理，本页显示前 60 个子任务。</p>' : ""), "", summary);
 }
 
