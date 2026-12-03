@@ -560,6 +560,8 @@ function workflowCard(run) {
   const retryLabel = blockedStep?.publication_pending ? (development?.remote_pr ? "恢复远程交付" : "恢复候选登记") :
     {development: repairing ? "按原范围重试修复" : "重试模型开发", review: "重试研发联调", test: "重试仓库测试"}[failed];
   const retry = btn(retryLabel, "retry_workflow", {run: run.key}, "small", mayRetry && (!retryDevelopment || retryFrozen)) +
+    btn("按预检回执修复", "retry_workflow", {run: run.key, use_precheck_feedback: true, precheck_request: blockedStep?.precheck_retry_request}, "small",
+      mayRetry && blockedStep?.precheck_retry_available === true) +
     btn("从检查点换模型继续", "ui:switch_development_model", {run: run.key}, "primary small",
       mayRetry && !!checkpoint && handoffModels.length > 0) +
     btn(retryFrozen ? "调整本地模型或文件" : "配置本地模型重试", "ui:model_retry", {run: run.key}, "small",
@@ -871,7 +873,8 @@ function preproductionCard(run) {
 }
 
 const traceCategories = {correction: "纠正", context: "补充上下文", progress: "请求推进"};
-const traceOperations = {start_workflow: "启动岗位接力", retry_workflow: "请求重试", switch_model: "模型接棒"};
+const traceOperations = {start_workflow: "启动岗位接力", retry_workflow: "请求重试",
+  retry_precheck_feedback: "按预检回执修复", switch_model: "模型接棒"};
 const traceStages = {development: "开发", review: "研发联调", test: "测试验收"};
 const traceOutcomes = {recorded: "已有回执", rejected: "补丁未采用", truncated: "响应截断", check_failed: "仓库预检未通过"};
 const frictionStatuses = {pending: "待复核", confirmed: "已确认", excluded: "已排除"};
@@ -910,6 +913,7 @@ function traceEventDetails(event, references) {
   }
   return `<p class="micro body-text">${esc([event.repo, event.model, traceOutcomes[event.outcome]].filter(Boolean).join(" · "))}</p>
     <p class="mono">${esc(event.request)}</p>${event.retry_of ? `<p class="micro mono">原请求 · ${esc(event.retry_of)}</p>` : ""}
+    ${event.precheck_input ? `<p class="micro mono">引用失败预检 · ${esc(event.precheck_input.request)} · ${esc(event.precheck_input.suite)}</p>` : ""}
     ${event.commit ? `<p class="mono">${esc(event.commit)}</p>` : ""}
     ${(event.knowledge_versions ?? []).map(item => `<p class="micro mono">知识 ${esc(item.id)} · v${esc(item.version)}</p>`).join("")}`;
 }

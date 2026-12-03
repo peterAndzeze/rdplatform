@@ -542,6 +542,21 @@ class TrackedDelivery:
         tree = GitWorkspace.git(binding.path, "write-tree", index=index).stdout.strip()
         return self._git(binding, "commit-tree", tree, "-p", base, "-m", f"AI development: {key}").stdout.strip()
 
+    def precheck_draft(self, binding, workspace, key, task, commit, paths, *, pin=False):
+        base = task["base"]
+        if (not isinstance(commit, str) or not GIT_OBJECT_ID.fullmatch(commit) or len(commit) != len(base)
+                or self._git(binding, "rev-list", "--parents", "-n", "1", commit).stdout.split() != [commit, base]):
+            raise PlatformError("预检草稿与固定 Git 基线不一致", 409)
+        changed = set(self._git(binding, "diff-tree", "--no-commit-id", "--name-only", "-r", base, commit).stdout.splitlines())
+        if not changed or not changed <= set(paths):
+            raise PlatformError("预检草稿超出已授权文件范围", 403)
+        ref = f"refs/ai-rd-precheck/{workspace}/{key}/{commit}"
+        existing = self._git(binding, "rev-parse", "--verify", ref, check=False)
+        if existing.returncode and pin:
+            self._git(binding, "update-ref", ref, commit, "0" * len(commit))
+        elif existing.returncode or existing.stdout.strip() != commit:
+            raise PlatformError("固定预检草稿不存在或已变化", 409)
+
     def checked_checkpoint_candidate(self, workspace, key, task, receipt, paths, *, pin=False):
         binding = self._repository(workspace, task["repo"])
         self.require_source(binding, task)

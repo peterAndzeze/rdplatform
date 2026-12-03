@@ -6,12 +6,30 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
-from rdplatform import access, delivery_trace, model_transport
+from rdplatform import access, delivery_trace, maintenance, model_transport
 from rdplatform.development import Development, RepairPatchError, apply_edits, propose, source_paths
 from rdplatform.domain import Actor, PlatformError
 
 
 class DevelopmentEditsTests(unittest.TestCase):
+    def test_precheck_feedback_is_opt_in_local_evidence_for_a_complete_baseline_edit(self):
+        model = {"model": "local", "provider": "local", "runtime": "managed-qwen", "base_url": "http://127.0.0.1:8795/v1"}
+        original = {"source": "Validate repository receipts."}
+        feedback = {"request": "failed-call", "suite": "Fixed Git check", "check_sha256": "c" * 64, "draft_commit": "d" * 40,
+                    "cases": ["test_one_repo"], "diagnostic": {"kind": "AssertionError", "message": "ValueError not raised"}}
+        response = {"id": "chatcmpl-test", "choices": [{"message": {"content": '{"edits":[]}'}}]}
+        with patch("rdplatform.development.model_transport.chat", return_value=response) as chat:
+            propose(model, original, "a" * 40, {"app.py": "again"})
+            first = json.loads(chat.call_args.args[1]["messages"][1]["content"])
+            self.assertNotIn("precheck_feedback", first["requirement"])
+            _, record = propose(model, {**original, "precheck_feedback": feedback}, "a" * 40, {"app.py": "again"})
+            system, user = chat.call_args.args[1]["messages"]
+            second = json.loads(user["content"])
+            self.assertEqual(second["git_baseline"], first["git_baseline"])
+            self.assertEqual(second["files"], first["files"])
+            self.assertIn("original Git baseline", system["content"])
+            self.assertEqual(record["precheck_input"], {key: feedback[key] for key in ("request", "suite", "check_sha256", "draft_commit")})
+
     def test_local_qwen_copies_approved_python_literal_verbatim_and_validates_its_response(self):
         old = "JSON file or - for stdin"
         rule = "UTF-8 JSON receipt array from a file or standard input."
@@ -400,3 +418,105 @@ class DevelopmentWorkflowTests(unittest.TestCase):
         board = self.platform.view(self.actor)["runs"][self.run]["friction"]
         self.assertEqual(board["counts"]["pending"], 1)
         self.assertEqual(board["candidates"][0]["reference"]["id"], event["id"])
+
+    def test_managed_retry_uses_its_previous_precheck_and_original_baseline(self):
+        import sys
+
+        if sys.platform != "darwin":
+            self.skipTest("local model check isolation is provided by macOS")
+        self.model.update(runtime="managed-qwen", runtime_dir="/private/tmp/fixture-qwen")
+        captured = []
+
+        def propose_retry(model, requirement, base, files):
+            captured.append((requirement, base, files))
+            old, change = ("wrong", "new") if requirement.get("precheck_feedback") else ("old", "wrong")
+            return {"edits": [{"path": "app.py", "old": f"print('{old}')", "new": f"print('{change}')"}]}, {
+                "request": f"job-{len(captured)}"}
+
+        with patch.object(self.platform.development, "propose", side_effect=propose_retry):
+            self.action("start_workflow", run=self.run, development_model=self.model["id"], source_paths="app.py")
+            while self.platform.dispatch.tick():
+                pass
+            failed = self.platform.view(self.actor)["runs"][self.run]
+            self.assertTrue(failed["workflow"]["stages"][1]["precheck_retry_available"])
+            self.assertNotIn("precheck_failure", failed["workflow"]["stages"][1])
+            self.assertNotIn("precheck_failure", failed["workflow"]["stages"][1]["receipt"])
+            with self.assertRaises(PlatformError):
+                self.action("retry_workflow", run=self.run, use_precheck_feedback=True,
+                            precheck_request="job-1", development_model=self.model["id"], source_paths="app.py")
+            with self.assertRaisesRegex(PlatformError, "回执已更新"):
+                self.action("retry_workflow", run=self.run, use_precheck_feedback=True, precheck_request="stale")
+            self.action("retry_workflow", run=self.run, use_precheck_feedback=True, precheck_request="job-1")
+            while self.platform.dispatch.tick():
+                pass
+        passed = self.platform.view(self.actor)["runs"][self.run]
+        self.assertEqual(passed["workflow"]["status"], "completed")
+        self.assertIsNone(captured[0][0].get("precheck_feedback"))
+        self.assertEqual(captured[0][1], captured[1][1])
+        self.assertEqual(captured[1][2], {"app.py": "print('wrong')\n"})
+        evidence = captured[1][0]["precheck_feedback"]
+        self.assertEqual(evidence["request"], "job-1")
+        self.assertEqual(evidence["diagnostic"]["kind"], "AssertionError")
+        self.assertEqual(evidence["draft"], [{"path": "app.py", "replacement": "print('wrong')"}])
+        self.assertEqual(self.git(self.repo, "rev-parse", evidence["draft_commit"] + "^").stdout.strip(), self.base)
+        self.assertEqual(self.git(self.repo, "rev-parse", passed["tasks"][0]["change"]["commit"] + "^").stdout.strip(), self.base)
+
+    def test_precheck_retry_cannot_register_a_candidate_after_requester_revocation(self):
+        import sys
+
+        if sys.platform != "darwin":
+            self.skipTest("local model check isolation is provided by macOS")
+        self.model.update(runtime="managed-qwen", runtime_dir="/private/tmp/fixture-qwen")
+        successor = Actor("Other owner", self.actor.workspace, "owner", "second-owner")
+        maintenance.register_bootstrap(self.platform.store, {"owner-test": self.actor, "other-test": successor})
+
+        def propose_retry(model, requirement, base, files):
+            if requirement.get("precheck_feedback"):
+                self.platform.apply(successor, "set_member_status", {"member": self.actor.identity, "status": "disabled"})
+                old, change = "wrong", "new"
+            else:
+                old, change = "old", "wrong"
+            return {"edits": [{"path": "app.py", "old": f"print('{old}')", "new": f"print('{change}')"}]}, {
+                "request": f"job-{old}"}
+
+        with patch.object(self.platform.development, "propose", side_effect=propose_retry):
+            self.action("start_workflow", run=self.run, development_model=self.model["id"], source_paths="app.py")
+            while self.platform.dispatch.tick():
+                pass
+            self.action("retry_workflow", run=self.run, use_precheck_feedback=True, precheck_request="job-old")
+            while self.platform.dispatch.tick():
+                pass
+        result = self.platform.view(successor)["runs"][self.run]
+        self.assertEqual(result["workflow"]["status"], "blocked")
+        self.assertIn("发起人授权已变化", result["workflow"]["stages"][1]["detail"])
+        self.assertIsNone(result["tasks"][0]["change"])
+        self.assertEqual(self.git(self.repo, "for-each-ref", "refs/ai-rd/").stdout, "")
+
+    def test_precheck_retry_that_reverts_the_draft_keeps_rejected_model_evidence(self):
+        import sys
+
+        if sys.platform != "darwin":
+            self.skipTest("local model check isolation is provided by macOS")
+        self.model.update(runtime="managed-qwen", runtime_dir="/private/tmp/fixture-qwen")
+        first = {"edits": [{"path": "app.py", "old": "print('old')", "new": "print('wrong')"}]}
+        second = {"edits": [{"path": "app.py", "old": "print('wrong')", "new": "print('old')"}]}
+
+        def propose_retry(model, requirement, base, files):
+            if not (feedback := requirement.get("precheck_feedback")):
+                return first, {"request": "job-initial"}
+            return second, {"request": "job-reverted", "precheck_input": {
+                key: feedback[key] for key in ("request", "suite", "check_sha256", "draft_commit")}}
+
+        with patch.object(self.platform.development, "propose", side_effect=propose_retry):
+            self.action("start_workflow", run=self.run, development_model=self.model["id"], source_paths="app.py")
+            while self.platform.dispatch.tick():
+                pass
+            self.action("retry_workflow", run=self.run, use_precheck_feedback=True, precheck_request="job-initial")
+            while self.platform.dispatch.tick():
+                pass
+        result = self.platform.view(self.actor)["runs"][self.run]
+        self.assertEqual(result["workflow"]["status"], "blocked")
+        failed = next(event for event in result["trace"]["events"] if event.get("request") == "job-reverted")
+        self.assertEqual(failed["outcome"], "rejected")
+        self.assertEqual(failed["precheck_input"]["request"], "job-initial")
+        self.assertIsNone(failed["commit"])

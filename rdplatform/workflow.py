@@ -64,11 +64,31 @@ def start(run, state, actor, development=None, *, test_deploy=False, template=No
     return public(workflow)
 
 
-def retry(run, state, actor, development=None, *, checkpoint=None):
+def _precheck_retry_available(flow, step):
+    development = flow.get("development") or {}
+    return (flow["status"] == "blocked" and step["id"] == "development" and step["status"] == "failed"
+            and not (step.get("publication") or flow.get("repairs") or development.get("repositories")
+                     or development.get("remote_pr"))
+            and development.get("model", {}).get("transport") == "managed-qwen" and bool(step.get("precheck_failure")))
+
+
+def retry(run, state, actor, development=None, *, checkpoint=None, use_precheck_feedback=False,
+          precheck_request=None, precheck_authority=None):
     workflow = run.get("workflow")
     if not workflow or workflow["status"] != "blocked":
         raise PlatformError("请在自动接力阻塞时重试")
     step = next(stage for stage in workflow["stages"] if stage["status"] == "failed")
+    if type(use_precheck_feedback) is not bool:
+        raise PlatformError("预检回执重试选项无效", 400)
+    if use_precheck_feedback:
+        if development or checkpoint or not precheck_authority or not _precheck_retry_available(workflow, step):
+            raise PlatformError("预检回执重试须沿用当前单仓的本机 Qwen、固定基线和文件授权", 409)
+        feedback = step["precheck_failure"]
+        if precheck_request != feedback["request"]:
+            raise PlatformError("预检回执已更新，请核对当前失败后重新发起", 409)
+        step["resume_precheck"] = {"feedback": deepcopy(feedback), "authority": precheck_authority}
+    else:
+        step.pop("resume_precheck", None)
     if repairs := workflow.get("repairs"):
         repair = repairs[-1]
         if development or not repair.get("retryable"):
@@ -97,7 +117,10 @@ def retry(run, state, actor, development=None, *, checkpoint=None):
     step.update(status="waiting_retry", detail="已请求岗位重试")
     workflow["status"] = "active"
     activity(state, "岗位重试已排队", f"{run['id']} · {step['role']}", run["key"], actor=actor)
-    delivery_trace.operation(state, run, actor, "switch_model" if checkpoint else "retry_workflow",
+    operation = "switch_model" if checkpoint else "retry_workflow"
+    if use_precheck_feedback:
+        operation = "retry_precheck_feedback"
+    delivery_trace.operation(state, run, actor, operation,
                              stage=step["id"], checkpoint=checkpoint)
     return public(workflow)
 
@@ -151,7 +174,11 @@ def public(workflow):
         public_stages = []
         for step in stages:
             row = {key: value for key, value in step.items()
-                   if key not in {"lease", "publication", "model_checkpoint", "resume_model_checkpoint"}}
+                   if key not in {"lease", "publication", "model_checkpoint", "resume_model_checkpoint",
+                                  "precheck_failure", "resume_precheck"}}
+            if _precheck_retry_available(workflow, step):
+                row["precheck_retry_available"] = True
+                row["precheck_retry_request"] = step["precheck_failure"]["request"]
             if step.get("publication"):
                 row["publication_pending"] = True
             if checkpoint := step.get("model_checkpoint"):
@@ -262,6 +289,14 @@ def checkpoint_authorized(db, state, run, step):
                     for person in people))
 
 
+def _precheck_authorized(db, state, run, step):
+    if not (retry := step.get("resume_precheck")):
+        return True
+    project, repos = access.project_for_run(state, run), access.repositories(run)
+    return access.execution_allowed(db, state, retry["authority"], project, repos=repos, write_repos=repos,
+                                    environment="test")
+
+
 @dataclass(frozen=True)
 class StageJob:
     workspace: str
@@ -346,6 +381,12 @@ class Dispatcher:
             return False, None
 
         index, step = next((i, step) for i, step in enumerate(flow["stages"]) if step["status"] != "completed")
+        if not _precheck_authorized(db, state, run, step):
+            step.pop("lease", None)
+            step.pop("resume_precheck", None)
+            self._block(state, run, step, "预检重试的发起人授权已变化，已停止开发任务",
+                        Actor("岗位调度器", state["workspace"], "editor", principal="native-dispatcher"))
+            return True, None
         if step.get("resume_model_checkpoint") and not checkpoint_authorized(db, state, run, step):
             step.pop("lease", None)
             self._block(state, run, step, "模型接棒的原授权已变化，已停止开发任务",
@@ -469,6 +510,8 @@ class Dispatcher:
                             development=deepcopy(run["workflow"]["development"]))
             if run.get("knowledge_snapshot"):
                 snapshot["knowledge_snapshot"] = deepcopy(run["knowledge_snapshot"])
+            if retry := step.get("resume_precheck"):
+                snapshot["precheck_feedback"] = deepcopy(retry["feedback"])
             if repair := _active_repair(run["workflow"]):
                 repair["status"] = "developing"
                 if not step.get("publication"):
@@ -512,7 +555,8 @@ class Dispatcher:
             if (repair := _active_repair(run["workflow"])) and not _repair_authorized(db, state, run, repair):
                 return False
             step = self._job_step(run, job)
-            if step.get("resume_model_checkpoint") and not checkpoint_authorized(db, state, run, step):
+            if (not _precheck_authorized(db, state, run, step)
+                    or step.get("resume_model_checkpoint") and not checkpoint_authorized(db, state, run, step)):
                 return False
             step["lease"]["until"] = time() + LEASE_SECONDS
             self.store.save(db, job.workspace, state)
@@ -520,6 +564,8 @@ class Dispatcher:
 
     def _model_authority(self, db, state, run):
         step = next(row for row in run["workflow"]["stages"] if row["id"] == "development")
+        if not _precheck_authorized(db, state, run, step):
+            raise PlatformError("预检重试的发起人授权已变化，已停止开发任务", 403)
         if step.get("resume_model_checkpoint") and not checkpoint_authorized(db, state, run, step):
             raise PlatformError("模型接棒的原授权已变化，已停止开发任务", 403)
         repair = _active_repair(run["workflow"])
@@ -628,7 +674,11 @@ class Dispatcher:
             return True
 
     def _finish_development(self, db, state, run, step, receipt, error, employee, lease):
+        step.pop("resume_precheck", None)
+        step.pop("precheck_failure", None)
         if receipt:
+            if feedback := receipt.pop("precheck_failure", None):
+                step["precheck_failure"] = feedback
             step["receipt"] = receipt
             delivery_trace.models(state, run, employee, receipt)
         results = receipt.get("repositories", [receipt]) if receipt else []

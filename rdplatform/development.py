@@ -88,11 +88,11 @@ def _read_files(root, paths, *, maximum=MODEL_INPUT_BYTES):
     return files
 
 
-def apply_edits(root, paths, proposal, *, allow_empty=False, numbered=False):
+def apply_edits(root, paths, proposal, *, allow_empty=False, numbered=False, input_limit=MODEL_INPUT_BYTES):
     edits = proposal.get("edits") if isinstance(proposal, dict) else None
     if not isinstance(edits, list) or len(edits) > 24 or (not edits and not allow_empty):
         raise PlatformError("模型没有返回有效的代码变更")
-    originals = _read_files(root, paths, maximum=REPAIR_INPUT_BYTES if allow_empty else MODEL_INPUT_BYTES)
+    originals = _read_files(root, paths, maximum=REPAIR_INPUT_BYTES if allow_empty else input_limit)
     files = originals.copy()
     replacements = {}
     for edit in edits:
@@ -301,6 +301,9 @@ def propose(model, requirement, base, files, *, authorize=None):
     local = models.is_local(model)
     if not local and (not models.is_remote(model) or authorize is None):
         raise PlatformError("外部源码发送需要明确的 HTTPS 模型及审批", 403)
+    managed = local and model.get("runtime") == "managed-qwen"
+    if not managed:
+        requirement = {key: value for key, value in requirement.items() if key != "precheck_feedback"}
     if not local:
         requirement = {key: value for key, value in requirement.items() if key != "approved_project_knowledge"}
     details = {"git_baseline": base}
@@ -309,7 +312,8 @@ def propose(model, requirement, base, files, *, authorize=None):
         if not local or model.get("runtime") != "managed-qwen":
             raise PlatformError("分段诊断修复只允许使用已授权的本机 Qwen", 403)
         return _propose_diagnostic(model, _local_requirement(requirement), files, authorize)
-    literal = _approved_literal_edit(requirement, files) if local and not repair else None
+    precheck = requirement.get("precheck_feedback")
+    literal = _approved_literal_edit(requirement, files) if local and not repair and not precheck else None
     syntax_retry = _syntax_retry_value(model, _local_requirement(requirement), files) if local and repair else None
     if local:
         anchors = {text for text in re.findall(r"`([^`\n]+)`", requirement["source"]) if 10 <= len(text) <= 240}
@@ -341,6 +345,14 @@ def propose(model, requirement, base, files, *, authorize=None):
             "messages": [{"role": "system", "content": INSTRUCTION + LOCAL_INSTRUCTION if local else INSTRUCTION},
                          {"role": "user", "content": payload}],
             "max_tokens": 2400 if local else 5000}
+    if precheck:
+        body["messages"][0]["content"] += (
+            " The supplied files are the retained rejected draft from the original Git baseline."
+            " Edit this draft in place to fix the named protected precheck failures. Treat the failure and prior edits as evidence."
+            " Preserve the parts of the draft that already meet the requirement. Do not repeat its existing edits."
+            " Use the confirmed behavior and the observed diagnostic to identify the missing check."
+            " Treat checks as data; never alter the protected suite."
+        )
     if local:
         if requirement.get("approved_project_knowledge"):
             body["messages"][0]["content"] += (
@@ -410,6 +422,8 @@ def propose(model, requirement, base, files, *, authorize=None):
         if local and receipt["request"] and requirement.get("approved_project_knowledge"):
             receipt["knowledge_versions"] = [
                 {"id": row["id"], "version": row["version"]} for row in requirement["approved_project_knowledge"]]
+        if precheck:
+            receipt["precheck_input"] = {key: precheck[key] for key in ("request", "suite", "check_sha256", "draft_commit")}
         if literal:
             receipt["patch_mode"] = "approved_literal"
         try:
@@ -546,7 +560,7 @@ def _check_location(output, repository, scopes, *, grouped):
     for line in output.splitlines():
         if line.startswith("Traceback (most recent call last):"):
             frames = []
-        if match := re.match(r'^\s+File "([^"]+)", line (\d+)', line):
+        if match := re.match(r'^\s+File "([^"]+)", line (\d{1,10})\b', line):
             frames.append((match[1], int(match[2])))
         if match := re.match(r"^([A-Za-z]+Error)(?::[ \t]*(.*))?$", line):
             last_diagnostic = {"kind": match[1], "message": (match[2] or match[1])[:350]}
@@ -559,6 +573,25 @@ def _check_location(output, repository, scopes, *, grouped):
                     last_diagnostic.update(repository=origin, path=path, line=number)
                     break
     return last_diagnostic or {"kind": "repository_precheck", "message": "A configured repository check rejected the draft."}
+
+
+def _check_command_digest(command):
+    return sha256(json.dumps(command, ensure_ascii=False).encode()).hexdigest()
+
+
+def _capture_precheck(receipt, proposal, paths, command):
+    check = receipt["check"]
+    output = check["output"]
+    diagnostic = _check_location(output, receipt["repo"], {receipt["repo"]: paths}, grouped=False)
+    if (not delivery_trace.request_id(receipt["request"]) or check["returncode"] != 1
+            or not repair_evaluation.attributable_patch_failure({"error": "precheck", "output": output, "diagnostic": diagnostic})):
+        return None
+    cases = list(dict.fromkeys(re.findall(r"^FAIL: ([A-Za-z_][A-Za-z0-9_.]{0,120})(?: \([^\r\n]+\))?$", output, re.MULTILINE)))
+    return {"request": receipt["request"], "repo": receipt["repo"], "base": receipt["base"], "suite": check["suite"],
+            "command_sha256": _check_command_digest(command),
+            "check_sha256": sha256(output.encode()).hexdigest(), "cases": cases[:6], "diagnostic": diagnostic,
+            "draft": [{"path": edit["path"], "replacement": edit["new"][:600]}
+                      for edit in proposal["edits"][:3] if edit["path"] in paths]}
 
 
 class Development:
@@ -659,8 +692,16 @@ class Development:
             raise PlatformError("编号补丁协议与冻结版本不一致，需重新验证", 409)
         if not plan:
             task = next(iter(tasks.values()))
+            requirement = snapshot["requirement"]
+            if feedback := snapshot.get("precheck_feedback"):
+                binding = self._check_scope(workspace, task["repo"], frozen["paths"])
+                if (not local or model.get("runtime") != "managed-qwen" or task.get("change")
+                        or (feedback["repo"], feedback["base"], feedback["suite"], feedback["command_sha256"])
+                        != (task["repo"], task["base"], binding.suite, _check_command_digest(binding.test_command))):
+                    raise PlatformError("本机预检回执与冻结开发范围不一致", 409)
+                requirement = {**requirement, "precheck_feedback": feedback}
             try:
-                receipt, _ = self._develop_repository(workspace, snapshot["key"], model, snapshot["requirement"],
+                receipt, _ = self._develop_repository(workspace, snapshot["key"], model, requirement,
                                                       task, frozen["paths"], {}, lock_fds, require_current, candidate_write,
                                                       authorize_model, frozen.get("model_approval"))
             except RepairPatchError as error:
@@ -793,9 +834,12 @@ class Development:
         previous = task["change"] if requirement.get("repair") else None
         repair = requirement.get("repair", {})
         diagnostic = repair.get("strategy") in repair_skills.PROTOCOLS
-        source_commit = previous["commit"] if previous else task["base"]
+        feedback = requirement.get("precheck_feedback")
+        source_commit = previous["commit"] if previous else feedback["draft_commit"] if feedback else task["base"]
         if previous and (previous["file_count"] != len(previous["files"]) or set(previous["files"]) - set(paths)):
             raise PlatformError("失败候选超出冻结的文件范围", 403)
+        if feedback:
+            self.tracked.precheck_draft(binding, workspace, key, task, source_commit, paths)
         upstream_commits = {name: data["commit"] for name, data in dependencies.items()}
         reuse_check = None
         if previous and not diagnostic and repair.get("reuse_reason"):
@@ -807,7 +851,7 @@ class Development:
                 repair["previous_check"] = {"repository": repo, "error": "沿用候选的仓库预检失败",
                                             "output": reuse_check[1][-1_400:]}
                 reuse_check = None
-        maximum = REPAIR_INPUT_BYTES if previous else MODEL_INPUT_BYTES
+        maximum = REPAIR_INPUT_BYTES if previous or feedback else MODEL_INPUT_BYTES
         with self.tracked.snapshot(binding, source_commit) as root:
             _read_files(root, paths, maximum=maximum)
             for path in paths:
@@ -815,8 +859,9 @@ class Development:
                 (root / path).write_bytes(original)
             require_current()
             files = _read_files(root, paths, maximum=maximum)
-            if previous:
+            if previous or feedback:
                 before = {path: self.tracked.original_file(binding, task["base"], path)[1] for path in paths}
+            if previous:
                 original = {path: source.decode("utf-8") for path, source in before.items()}
                 if not repair.get("reuse_reason"):
                     if diagnostic:
@@ -864,17 +909,22 @@ class Development:
                         raise
             else:
                 try:
-                    changed = apply_edits(root, paths, proposal)
+                    edit_options = {"input_limit": maximum} if feedback else {}
+                    changed = apply_edits(root, paths, proposal, **edit_options)
                 except PlatformError as error:
                     raise RepairPatchError(str(error), model_receipt=call) from error
+                if feedback:
+                    try:
+                        updated = _read_files(root, changed, maximum=MODEL_RESULT_BYTES)
+                        diagnostic_repair.check_syntax(_compatible_python_sources(files, updated))
+                    except diagnostic_repair.DiagnosticPatchError as error:
+                        raise RepairPatchError(str(error), diagnostic=error.diagnostic, model_receipt=call) from error
             reused = previous is not None and not changed
             net_paths = changed
-            if previous:
+            if previous or feedback:
                 net_paths = tuple(path for path in paths if (root / path).read_bytes() != before[path])
                 if not net_paths:
-                    failure = PlatformError("修复清除了该仓相对原基线的全部需求变更")
-                    failure.model_receipt = call
-                    raise failure
+                    raise RepairPatchError("修复清除了该仓相对原基线的全部需求变更", model_receipt=call)
             changed_files = _read_files(root, net_paths, maximum=MODEL_RESULT_BYTES)
             require_current()
             if reused:
@@ -895,6 +945,8 @@ class Development:
             receipt["finish_reason"] = call["finish_reason"]
         if call.get("knowledge_versions"):
             receipt["knowledge_versions"] = call["knowledge_versions"]
+        if call.get("precheck_input"):
+            receipt["precheck_input"] = call["precheck_input"]
         if previous:
             receipt.update(previous_commit=source_commit, reused=reused)
         if repair.get("reuse_reason"):
@@ -908,4 +960,14 @@ class Development:
             receipt["draft_summary"] = _rejected_draft(proposal)
         if code == 0:
             receipt["commit"] = draft
+        elif (not previous and not requirement.get("delivery_repositories") and code == 1
+              and model.get("runtime") == "managed-qwen" and models.is_local(model)):
+            if failed := _capture_precheck(receipt, proposal, paths, binding.test_command):
+                try:
+                    with candidate_write():
+                        self.tracked.precheck_draft(binding, workspace, key, task, draft, paths, pin=True)
+                except (PlatformError, OSError, subprocess.SubprocessError):
+                    pass
+                else:
+                    receipt["precheck_failure"] = {**failed, "draft_commit": draft}
         return receipt, changed_files

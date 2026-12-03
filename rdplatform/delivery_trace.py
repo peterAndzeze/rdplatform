@@ -114,6 +114,8 @@ def _model(state, run, actor, model, repo, request, outcome, receipt):
         data["patch_mode"] = "approved_literal"
     if receipt.get("knowledge_versions"):
         data["knowledge_versions"] = receipt["knowledge_versions"]
+    if receipt.get("precheck_input"):
+        data["precheck_input"] = receipt["precheck_input"]
     fresh = identifier not in evidence(state, run)
     event = _record(state, run, actor, "model", data, identifier=identifier)
     if fresh and isinstance(receipt.get("check"), dict) and not receipt.get("rejected"):

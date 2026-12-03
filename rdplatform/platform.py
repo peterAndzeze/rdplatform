@@ -553,7 +553,14 @@ class Platform:
                             current = flow.get("development")
                             if stage and stage["id"] == "development" and current:
                                 model_approvals.require(db, state, run, current, self.models)
-                        result = workflow.retry(run, state, actor, options)
+                        use_feedback = payload.get("use_precheck_feedback", False)
+                        authority = None
+                        if use_feedback is True:
+                            project, repos = access.project_for_run(state, run), access.repositories(run)
+                            access.require(state, actor, project, repos=repos, write_repos=repos, environment="test")
+                            authority = access.subject(db, state, actor, project)
+                        result = workflow.retry(run, state, actor, options, use_precheck_feedback=use_feedback,
+                                                precheck_request=payload.get("precheck_request"), precheck_authority=authority)
                 elif action == "configure_employees":
                     result = workflow.configure_employees(state, actor)
                 elif action == "deploy_test":
