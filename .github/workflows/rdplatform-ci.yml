@@ -1,0 +1,24 @@
+name: RD Platform hosted CI acceptance
+'on':
+  push:
+    branches:
+      - 'ai-rd-ci/**'
+permissions:
+  contents: read
+jobs:
+  fixed-git:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Fetch and test the fixed SHA-256 commit
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git fetch --no-tags --depth=1 https://github.com/peterAndzeze/rdplatform.git "$GITHUB_REF"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B -m unittest discover
+      - name: Exercise the single controlled rerun of the delivery
+        if: startsWith(github.ref_name, 'ai-rd-ci/hosted-acceptance/') && github.run_attempt == 1
+        shell: bash
+        run: exit 1
