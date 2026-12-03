@@ -18,6 +18,8 @@ RESOLVE = "resolve_delivery_improvement"
 ROUTE = "route_delivery_improvement"
 RECORD_CONVERSATION_OUTCOME = "record_conversation_outcome"
 TEMPLATE_FOLLOWUP_FAILURE = "template_followup_failure"
+MODEL_PRECHECK = "local_model_precheck"
+PRECHECK_INPUT_FIELDS = ("request", "suite", "check_sha256", "draft_commit")
 ACTIONS = {RESOLVE, ROUTE, RECORD_CONVERSATION_OUTCOME}
 CI_ATTEMPT_KEY = ("repo", "group", "workflow_id", "id", "run_attempt")
 CI_ATTEMPT_FIELDS = (*CI_ATTEMPT_KEY, "pull", "head", "branch", "conclusion")
@@ -337,22 +339,50 @@ def finish_contract_repair(state, run, trace):
 def note_model_precheck(state, run, event, receipt):
     repo, base = event["repo"], receipt.get("base")
     returncode, suite = receipt["check"].get("returncode"), receipt["check"].get("suite")
-    if type(returncode) is not int or not isinstance(base, str) or not GIT_OBJECT_ID.fullmatch(base):
+    if type(returncode) is not int or returncode == 0 or not isinstance(base, str) or not GIT_OBJECT_ID.fullmatch(base):
         return
     if not any(task["repo"] == repo and task["base"] == base for task in run.get("tasks", ())):
         return
-    source = "local_model_precheck"
-    if returncode:
-        _insert(state, run, source, event["id"], "diagnosis", repo,
-                {"trace": event["id"], "repo": repo, "base": base, "request": event["request"], "suite": suite})
+    evidence = {"trace": event["id"], "repo": repo, "base": base, "request": event["request"], "suite": suite}
+    pinned = receipt.get("precheck_failure")
+    if (pinned and all(pinned.get(key) == evidence[key] for key in ("repo", "base", "request", "suite"))):
+        evidence.update({key: pinned[key] for key in ("check_sha256", "draft_commit")})
+    _insert(state, run, MODEL_PRECHECK, event["id"], "diagnosis", repo, evidence)
+
+
+def bind_model_precheck_recovery(state, run, feedback, receipt):
+    """Link a registered retry to the exact failed event accepted by the dispatcher."""
+    proof = {key: feedback[key] for key in PRECHECK_INPUT_FIELDS}
+    if (receipt.get("precheck_input") != proof or not receipt.get("request")
+            or receipt["request"] == proof["request"] or receipt["check"].get("suite") != proof["suite"]
+            or any(receipt[key] != feedback[key] for key in ("repo", "base"))):
+        return None
+    anchor = {**proof, "repo": feedback["repo"], "base": feedback["base"]}
+    board = _board(state, run)
+    matches = [event["id"] for event in (board or {}).get("events", {}).values()
+               if event["source"] == MODEL_PRECHECK and event["active"] and event["state"] == "open"
+               and all(event["evidence"].get(key) == value for key, value in anchor.items())]
+    if len(matches) == 1:
+        return {"event": matches[0], "commit": receipt["commit"], "request": receipt["request"]}
+
+
+def finish_model_precheck(state, run, trace, results, recovery):
+    if trace["stage"] != "test" or trace["passed"] is not True or len(run["tasks"]) != 1 or len(results) != 1:
         return
     board = _board(state, run)
-    if board:
-        for failed in board["events"].values():
-            entry = failed["evidence"]
-            if (failed["source"] == source and failed["state"] == "open"
-                    and (entry["repo"], entry["base"], entry["suite"]) == (repo, base, suite)):
-                _resolve_event(board, failed, {"trace": event["id"], "request": event["request"]})
+    event = board["events"].get(recovery["event"]) if board else None
+    if not event or event["source"] != MODEL_PRECHECK or not event["active"] or event["state"] != "open":
+        return
+    task, result = run["tasks"][0], results[0]
+    change, evidence = task.get("change") or {}, event["evidence"]
+    repo, commit = task["repo"], recovery["commit"]
+    if (not change.get("candidate_ref") or change.get("commit") != commit or trace["commits"] != {repo: commit}
+            or (evidence["repo"], evidence["base"]) != (repo, task["base"])
+            or (result.get("repo"), result.get("commit"), result.get("input"), result.get("suite"))
+            != (repo, commit, "git_archive", evidence["suite"])
+            or result.get("passed") is not True or type(result.get("returncode")) is not int or result["returncode"] != 0):
+        return
+    _resolve_event(board, event, {"trace": trace["id"], "request": recovery["request"], "commits": trace["commits"]})
 
 
 def _resolve_event(board, event, evidence):

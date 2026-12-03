@@ -175,7 +175,7 @@ def public(workflow):
         for step in stages:
             row = {key: value for key, value in step.items()
                    if key not in {"lease", "publication", "model_checkpoint", "resume_model_checkpoint",
-                                  "precheck_failure", "resume_precheck"}}
+                                  "precheck_failure", "resume_precheck", "precheck_recovery"}}
             if _precheck_retry_available(workflow, step):
                 row["precheck_retry_available"] = True
                 row["precheck_retry_request"] = step["precheck_failure"]["request"]
@@ -674,19 +674,24 @@ class Dispatcher:
             return True
 
     def _finish_development(self, db, state, run, step, receipt, error, employee, lease):
-        step.pop("resume_precheck", None)
+        retry = step.pop("resume_precheck", None)
         step.pop("precheck_failure", None)
+        step.pop("precheck_recovery", None)
         if receipt:
+            delivery_trace.models(state, run, employee, receipt)
             if feedback := receipt.pop("precheck_failure", None):
                 step["precheck_failure"] = feedback
             step["receipt"] = receipt
-            delivery_trace.models(state, run, employee, receipt)
         results = receipt.get("repositories", [receipt]) if receipt else []
         repair = _active_repair(run["workflow"])
         passed = (not (receipt or {}).get("error") and len(results) == len(run["tasks"])
                   and all(result.get("commit") for result in results))
         if passed:
             self.tracked.record_candidates(state, run, results)
+            if retry and len(results) == 1:
+                recovery = improvement_events.bind_model_precheck_recovery(state, run, retry["feedback"], results[0])
+                if recovery:
+                    step["precheck_recovery"] = recovery
             step.pop("publication", None)
             step.pop("model_checkpoint", None)
             step.pop("resume_model_checkpoint", None)
@@ -782,6 +787,9 @@ class Dispatcher:
             detail = "各仓预设测试及跨仓联调通过" if integration else "固定提交的仓库预设测试通过"
             self._complete(state, run, step, detail)
             run["workflow"]["status"] = "completed"
+            development = next(row for row in run["workflow"]["stages"] if row["id"] == "development")
+            if recovery := development.get("precheck_recovery"):
+                improvement_events.finish_model_precheck(state, run, trace, receipts, recovery)
             if repair := _active_repair(run["workflow"]):
                 repair.update(status="passed", completed_at=now())
                 improvement_events.finish_contract_repair(state, run, trace)

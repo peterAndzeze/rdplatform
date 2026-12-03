@@ -419,6 +419,114 @@ class DevelopmentWorkflowTests(unittest.TestCase):
         self.assertEqual(board["counts"]["pending"], 1)
         self.assertEqual(board["candidates"][0]["reference"]["id"], event["id"])
 
+    @contextmanager
+    def precheck_workflow(self, outputs, *, fail_independent_test=False, mismatched_input=False):
+        self.model.update(runtime="managed-qwen", runtime_dir="/private/tmp/fixture-qwen")
+        proposals = iter(enumerate(outputs, 1))
+        checks_on_new = 0
+
+        def propose_retry(_model, requirement, _base, files):
+            number, output = next(proposals)
+            receipt = {"request": f"precheck-{number}"}
+            if feedback := requirement.get("precheck_feedback"):
+                receipt["precheck_input"] = {key: feedback[key] for key in ("request", "suite", "check_sha256", "draft_commit")}
+                if mismatched_input:
+                    receipt["precheck_input"]["check_sha256"] = "f" * 64
+            return {"edits": [{"path": "app.py", "old": files["app.py"].rstrip(), "new": f"print({output!r})"}]}, receipt
+
+        def check_snapshot(_binding, target, _locks, **_options):
+            nonlocal checks_on_new
+            if (target / "app.py").read_text() != "print('new')\n":
+                return 1, "AssertionError: expected new\n", 1
+            checks_on_new += 1
+            if checks_on_new > 1 and fail_independent_test:
+                return 1, "AssertionError: independent check failed\n", 1
+            return 0, "OK\n", 1
+
+        with patch("rdplatform.development.isolation_available", return_value=True), \
+             patch.object(self.platform.development, "propose", side_effect=propose_retry), \
+             patch.object(self.platform.tracked, "check_snapshot", side_effect=check_snapshot):
+            self.action("start_workflow", run=self.run, development_model=self.model["id"], source_paths="app.py")
+            while self.platform.dispatch.tick():
+                pass
+            yield
+
+    def precheck_events(self):
+        run = self.platform.view(self.actor)["runs"][self.run]
+        return {event["evidence"]["request"]: event for child in run["improvement"]["children"]
+                for event in child["events"] if event["source"] == "local_model_precheck"}
+
+    def test_ordinary_successful_retry_does_not_close_previous_precheck_diagnosis(self):
+        with self.precheck_workflow(("bad", "new")):
+            self.action("retry_workflow", run=self.run)
+            while self.platform.dispatch.tick():
+                pass
+
+        self.assertEqual(self.platform.view(self.actor)["runs"][self.run]["status"], "tracked_verified")
+        self.assertEqual(self.precheck_events()["precheck-1"]["state"], "open")
+
+    def test_passing_retry_precheck_leaves_diagnosis_open_when_independent_test_fails(self):
+        with self.precheck_workflow(("bad", "new"), fail_independent_test=True):
+            self.action("retry_workflow", run=self.run, use_precheck_feedback=True, precheck_request="precheck-1")
+            while self.platform.dispatch.tick():
+                pass
+
+        run = self.platform.view(self.actor)["runs"][self.run]
+        self.assertEqual(run["workflow"]["stages"][1]["receipt"]["check"]["returncode"], 0)
+        self.assertEqual(run["validation"][0]["returncode"], 1)
+        self.assertEqual(self.precheck_events()["precheck-1"]["state"], "open")
+
+    def test_verified_retry_resolves_only_its_precheck_source_and_is_idempotent(self):
+        dispatch = self.platform.dispatch
+        with self.precheck_workflow(("first-failure", "second-failure", "new")):
+            self.action("retry_workflow", run=self.run)
+            while dispatch.tick():
+                pass
+            self.action("retry_workflow", run=self.run, use_precheck_feedback=True, precheck_request="precheck-2")
+            self.assertTrue(dispatch.tick())
+            self.assertEqual({key: row["state"] for key, row in self.precheck_events().items()},
+                             {"precheck-1": "open", "precheck-2": "open"})
+            self.assertTrue(dispatch.tick())  # Review of the registered candidate.
+            changed, job = dispatch.advance()
+            self.assertTrue(changed)
+            self.assertEqual(job.stage, "test")
+            result = dispatch._execute_job(job, ())
+            self.assertTrue(dispatch.finish(job, result))
+            events = self.precheck_events()
+            self.assertFalse(dispatch.finish(job, result))
+            self.assertEqual(self.precheck_events(), events)
+
+        self.assertEqual(events["precheck-1"]["state"], "open")
+        recovered = events["precheck-2"]
+        self.assertEqual(recovered["state"], "done")
+        run = self.platform.view(self.actor)["runs"][self.run]
+        trace = next(row for row in run["trace"]["events"] if row.get("stage") == "test" and row.get("passed") is True)
+        self.assertEqual(recovered["resolved_by"]["trace"], trace["id"])
+        self.assertEqual(recovered["resolved_by"]["commits"], {"local": run["tasks"][0]["change"]["commit"]})
+
+    def test_authenticated_retry_with_mismatched_source_proof_cannot_close_diagnosis(self):
+        with self.precheck_workflow(("bad", "new"), mismatched_input=True):
+            self.action("retry_workflow", run=self.run, use_precheck_feedback=True, precheck_request="precheck-1")
+            while self.platform.dispatch.tick():
+                pass
+
+        self.assertEqual(self.platform.view(self.actor)["runs"][self.run]["status"], "tracked_verified")
+        self.assertEqual(self.precheck_events()["precheck-1"]["state"], "open")
+
+    def test_acceptance_for_a_different_sha_leaves_original_precheck_open(self):
+        dispatch = self.platform.dispatch
+        with self.precheck_workflow(("bad", "new")):
+            self.action("retry_workflow", run=self.run, use_precheck_feedback=True, precheck_request="precheck-1")
+            self.assertTrue(dispatch.tick())
+            self.assertTrue(dispatch.tick())
+            _, job = dispatch.advance()
+            result = dispatch._execute_job(job, ())
+            self.assertNotEqual(result[0]["commit"], self.base)
+            result[0]["commit"] = self.base
+            self.assertTrue(dispatch.finish(job, result))
+
+        self.assertEqual(self.precheck_events()["precheck-1"]["state"], "open")
+
     def test_managed_retry_uses_its_previous_precheck_and_original_baseline(self):
         import sys
 
