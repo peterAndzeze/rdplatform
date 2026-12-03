@@ -14,6 +14,7 @@ from hashlib import sha256
 from io import StringIO
 from os.path import commonprefix
 from pathlib import Path
+from types import MappingProxyType
 
 from .checks import isolation_available
 from .coordination import repository_plan
@@ -43,6 +44,7 @@ LOCAL_INSTRUCTION = (
     "Local source excerpts may contain omission markers. Never copy a marker into an edit."
 )
 HANDOFF_INPUT_BYTES = 24_000
+BASELINE_PRECHECK_SHA256 = sha256(Path(__file__).read_bytes()).hexdigest()
 
 
 def source_paths(value):
@@ -58,6 +60,7 @@ MODEL_INPUT_BYTES = 96_000
 MODEL_RESULT_BYTES = 128_000
 REPAIR_INPUT_BYTES = MODEL_INPUT_BYTES + MODEL_RESULT_BYTES
 REPAIR_EXECUTION_POLICY = "syntax-checked-v1"
+PRECHECK_MAX_OUTPUT_TOKENS = 1100
 
 
 class RepairPatchError(PlatformError):
@@ -594,12 +597,55 @@ def _capture_precheck(receipt, proposal, paths, command):
                       for edit in proposal["edits"][:3] if edit["path"] in paths]}
 
 
+def preview_precheck_patch(tracked, binding, workspace, key, task, draft, paths, proposal, lock_fds,
+                           require_current, candidate_write):
+    """Check a provisional patch against the same fixed Git and protected recipe as delivery."""
+    require_current()
+    base = task["base"]
+    with tracked.snapshot(binding, draft) as root:
+        _read_files(root, paths, maximum=REPAIR_INPUT_BYTES)
+        originals = {}
+        for path in paths:
+            _, exact = tracked.original_file(binding, draft, path, maximum=REPAIR_INPUT_BYTES)
+            _, originals[path] = tracked.original_file(binding, base, path, maximum=MODEL_INPUT_BYTES)
+            (root / path).write_bytes(exact)
+        apply_edits(root, paths, proposal, input_limit=REPAIR_INPUT_BYTES)
+        changed = [path for path in paths if (root / path).read_bytes() != originals[path]]
+        if not changed:
+            raise RepairPatchError("预检补丁相对原基线没有变更")
+        with candidate_write():
+            commit = tracked.commit_candidate(binding, base, root, changed, key)
+    require_current()
+    code, output, elapsed = tracked.check_candidate(workspace, task["repo"], commit, {}, lock_fds)
+    require_current()
+    return commit, {"suite": binding.suite, "returncode": code, "output": output, "elapsed_ms": elapsed}
+
+
 class Development:
-    def __init__(self, tracked, models, proposal=propose, *, precheck_proposal=None):
+    def __init__(self, tracked, models, proposal=propose, *, precheck_proposal=None, precheck_strategies=None):
         self.tracked = tracked
         self.models = models
         self.propose = proposal
         self.precheck_proposal = precheck_proposal
+        self.precheck_strategies = dict(precheck_strategies or {})
+        manifest = {"baseline": BASELINE_PRECHECK_SHA256}
+        for strategy, (digest, adapter) in self.precheck_strategies.items():
+            if (not isinstance(strategy, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", strategy)
+                    or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest) or not callable(adapter)):
+                raise ValueError("invalid precheck repair runtime artifact")
+            manifest[strategy] = digest
+        self.precheck_strategies = MappingProxyType(self.precheck_strategies)
+        self.precheck_manifest = MappingProxyType(manifest)
+
+    def precheck_adapter(self, skill):
+        if skill is None:
+            return self.precheck_proposal
+        strategy = skill["strategy"]
+        digest = self.precheck_manifest.get(strategy)
+        if not digest or skill["protocol_sha256"] != digest:
+            raise PlatformError("预检修复的运行制品与冻结版本不一致", 409)
+        entry = self.precheck_strategies.get(strategy)
+        return entry[1] if entry else None
 
     def configure(self, workspace, run, payload, *, preview=False):
         identifier = payload.get("development_model")
@@ -694,6 +740,7 @@ class Development:
         if not plan:
             task = next(iter(tasks.values()))
             requirement = snapshot["requirement"]
+            skill = snapshot.get("precheck_skill")
             if feedback := snapshot.get("precheck_feedback"):
                 binding = self._check_scope(workspace, task["repo"], frozen["paths"])
                 if (not local or model.get("runtime") != "managed-qwen" or task.get("change")
@@ -704,10 +751,12 @@ class Development:
             try:
                 receipt, _ = self._develop_repository(workspace, snapshot["key"], model, requirement,
                                                       task, frozen["paths"], {}, lock_fds, require_current, candidate_write,
-                                                      authorize_model, frozen.get("model_approval"))
+                                                      authorize_model, frozen.get("model_approval"), precheck_skill=skill)
             except RepairPatchError as error:
-                return {"repositories": [], "error": str(error),
-                        "model_receipt": {**(error.model_receipt or {}), "repo": task["repo"]}}
+                receipt = {"repositories": [], "error": str(error),
+                           "model_receipt": {**(error.model_receipt or {}), "repo": task["repo"]}}
+            if skill:
+                receipt["precheck_skill"] = skill
             return receipt
 
         checked = []
@@ -826,7 +875,7 @@ class Development:
             raise RepairPatchError(str(error), diagnostic=error.diagnostic, model_receipt=error.model_receipt) from error
 
     def _develop_repository(self, workspace, key, model, requirement, task, paths, dependencies, lock_fds,
-                            require_current, candidate_write, authorize_model, approval):
+                            require_current, candidate_write, authorize_model, approval, *, precheck_skill=None):
         require_current()
         repo = task["repo"]
         binding = self._check_scope(workspace, repo, paths)
@@ -836,6 +885,7 @@ class Development:
         repair = requirement.get("repair", {})
         diagnostic = repair.get("strategy") in repair_skills.PROTOCOLS
         feedback = requirement.get("precheck_feedback")
+        precheck_adapter = self.precheck_adapter(precheck_skill) if feedback else None
         source_commit = previous["commit"] if previous else feedback["draft_commit"] if feedback else task["base"]
         if previous and (previous["file_count"] != len(previous["files"]) or set(previous["files"]) - set(paths)):
             raise PlatformError("失败候选超出冻结的文件范围", 403)
@@ -874,8 +924,16 @@ class Development:
             elif previous and not diagnostic and models.is_local(model):
                 proposal, call = self._local_repair_proposal(model, requirement, task["base"], files, original,
                                                              require_current, candidate_write)
-            elif feedback and self.precheck_proposal is not None:
-                proposal, call = self.precheck_proposal(model, requirement, task["base"], files, authorize=candidate_write)
+            elif feedback and precheck_adapter is not None:
+                options = {"authorize": candidate_write}
+                if precheck_skill:
+                    def verify(proposed):
+                        _, result = preview_precheck_patch(self.tracked, binding, workspace, key, task, source_commit,
+                                                           paths, proposed, lock_fds, require_current, candidate_write)
+                        return result
+
+                    options.update(max_tokens=PRECHECK_MAX_OUTPUT_TOKENS, verify=verify)
+                proposal, call = precheck_adapter(model, requirement, task["base"], files, **options)
             elif models.is_local(model):
                 proposal, call = self.propose(model, requirement, task["base"], files)
             else:

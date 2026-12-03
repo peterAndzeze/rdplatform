@@ -320,6 +320,8 @@ def main():
         evolution_worker.start()
         repair_worker = threading.Thread(target=platform.repair_exploration.serve, args=(stopped,), daemon=True)
         repair_worker.start()
+        precheck_worker = threading.Thread(target=platform.precheck_exploration.serve, args=(stopped,), daemon=True)
+        precheck_worker.start()
         review_worker = threading.Thread(target=platform.pr_review_automation.serve, args=(stopped,), daemon=True)
         review_worker.start()
         print(f"Local: http://127.0.0.1:{server.server_port}/", flush=True)
@@ -334,6 +336,7 @@ def main():
             preproduction_worker.join(timeout=1)
             evolution_worker.join(timeout=1)
             repair_worker.join(timeout=1)
+            precheck_worker.join(timeout=1)
             review_worker.join(timeout=1)
 
 

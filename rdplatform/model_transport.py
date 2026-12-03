@@ -6,7 +6,8 @@ import os
 import re
 import socket
 import ssl
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from urllib.error import URLError
 from urllib.parse import urlsplit
 
@@ -17,6 +18,7 @@ _LOOPBACK_AUTHORITY = re.compile(r"(?:127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?")
 _HTTPS_AUTHORITY = re.compile(r"(?:[A-Za-z0-9.-]+|\[[A-Fa-f0-9:.]+\])(?::[0-9]{1,5})?")
 _HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 _BASE_PATH = re.compile(r"(?:/[A-Za-z0-9._~-]+)*/?")
+_CHAT_OBSERVER = ContextVar("model_chat_observer", default=None)
 
 
 def _endpoint(value, scheme):
@@ -84,9 +86,28 @@ class _ManagedConnection(http.client.HTTPConnection):
         self.sock = connection
 
 
+@contextmanager
+def observe_chat(observer, *, require_authorization=False):
+    """Observe and enforce experiment requests without changing other workers' transport."""
+    token = _CHAT_OBSERVER.set((observer, require_authorization))
+    try:
+        yield
+    finally:
+        _CHAT_OBSERVER.reset(token)
+
+
 def chat(model, payload, *, authorize=None, timeout=125):
     """Send the payload once. Authorize the body write before reading any response."""
-    return _request(model, payload, authorize=authorize, timeout=timeout, is_probe=False)
+    observation = _CHAT_OBSERVER.get()
+    if observation is None:
+        return _request(model, payload, authorize=authorize, timeout=timeout, is_probe=False)
+    observer, require_authorization = observation
+    if require_authorization and not callable(authorize):
+        raise ValueError("预检评测模型请求缺少发送授权检查")
+    observer(model, payload, None)
+    reply = _request(model, payload, authorize=authorize, timeout=timeout, is_probe=False)
+    observer(model, payload, reply)
+    return reply
 
 
 def probe(model, *, timeout=12):

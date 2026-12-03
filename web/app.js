@@ -1123,6 +1123,8 @@ function releaseSkillVersion(version, evaluation, project, activeVersion, open) 
 function selectedCapabilityProject(workspace) {
   const projects = Object.values(workspace.projects);
   return projects.find(({id}) => id === pathParts()[1]) ??
+    projects.find(({id}) => Object.keys(workspace.precheck_skills?.[id]?.versions ?? {}).length) ??
+    projects.find(({id}) => workspace.precheck_evaluations?.[id]) ??
     projects.find(({id}) => workspace.release_skills?.[id] || workspace.repair_skills?.[id]) ?? projects[0];
 }
 
@@ -1305,6 +1307,111 @@ function repairSkillCard(project) {
     "", "更新经审批后用于新的本机开发任务");
 }
 
+const precheckComparisonReasons = {
+  candidate_only_delivered: "仅候选完成固定交付",
+  fewer_verified_reworks: "候选在通过验收的同时减少返工",
+  neither_delivered: "两组均未完成固定交付",
+  incomplete_paired_requests: "两组模型回执不齐",
+  protected_delivery_unconfirmed: "固定提交验收未确认",
+  same_delivery_and_reworks: "两组均通过，返工次数相同",
+  control_only_delivered: "仅生效方案完成固定交付",
+  more_verified_reworks: "候选通过验收所需返工更多",
+};
+const precheckStrategies = {entrypoint: "按入口定位修复"};
+const precheckHistoryActions = {recorded: "登记待审批版本", approved: "批准并启用", rolled_back: "回退"};
+const precheckVersionLabel = (version) => version === "baseline" ? "基线" : version;
+
+function precheckSkillVersion(project, ledger, version, open) {
+  const {active, generation, versions} = ledger;
+  const {id, status, previous, available} = version;
+  const current = versions[active];
+  const fallback = versions[previous?.version];
+  const validGeneration = Number.isSafeInteger(generation) && generation >= 0;
+  const matches = (pin, row) => row?.available === true && pin.strategy === row.strategy
+    && pin.protocol_sha256 === row.protocol_sha256;
+  const currentBasis = previous && previous.version === active && previous.generation === generation
+    && (active === "baseline" || current?.status === "active" && matches(previous, current));
+  const canApprove = isOwner() && validGeneration && status === "review" && available === true && currentBasis;
+  const isActive = status === "active" && id === active;
+  const hasFallback = previous?.version === "baseline" || fallback?.status === "inactive" && matches(previous, fallback);
+  const canRollback = isOwner() && validGeneration && isActive && hasFallback;
+  const comparisons = (version.comparisons ?? []).map((row, index) => {
+    const reason = precheckComparisonReasons[row.reason] ?? repairComparisonVerdicts[row.verdict] ?? "结果未确认";
+    const run = data.runs?.[row.run];
+    return `<div class="rail-item"><p>${index === 0 ? "主评测" : "独立复测"} · ${esc(reason)}</p>
+      ${run ? `<a href="#delivery/${encodeURIComponent(row.run)}">查看交付 · ${esc(run.requirement ?? row.run)}</a>` : '<p class="micro">来源交付不可用</p>'}</div>`;
+  }).join("");
+  return `<details class="details"${open ? " open" : ""}>
+    <summary>${esc(id)} · ${esc(precheckStrategies[version.strategy] ?? version.strategy)} ·
+      ${esc(repairSkillStates[status] ?? status)}${version.created_at ? ` · ${esc(time(version.created_at))}` : ""}</summary>
+    <p class="micro">协议制品 SHA-256 · <span class="mono">${esc(version.protocol_sha256)}</span></p>
+    ${previous?.version ? `<p class="micro">上一版本 · ${esc(precheckVersionLabel(previous.version))}</p>` : ""}
+    ${available !== true ? '<p><span class="badge warning">当前协议制品不可用</span></p>' : ""}
+    ${status === "review" && !currentBasis ? '<p><span class="badge warning">审批依据已变化</span></p>' : ""}
+    ${isActive && !hasFallback ? '<p><span class="badge warning">上一版本制品不可用</span></p>' : ""}
+    ${comparisons}
+    ${canApprove || canRollback ? `<div class="rail-item actions">
+      ${btn("批准并启用预检 Skill", "approve_precheck_skill", {project, version: id, generation}, "primary small", canApprove)}
+      ${btn("回退预检 Skill", "rollback_precheck_skill", {project, version: id, generation}, "small", canRollback)}
+    </div>` : ""}
+  </details>`;
+}
+
+function precheckSkillCard(project) {
+  const ledger = data.precheck_skills?.[project];
+  const versions = Object.values(ledger?.versions ?? {})
+    .sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""));
+  if (!versions.length) return "";
+  const history = ledger.history ?? [];
+  return card("单仓预检修复 Skill", `<div class="rail-item actions"><p>生效版本 ·
+      <span class="mono">${esc(precheckVersionLabel(ledger.active))}</span> · 启用轮次 ${esc(ledger.generation)}</p></div>
+    ${versions.map((version, index) => precheckSkillVersion(project, ledger, version, index === 0)).join("")}
+    ${history.length ? `<details class="details"><summary>版本操作记录</summary>${[...history].reverse().map((row) =>
+      `<div class="rail-item"><p>${[precheckHistoryActions[row.action] ?? row.action, row.version, row.actor,
+        row.at && time(row.at)].filter(Boolean).map(esc).join(" · ")}</p></div>`).join("")}</details>` : ""}`);
+}
+
+function precheckEvaluationCard(project) {
+  const strategies = data.precheck_evaluation_options?.[project] ?? [];
+  const jobs = Object.values(data.precheck_evaluations?.[project]?.jobs ?? {}).reverse();
+  if (!strategies.length && !jobs.length) return "";
+  const runs = Object.values(data.runs).filter(run => data.requirements[run.requirement]?.project === project
+    && run.workflow?.stages.some(step => step.precheck_retry_available));
+  const hasIndependent = new Set(runs.map(run => run.requirement)).size >= 2;
+  const canQueue = isOwner() && strategies.length && hasIndependent && !jobs.some(job => ["queued", "running"].includes(job.status));
+  const runOptions = '<option value="">请选择</option>' + runs.map(run =>
+    `<option value="${esc(run.key)}">${esc(data.requirements[run.requirement]?.title ?? run.requirement)} · ${esc(run.requirement)} v${esc(run.version)}</option>`).join("");
+  const form = canQueue ? `<form class="form" data-form="action" data-verb="request_precheck_evaluation"
+      data-payload="${esc(JSON.stringify({project}))}">
+      <label>候选方案<select name="strategy" required>${strategies.map(strategy =>
+        `<option value="${esc(strategy)}">${esc(precheckStrategies[strategy] ?? strategy)}</option>`).join("")}</select></label>
+      <label>主评测失败交付<select name="primary" required>${runOptions}</select></label>
+      <label>独立需求失败交付<select name="independent" required>${runOptions}</select></label>
+      <button class="btn primary small" type="submit">安排预检对照</button></form>` : "";
+  const labels = {queued: "排队中", running: "评测中", completed: "评测完成", cancelled: "已取消", failed: "执行失败"};
+  const outcomes = {delivered: "固定提交通过", precheck_failed: "预检失败", model_rejected: "补丁被拒绝",
+    execution_unconfirmed: "执行未确认", preview_passed: "仅预检通过", no_precheck: "未取得预检回执"};
+  const history = jobs.map(job => {
+    const version = data.precheck_skills?.[project]?.versions[job.pending_version];
+    const canRetry = canQueue && strategies.includes(job.strategy) && ["failed", "cancelled"].includes(job.status)
+      && job.cases.every(row => runs.some(run => run.key === row.run));
+    return `<div class="rail-item"><div class="actions">${badge(labels[job.status])}
+      <strong>${esc(precheckStrategies[job.strategy] ?? job.strategy)}</strong></div>
+    ${job.cases.map(row => data.runs[row.run] ? `<p><a href="#delivery/${encodeURIComponent(row.run)}">${esc(row.requirement)} · v${esc(row.version)}</a></p>` : "").join("")}
+    ${job.detail ? `<p>${esc(job.detail)}</p>` : ""}
+    ${(job.results ?? []).map((result, index) => `<p>${index === 0 ? "主评测" : "独立复测"} ·
+      ${esc(precheckComparisonReasons[result.reason] ?? repairComparisonVerdicts[result.verdict])}</p>
+      ${table(["方案", "结果", "模型调用", "返工", "耗时（秒）"], Object.entries(result.arms).map(([name, arm]) => [
+        name === "control" ? "生效方案" : "候选", esc(outcomes[arm.outcome] ?? arm.outcome), esc(arm.calls), esc(arm.reworks),
+        arm.elapsed_ms != null ? esc((arm.elapsed_ms / 1000).toFixed(3)) : "—",
+      ]))}`).join("")}
+    ${version ? `<p>${esc(version.id)} · ${esc(repairSkillStates[version.status] ?? version.status)}</p>` : ""}
+    ${canRetry ? btn("重新评测", "request_precheck_evaluation", {project, strategy: job.strategy,
+      primary: job.cases[0].run, independent: job.cases[1].run, retry_of: job.id}, "small") : ""}</div>`;
+  }).join("");
+  return card("单仓预检对照", form + history + (!form && !history ? empty("需要同一项目的两条不同需求，且各自有固定的失败预检。") : ""));
+}
+
 function repairExplorationCard(project) {
   if (!project) return "";
   const ledger = data.repair_explorations?.[project];
@@ -1456,7 +1563,7 @@ function skill() {
 function capability() {
   const selected = selectedCapabilityProject(data);
   return heading("能力中心", entry("capability")[2], capabilityProjectSelector(selected)) +
-    `<div class="stack">${repairSkillCard(selected?.id)}${repairExplorationCard(selected?.id)}${releaseSkillCard(selected?.id)}
+    `<div class="stack">${precheckEvaluationCard(selected?.id)}${precheckSkillCard(selected?.id)}${repairSkillCard(selected?.id)}${repairExplorationCard(selected?.id)}${releaseSkillCard(selected?.id)}
     ${knowledgeEvolutionIndex(data, selected?.id, {esc, card})}
     ${prReviewPolicyCard(selected?.id, data, {esc, card, btn, isOwner: isOwner()})}
     ${conversationSourcesCard(selected?.id, data, {esc, card, btn})}
@@ -1712,6 +1819,9 @@ async function action(name, payload, button) {
     }
     data = await api("/api/workspace");
     if (name === "replay_release_skill") location.hash = "capability/" + encodeURIComponent(result.project);
+    if (["approve_precheck_skill", "rollback_precheck_skill"].includes(name)) {
+      location.hash = "capability/" + encodeURIComponent(payload.project);
+    }
     render();
     if (result?.access_token) showMaintenanceToken(result, {esc, btn});
     const success = {sync_git_repository: "已同步 Git 分支并固定提交",
@@ -1734,6 +1844,8 @@ async function action(name, payload, button) {
       request_model_approval: "外部模型审批申请已提交", approve_model_approval: "外部模型已批准",
       reject_model_approval: "外部模型申请已驳回", revoke_model_approval: "外部模型授权已撤销",
       approve_repair_skill: "联调修复 Skill 已启用", rollback_repair_skill: "联调修复 Skill 已回退",
+      approve_precheck_skill: "预检修复 Skill 已启用", rollback_precheck_skill: "预检修复 Skill 已回退",
+      request_precheck_evaluation: "单仓预检对照已排队",
       set_repair_exploration_policy: "自主评测策略已保存", request_known_skill_regression: "已知退化复测已入队"};
     const obsolete = name === "approve_test_approval" && result?.status === "obsolete";
     notify(name === "model_probe" ? `连接成功 · ${result.response}` :
@@ -1750,7 +1862,8 @@ async function action(name, payload, button) {
       return;
     }
     const refreshOnConflict = ["accept_handoff", "activate_release_skill", "rollback_release_skill",
-      "approve_repair_skill", "rollback_repair_skill",
+      "approve_repair_skill", "rollback_repair_skill", "approve_precheck_skill", "rollback_precheck_skill",
+      "request_precheck_evaluation",
       "template_override", "publish_template", "resolve_template", "set_template_reference",
       "request_test_approval", "approve_test_approval", "reject_test_approval",
       "request_model_approval", "approve_model_approval", "reject_model_approval", "revoke_model_approval",
@@ -2066,9 +2179,11 @@ function visibleWorkflowRuns(workspace) {
   if (currentPage() === "capability") {
     const project = selectedCapabilityProject(workspace);
     return [workspace.projects, project?.id, workspace.release_skills?.[project?.id], workspace.repair_skills?.[project?.id],
+      workspace.precheck_skills?.[project?.id],
+      workspace.precheck_evaluations?.[project?.id], workspace.precheck_evaluation_options?.[project?.id],
       workspace.repair_explorations?.[project?.id], workspace.pr_review_policies?.[project?.id], workspace.conversation_sources?.[project?.id],
       Object.values(workspace.runs).filter(run => workspace.requirements[run.requirement]?.project === project?.id)
-        .map(run => run.improvement),
+        .map(run => [run.improvement, run.workflow?.stages.map(step => step.precheck_retry_available)]),
       projectTemplate(templateProject, workspace)];
   }
   const page = currentPage();

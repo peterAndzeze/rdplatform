@@ -19,7 +19,7 @@ from .domain import (
 )
 from .git_workspace import GitWorkspace, segment
 from . import access, deployments, development, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
-from . import model_approvals, remote_git, remote_pr, repair_exploration, repair_skills
+from . import model_approvals, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
 from .store import Store
@@ -42,6 +42,8 @@ OWNER = {
     "set_template_reference", "set_test_approval_policy",
     "activate_release_skill", "rollback_release_skill", "set_release_skill_policy", "approve_repair_skill", "rollback_repair_skill",
     "set_repair_exploration_policy", "request_known_skill_regression",
+    "approve_precheck_skill", "rollback_precheck_skill",
+    precheck_exploration.REQUEST,
 } | model_approvals.OWNER_ACTIONS | delivery_knowledge.OWNER_ACTIONS | template_improvements.OWNER_ACTIONS | {
     pr_review_automation.SET_POLICY, conversation_events.SET_POLICY, conversation_events.SET_SEMANTIC_POLICY}
 DELIVERY = {
@@ -72,6 +74,8 @@ PROJECT_ACTIONS = {
     "set_test_approval_policy", "activate_release_skill", "rollback_release_skill", "set_release_skill_policy",
     pr_review_automation.SET_POLICY, conversation_events.SET_POLICY, conversation_events.SET_SEMANTIC_POLICY,
     "approve_repair_skill", "rollback_repair_skill", "set_repair_exploration_policy", "request_known_skill_regression",
+    "approve_precheck_skill", "rollback_precheck_skill",
+    precheck_exploration.REQUEST,
 }
 SAMPLE_EMPLOYEE_ACTIONS = {
     "run_model": ("业务系统开发", None, "read"),
@@ -166,7 +170,7 @@ def document_source(payload):
 
 class Platform:
     def __init__(self, data_dir, tracked_repos=None, development_proposal=development.propose,
-                 integration_bindings=None, *, precheck_proposal=None):
+                 integration_bindings=None, *, precheck_proposal=None, precheck_strategies=None):
         base = Path(data_dir).resolve()
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.store = Store(base / "platform.sqlite3")
@@ -192,7 +196,7 @@ class Platform:
                         template_improvements.reconcile(state, project)
                     self.store.save(db, workspace, state)
         self.development = development.Development(self.tracked, self.models, development_proposal,
-                                                   precheck_proposal=precheck_proposal)
+                                                   precheck_proposal=precheck_proposal, precheck_strategies=precheck_strategies)
         self.test_deployments = deployments.TestDeployments(
             self.store, self.tracked, base / "test-environments", deployments.configured_smoke(),
             on_healthy_change=promotions.expire_requests)
@@ -202,6 +206,7 @@ class Platform:
         self.dispatch = workflow.Dispatcher(self.store, self.tracked, self.development, self.test_deployments)
         self.release_evolution = release_skills.EvolutionWorker(self.store)
         self.repair_exploration = repair_exploration.Worker(self)
+        self.precheck_exploration = precheck_exploration.Worker(self)
         self.pr_review_automation = pr_review_automation.Worker(self)
 
     def view(self, actor):
@@ -325,6 +330,17 @@ class Platform:
                                           state, actor, key, repos=access.project_repositories(state["projects"][key]),
                                           environment="test",
                                       )}
+        workspace["precheck_skills"] = {
+            key: ledger for key in projects
+            if (ledger := precheck_skills.public(state, actor, key, self.development.precheck_manifest)) is not None
+        }
+        precheck_projects = [key for key, row in projects.items() if access.allowed(
+            state, actor, key, repos=access.project_repositories(state["projects"][key]), environment="test")]
+        workspace["precheck_evaluations"] = {key: precheck_exploration.public(state, actor, key) for key in precheck_projects
+                                             if key in state.get("precheck_evaluations", {})}
+        if owner:
+            workspace["precheck_evaluation_options"] = {key: strategies for key in precheck_projects
+                if (strategies := precheck_exploration.available(self, state, key))}
         workspace["repair_explorations"] = {
             key: repair_exploration.public(ledger)
             for key, ledger in state.get("repair_explorations", {}).items()
@@ -555,13 +571,16 @@ class Platform:
                             if stage and stage["id"] == "development" and current:
                                 model_approvals.require(db, state, run, current, self.models)
                         use_feedback = payload.get("use_precheck_feedback", False)
-                        authority = None
+                        authority = skill = None
                         if use_feedback is True:
                             project, repos = access.project_for_run(state, run), access.repositories(run)
                             access.require(state, actor, project, repos=repos, write_repos=repos, environment="test")
                             authority = access.subject(db, state, actor, project)
+                            if project in state.get("precheck_skills", {}) or self.development.precheck_strategies:
+                                skill = precheck_skills.snapshot(state, project, self.development.precheck_manifest)
                         result = workflow.retry(run, state, actor, options, use_precheck_feedback=use_feedback,
-                                                precheck_request=payload.get("precheck_request"), precheck_authority=authority)
+                                                precheck_request=payload.get("precheck_request"), precheck_authority=authority,
+                                                precheck_skill=skill)
                 elif action == "configure_employees":
                     result = workflow.configure_employees(state, actor)
                 elif action == "deploy_test":
@@ -587,6 +606,15 @@ class Platform:
                 elif action in {"approve_repair_skill", "rollback_repair_skill"}:
                     handler = repair_skills.approve if action == "approve_repair_skill" else repair_skills.rollback
                     result = handler(state, actor, payload)
+                elif action == "approve_precheck_skill":
+                    from . import precheck_experiment
+
+                    result = precheck_skills.approve(db, state, actor, payload, self.development.precheck_manifest,
+                        validate_source=lambda view, owner, source: precheck_experiment.check_source(self, view, owner, source))
+                elif action == "rollback_precheck_skill":
+                    result = precheck_skills.rollback(db, state, actor, payload, self.development.precheck_manifest)
+                elif action == precheck_exploration.REQUEST:
+                    result = precheck_exploration.request(self, db, state, actor, payload)
                 elif action == "set_repair_exploration_policy":
                     result = repair_exploration.set_policy(db, state, actor, payload)
                 elif action == "request_known_skill_regression":
