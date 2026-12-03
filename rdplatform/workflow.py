@@ -9,7 +9,7 @@ from threading import Event, Thread
 from time import time
 from uuid import uuid4
 
-from . import access, delivery_trace, handoff, improvement_events, model_approvals, remote_pr, repair_exploration, repair_skills, template_improvements, templates
+from . import access, delivery_trace, handoff, improvement_events, model_approvals, precheck_diagnostics, remote_pr, repair_exploration, repair_skills, template_improvements, templates
 from .development import model_descriptor
 from .domain import Actor, DEFAULT_EMPLOYEES, PlatformError, activity, now
 from .models import is_local
@@ -86,7 +86,10 @@ def retry(run, state, actor, development=None, *, checkpoint=None, use_precheck_
         feedback = step["precheck_failure"]
         if precheck_request != feedback["request"]:
             raise PlatformError("预检回执已更新，请核对当前失败后重新发起", 409)
-        step["resume_precheck"] = {"feedback": deepcopy(feedback), "authority": precheck_authority}
+        frozen = deepcopy(feedback)
+        if details := precheck_diagnostics.from_receipt(step.get("receipt"), feedback, workflow["development"]["paths"]):
+            frozen["case_details"] = details
+        step["resume_precheck"] = {"feedback": frozen, "authority": precheck_authority}
     else:
         step.pop("resume_precheck", None)
     if repairs := workflow.get("repairs"):

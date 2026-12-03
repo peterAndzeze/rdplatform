@@ -420,7 +420,8 @@ class DevelopmentWorkflowTests(unittest.TestCase):
         self.assertEqual(board["candidates"][0]["reference"]["id"], event["id"])
 
     @contextmanager
-    def precheck_workflow(self, outputs, *, fail_independent_test=False, mismatched_input=False):
+    def precheck_workflow(self, outputs, *, fail_independent_test=False, mismatched_input=False,
+                          failure_output="AssertionError: expected new\n", captured_feedback=None):
         self.model.update(runtime="managed-qwen", runtime_dir="/private/tmp/fixture-qwen")
         proposals = iter(enumerate(outputs, 1))
         checks_on_new = 0
@@ -429,6 +430,8 @@ class DevelopmentWorkflowTests(unittest.TestCase):
             number, output = next(proposals)
             receipt = {"request": f"precheck-{number}"}
             if feedback := requirement.get("precheck_feedback"):
+                if captured_feedback is not None:
+                    captured_feedback.append(feedback)
                 receipt["precheck_input"] = {key: feedback[key] for key in ("request", "suite", "check_sha256", "draft_commit")}
                 if mismatched_input:
                     receipt["precheck_input"]["check_sha256"] = "f" * 64
@@ -437,7 +440,7 @@ class DevelopmentWorkflowTests(unittest.TestCase):
         def check_snapshot(_binding, target, _locks, **_options):
             nonlocal checks_on_new
             if (target / "app.py").read_text() != "print('new')\n":
-                return 1, "AssertionError: expected new\n", 1
+                return 1, failure_output, 1
             checks_on_new += 1
             if checks_on_new > 1 and fail_independent_test:
                 return 1, "AssertionError: independent check failed\n", 1
@@ -455,6 +458,24 @@ class DevelopmentWorkflowTests(unittest.TestCase):
         run = self.platform.view(self.actor)["runs"][self.run]
         return {event["evidence"]["request"]: event for child in run["improvement"]["children"]
                 for event in child["events"] if event["source"] == "local_model_precheck"}
+
+    def test_retained_precheck_retry_carries_case_context_from_its_original_receipt(self):
+        output = ("FAIL: test_cli (LocalTests)\n"
+                  "AssertionError: 2 != 0 : usage: app.py [-h]\n"
+                  "app.py: error: expected a text input\nfull check data stays in its receipt\n")
+        captured = []
+        with self.precheck_workflow(("bad", "new"), failure_output=output, captured_feedback=captured):
+            self.action("retry_workflow", run=self.run, use_precheck_feedback=True, precheck_request="precheck-1")
+            while self.platform.dispatch.tick():
+                pass
+
+        feedback, = captured
+        self.assertEqual(feedback["case_details"], [{"case": "test_cli", "assertion": "2 != 0",
+                                                    "program_error": "expected a text input", "program": "app.py"}])
+        self.assertNotIn("full check data", str(feedback))
+        verified = self.platform.view(self.actor)["runs"][self.run]
+        self.assertEqual(verified["status"], "tracked_verified")
+        self.assertEqual(self.precheck_events()["precheck-1"]["state"], "done")
 
     def test_ordinary_successful_retry_does_not_close_previous_precheck_diagnosis(self):
         with self.precheck_workflow(("bad", "new")):
