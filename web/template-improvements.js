@@ -6,6 +6,38 @@ const title = (item, board) => `${board.nodes[item.node].label} · ${rowValue(bo
 const reworkNodes = new Set(["requirements_review", "integration_review"]);
 const checkStages = {review: "联调检查", test: "测试验收"};
 
+function fixedCheckEvidence(receipt, esc) {
+  return `${receipt.group ? `<p class="micro mono">提交组 ${esc(receipt.group)}</p>` : ""}
+    ${Object.entries(receipt.commits ?? {}).map(([repo, commit]) => `<p class="micro mono">${esc(repo)} · ${esc(commit)}</p>`).join("")}
+    ${Object.entries(receipt.suites ?? {}).map(([key, suite]) =>
+      `<p class="micro body-text">套件 · ${esc(key === "integration" ? "跨仓联调" : key.replace(/^repo:/, ""))} · ${esc(suite)}</p>`).join("")}`;
+}
+
+export function templateFollowupCheckEvidence(check, esc) {
+  const stage = checkStages[check.stage] ?? check.stage;
+  const references = [["检查回执", check.trace], ["交接包", check.handoff], ["冻结模板 SHA-256", check.template_sha256]];
+  return `<p class="micro">${esc(stage)}${check.round != null ? ` · 第 ${esc(check.round)} 轮` : ""}</p>
+    ${references.filter(([, value]) => value).map(([label, value]) =>
+      `<p class="micro mono">${label} ${esc(value)}</p>`).join("")}
+    ${fixedCheckEvidence(check, esc)}`;
+}
+
+function templateFollowup(followup, esc) {
+  if (!followup) return "";
+  const {frozen, accepted, checked, passed, failed, checks = []} = followup;
+  const latest = checks.map(check => `<details class="details">
+    <summary><span class="body-text">${esc(check.requirement)}</span> · v${esc(check.version)} ·
+      <span class="badge ${check.passed ? "success" : "danger"}">${check.passed ? "通过" : "失败"}</span></summary>
+    <p class="micro mono"><a href="#delivery/${esc(encodeURIComponent(check.run))}">交付 ${esc(check.run)}</a></p>
+    ${check.at ? `<p class="micro">检查时间 <time datetime="${esc(check.at)}">${esc(check.at)}</time></p>` : ""}
+    ${templateFollowupCheckEvidence(check, esc)}</details>`).join("");
+  return `<div class="rail-item"><h3>后续交付核对</h3>
+    <p class="micro">可见交付 · 已冻结 ${esc(frozen)} · 已接手 ${esc(accepted)} · 已检查 ${esc(checked)}</p>
+    <p class="micro">通过 ${esc(passed)} · 失败 ${esc(failed)} · 同一交付可计入通过和失败</p>
+    ${checks.length ? `<details class="details"><summary>最近 ${esc(checks.length)} 条检查回执</summary>${latest}</details>`
+      : '<p class="micro">暂无同套件检查回执。</p>'}</div>`;
+}
+
 export function conversationReworkEvidence(proof, esc, time = value => value) {
   if (!proof?.failed || !proof.passed) return "";
   const checks = [["失败回执", proof.failed], ["通过回执", proof.passed]];
@@ -16,10 +48,7 @@ export function conversationReworkEvidence(proof, esc, time = value => value) {
     <details class="details"><summary>查看固定提交与检查套件</summary>
       ${proof.intake ? `<p class="micro mono">会话证据 ${esc(proof.intake)}</p>` : ""}
       ${checks.map(([label, receipt]) => `<p class="micro">${label} · ${esc(checkStages[receipt.stage] ?? receipt.stage)}</p>
-        ${receipt.group ? `<p class="micro mono">提交组 ${esc(receipt.group)}</p>` : ""}
-        ${Object.entries(receipt.commits ?? {}).map(([repo, commit]) => `<p class="micro mono">${esc(repo)} · ${esc(commit)}</p>`).join("")}
-        ${Object.entries(receipt.suites ?? {}).map(([key, suite]) =>
-          `<p class="micro">套件 · ${esc(key === "integration" ? "跨仓联调" : key.replace(/^repo:/, ""))} · ${esc(suite)}</p>`).join("")}`).join("")}
+        ${fixedCheckEvidence(receipt, esc)}`).join("")}
     </details></div>`;
 }
 
@@ -68,6 +97,7 @@ export function templateImprovementCard(run, ui) {
       ${item.rollback ? `<p class="body-text">${esc(item.rollback.reason)}</p>` : ""}
       ${item.evaluations.length ? `<details class="details"><summary>独立核对记录</summary>
         ${item.evaluations.map(proof => comparison(proof, spec, esc)).join("")}</details>` : ""}
+      ${templateFollowup(item.followup, esc)}
       <div class="actions">${controls}</div></div></details>`;
   }).join("");
   return card("事件驱动模板改进", entries || empty("从已确认的流程事件提交候选。"));

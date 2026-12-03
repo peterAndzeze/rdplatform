@@ -266,6 +266,13 @@ class Platform:
                         repo["binding_status"] = "远程 Git 已绑定" if repo.get("git_source") else "本地 Git 已绑定"
                         if not project_item.get("onboarding"):
                             repo["baseline"] = "本地 Git 已绑定"
+        visible_followups = {}
+        for stored in state["runs"].values():
+            if not (stored.get("workflow") or {}).get("template"):
+                continue
+            project = access.project_for_run(state, stored)
+            if access.allowed(state, actor, project, repos=access.repositories(stored), environment="test"):
+                visible_followups.setdefault(project, []).append(stored)
         for key, stored in state["runs"].items():
             projected = access.visible_run(state, actor, stored)
             if projected is None:
@@ -288,7 +295,7 @@ class Platform:
                 run["trace"] = delivery_trace.public(state, stored)
                 run["friction"] = delivery_friction.public(state, stored)
                 run["knowledge_evolution"] = delivery_knowledge.public(state, stored)
-                if candidate := template_improvements.public(state, stored):
+                if candidate := template_improvements.public(state, stored, visible_followups=visible_followups.get(project, ())):
                     run["template_improvement"] = candidate
                 if improvement := improvement_events.public(state, stored):
                     run["improvement"] = improvement

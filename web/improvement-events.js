@@ -1,4 +1,4 @@
-import {conversationReworkEvidence} from "./template-improvements.js";
+import {conversationReworkEvidence, templateFollowupCheckEvidence} from "./template-improvements.js";
 
 const statuses = {open: "待处理", done: "已处理", withdrawn: "已撤销"};
 const sources = {
@@ -11,6 +11,7 @@ const sources = {
   reviewed_pr_comment: "已研判的 PR 评论",
   knowledge_source_recheck: "知识来源待复核",
   template_source_recheck: "模板改进待复核",
+  template_followup_failure: "模板生效后的同套件失败",
   workflow_run: "远程 CI 失败",
 };
 
@@ -41,6 +42,11 @@ function analysisDetails(analysis, esc) {
 
 function evidenceDetails(event, esc) {
   const ref = event.evidence;
+  if (event.source === "template_followup_failure") {
+    return `<p class="body-text">${esc(sources[event.source])}</p>
+      <p class="micro">模板变更 <span class="mono">${esc(ref.change)}</span> · 节点 <span class="mono">${esc(ref.node)}</span></p>
+      <details class="details"><summary>查看检查回执</summary>${templateFollowupCheckEvidence(ref, esc)}</details>`;
+  }
   const coordinates = [ref.repo, ref.stage, ref.suite, ref.pull ? `PR #${ref.pull}` : "",
     ref.comment ? `评论 #${ref.comment}` : "",
     ref.workflow_id ? `工作流 ${ref.workflow_id} · 执行 ${ref.id} · 第 ${ref.run_attempt} 次 · ${ref.conclusion}` : "",

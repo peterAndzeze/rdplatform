@@ -131,8 +131,10 @@ def check(state, run, actor, stage, passed, *, integration=None, repositories=()
     suites = {"repo:" + row["repo"]: row["suite"] for row in repositories if row.get("suite")}
     if proof.get("suite"):
         suites["integration"] = proof["suite"]
-    event = _record(state, run, actor, "check", {"stage": stage, "passed": passed,
-                                                 "group": proof.get("group"), "commits": commits, "suites": suites})
+    details = {"stage": stage, "passed": passed, "group": proof.get("group"), "commits": commits, "suites": suites}
+    if proof.get("script_sha256"):
+        details["integration_script_sha256"] = proof["script_sha256"]
+    event = _record(state, run, actor, "check", details)
     improvement_events.note_local_check(state, run, event, integration, repositories)
     return event
 

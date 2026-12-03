@@ -696,6 +696,7 @@ class Dispatcher:
 
     def _finish_review(self, db, state, run, step, receipt, error, employee):
         trace = delivery_trace.check(state, run, employee, "review", receipt["passed"] if receipt else None, integration=receipt)
+        template_improvements.observe_check(state, run, trace, integration=receipt)
         if receipt:
             step["receipt"] = receipt
             if run.get("commit_group"):
@@ -726,6 +727,7 @@ class Dispatcher:
         observed = passed if receipts and (not repo_passed or integration is not None or not run.get("commit_group")) else None
         trace = delivery_trace.check(state, run, employee, "test", observed,
                                      integration=integration, repositories=receipts or ())
+        template_improvements.observe_check(state, run, trace, integration=integration, repositories=receipts or ())
         if passed:
             detail = "各仓预设测试及跨仓联调通过" if integration else "固定提交的仓库预设测试通过"
             self._complete(state, run, step, detail)

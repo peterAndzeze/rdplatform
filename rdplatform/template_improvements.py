@@ -291,7 +291,110 @@ def reconcile(state, project):
             improvement_events._assign(board, recorded, "workflow", repo)
 
 
-def public(state, run):
+def _frozen_node(run, item):
+    if run["key"] == item["run"]:
+        return None
+    snapshot = (run.get("workflow") or {}).get("template") or {}
+    node = snapshot.get("nodes", {}).get(item["node"], {})
+    if node.get("improvement") == item["id"] and not node.get("suspended") and node.get("value") == item["value"]:
+        return snapshot
+
+
+def _accepted_handoff(run, item, snapshot, stages):
+    step = next((row for row in stages if row["id"] == STAGES[item["node"]]), None)
+    if not step or not step.get("accepted_at") or not (assignee := (step.get("assignee") or {}).get("id")):
+        return None
+    for package in run.get("handoffs", ()):
+        if (package["id"] != step.get("handoff") or package.get("accepted_actor") != assignee
+                or not package.get("accepted_at") or package["target_role"] != step["role"]
+                or package["next_step"] != item["value"]):
+            continue
+        frozen = package["snapshot"]
+        if (frozen.get("template") == snapshot and frozen["delivery"]["key"] == run["key"]
+                and (frozen["requirement"]["id"], frozen["requirement"]["number"]) == (run["requirement"], run["version"])):
+            return package["id"]
+    return None
+
+
+def _original_failures(state, item):
+    original = item["source"]["conversation"]
+    board = state.get("delivery_improvements", {}).get(item["run"])
+    if not board:
+        return {}
+    diagnoses = improvement_events._failure_diagnoses(board, original["failed"])
+    intake = board["events"].get(original.get("intake"), {}).get("evidence", {})
+    anchor = intake.get("diagnosis_anchor", intake.get("reference"))
+    if targeted := next((event for event in diagnoses if event["id"] == anchor), None):
+        diagnoses = [targeted]
+    suites = {}
+    for event in diagnoses:
+        repo = board["children"][event["child"]]["repo"]
+        suites["repo:" + repo if repo else "integration"] = event["evidence"]["suite"]
+    return suites
+
+
+def observe_check(state, run, trace, *, integration=None, repositories=()):
+    snapshot = run["workflow"].get("template") or {}
+    if not snapshot.get("sha256") or type(trace["passed"]) is not bool or not trace["commits"]:
+        return
+    receipts = {"repo:" + row["repo"]: row for row in repositories
+                if row.get("input") == "git_archive" and trace["commits"].get(row["repo"]) == row["commit"]}
+    if (integration and integration.get("script_sha256") and integration.get("group") == trace["group"]
+            and {row["repo"]: row["commit"] for row in integration["commits"]} == trace["commits"]):
+        receipts["integration"] = integration
+    for node in snapshot.get("nodes", {}).values():
+        item = _ledger(state, snapshot["project"]).get(node.get("improvement"))
+        if not item or not item.get("applied_revision") or item["source"]["kind"] != "conversation_rework":
+            continue
+        if not _frozen_node(run, item) or not (handoff := _accepted_handoff(run, item, snapshot, run["workflow"]["stages"])):
+            continue
+        original = item["source"]["conversation"]["failed"]
+        suites = original["suites"]
+        if (original["stage"] != trace["stage"] or original["commits"].keys() != trace["commits"].keys()
+                or not suites or any(receipts.get(key, {}).get("suite") != suite
+                                    or type(receipts[key].get("passed")) is not bool for key, suite in suites.items())):
+            continue
+        if "integration" in suites:
+            prior = state.get("delivery_interactions", {}).get(item["run"], {}).get(original["id"], {})
+            if prior.get("integration_script_sha256") != integration["script_sha256"]:
+                continue
+        repeated = {key: suite for key, suite in _original_failures(state, item).items()
+                    if key in suites and receipts[key]["suite"] == suite and receipts[key]["passed"] is False
+                    and (key != "integration" or integration.get("failure_kind") == "contract")}
+        proof = {key: trace[key] for key in ("at", "round", "stage", "passed", "group", "commits")}
+        proof.update(trace=trace["id"], handoff=handoff, suites=suites, template_sha256=snapshot["sha256"])
+        if "integration" in suites:
+            proof["integration_script_sha256"] = integration["script_sha256"]
+        checks = state.setdefault("template_followup", {}).setdefault(run["key"], {}).setdefault(item["id"], {})
+        checks[trace["id"]] = proof
+        if repeated and item["status"] == "approved":
+            current = freeze(state, snapshot["project"])["nodes"][item["node"]]
+            if current.get("improvement") == item["id"] and not current.get("suspended"):
+                key = (item["id"], trace["stage"], trace["commits"])
+                improvement_events._insert(state, run, "template_followup_failure", key, "workflow", None,
+                                           {**proof, "suites": repeated, "change": item["id"], "node": item["node"]})
+
+
+def followup(state, item, visible_runs):
+    summary = dict.fromkeys(("frozen", "accepted", "checked", "passed", "failed"), 0)
+    checks = []
+    for run in visible_runs:
+        if not (snapshot := _frozen_node(run, item)):
+            continue
+        summary["frozen"] += 1
+        flow = run["workflow"]
+        if any(_accepted_handoff(run, item, snapshot, entry["stages"]) for entry in (flow, *flow["history"])):
+            summary["accepted"] += 1
+        receipts = state.get("template_followup", {}).get(run["key"], {}).get(item["id"], {})
+        summary["checked"] += bool(receipts)
+        summary["passed"] += any(row["passed"] for row in receipts.values())
+        summary["failed"] += any(not row["passed"] for row in receipts.values())
+        checks.extend({**row, "run": run["key"], "requirement": run["requirement"], "version": run["version"]}
+                      for row in receipts.values())
+    return {**summary, "checks": sorted(reversed(checks), key=lambda row: row["at"], reverse=True)[:20]}
+
+
+def public(state, run, *, visible_followups=()):
     project = access.project_for_run(state, run)
     board = improvement_events._board(state, run)
     if not board:
@@ -313,6 +416,8 @@ def public(state, run):
                            and item["before"] == _baseline(state, project, item["node"]),
                            "can_rollback": active and current["nodes"][item["node"]]["override"] == item.get("applied_override")
                            and current["nodes"][item["node"]]["inherited"] == item["before"]["node"]["inherited"]})
+        if item.get("applied_revision") and item["source"]["kind"] == "conversation_rework":
+            candidates[-1]["followup"] = followup(state, item, visible_followups)
     targets = [{"id": req["id"], "title": req["title"], "version": req["active"]}
                for req in state["requirements"].values() if req["project"] == project and req["id"] != run["requirement"]
                and req["active"] is not None]
