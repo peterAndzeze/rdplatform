@@ -50,7 +50,8 @@ def require_frozen_scope(platform, binding, point, *strategies):
         raise PlatformError(message, 409)
     path = point["paths"][0]
     try:
-        _, original = platform.tracked.original_file(binding, point["draft"], path, maximum=precheck_repair.MAX_SOURCE_BYTES)
+        _, original = platform.tracked.original_file(binding, point["draft"], path, maximum=precheck_repair.MAX_SOURCE_BYTES,
+                                                     local_only=True)
         text = original.decode("utf-8")
     except UnicodeDecodeError as error:
         raise PlatformError(message, 409) from error

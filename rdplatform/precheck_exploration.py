@@ -10,11 +10,13 @@ from .domain import Actor, PlatformError, activity, entity, now
 
 LOGGER = logging.getLogger(__name__)
 REQUEST = "request_precheck_evaluation"
+PREVIEW = "preview_precheck_evaluation"
 OUTPUT_TOKENS = 1100
 OPEN = {"queued", "running"}
 DISPLAY = ("id", "project", "strategy", "status", "cases", "created_at", "started_at", "finished_at", "detail",
-           "results", "pending_version", "retry_of")
+           "results", "pending_version", "retry_of", "event")
 FORWARD = ("control", "candidate")
+SELECTION = {"project", "primary", "independent", "strategy"}
 
 
 def _public_job(job):
@@ -43,39 +45,84 @@ def available(platform, state, project):
                   and precheck_experiment.supports_evaluation(development.precheck_strategies[key][1]))
 
 
-def request(platform, db, state, actor, payload):
-    required = {"project", "primary", "independent", "strategy"}
-    if (not required <= payload.keys() <= required | {"retry_of"}
+def _validate_payload(payload, required, optional=()):
+    if (not required <= payload.keys() <= required.union(optional)
             or not all(isinstance(value, str) and 1 <= len(value) <= 120 for value in payload.values())):
         raise PlatformError("请选择项目、两条失败交付及已安装的预检修复方案", 400)
+
+
+def _selection(platform, db, state, actor, payload):
     project, strategy = payload["project"], payload["strategy"]
-    manifest = platform.development.precheck_manifest
+    actor = precheck_skills._owner(db, state, actor, project)
     if strategy not in available(platform, state, project):
         raise PlatformError("当前服务没有同预算的生效方案与候选制品", 409)
-    sources = []
-    for field in ("primary", "independent"):
-        run = entity(state["runs"], payload[field], "真实交付")
-        if access.project_for_run(state, run) != project:
-            raise PlatformError("需要同一项目的两条失败交付", 404)
-        sources.append(freeze(platform, db, state, actor, run["key"], candidate=strategy))
-    precheck_skills.require_independent_sources(*sources)
-    cases = [{key: item["checkpoint"][key] for key in ("run", "requirement", "version", "repo", "draft", "failure_sha256")}
-             for item in sources]
+    primary, independent = (entity(state["runs"], payload[field], "真实交付") for field in ("primary", "independent"))
+    if any(access.project_for_run(state, run) != project for run in (primary, independent)):
+        raise PlatformError("需要同一项目的两条失败交付", 404)
+    first = freeze(platform, db, state, actor, primary["key"], candidate=strategy)
+    if "event" in payload and first["event"] != payload["event"]:
+        raise PlatformError("所选事件不再对应当前的固定预检失败，请重新选择", 409)
+    second = freeze(platform, db, state, actor, independent["key"], candidate=strategy)
+    precheck_skills.require_independent_sources(first, second)
+    return [first, second], platform.development.precheck_manifest[strategy]
+
+
+def _cases(sources):
+    return [{key: source["checkpoint"][key] for key in ("run", "requirement", "version", "repo", "draft", "failure_sha256")}
+            for source in sources]
+
+
+def _preview_proof(strategy, protocol, sources):
+    return precheck_skills._digest([PREVIEW, strategy, protocol, sources])
+
+
+def _frozen_evidence(sources):
+    return [{key: value for key, value in source.items() if key != "authority"} for source in sources]
+
+
+def preview(platform, db, state, actor, payload):
+    _validate_payload(payload, SELECTION | {"event"})
+    sources, protocol = _selection(platform, db, state, actor, payload)
+    return {"status": "ready", "proof": _preview_proof(payload["strategy"], protocol, sources),
+            "cases": _cases(sources), "event": sources[0]["event"]}
+
+
+def request(platform, db, state, actor, payload):
+    _validate_payload(payload, SELECTION, {"retry_of", "event", "preview"})
+    if ("event" in payload) != ("preview" in payload):
+        raise PlatformError("请先预览当前事件和两条固定失败交付", 400)
+    project, strategy, event = payload["project"], payload["strategy"], payload.get("event")
+    sources, protocol = _selection(platform, db, state, actor, payload)
+    if event and payload["preview"] != _preview_proof(strategy, protocol, sources):
+        raise PlatformError("预览后固定失败、仓库或评测协议已变化，请重新预览", 409)
+    cases = _cases(sources)
     inputs = sorted((item["checkpoint"]["digest"], item["binding_sha256"]) for item in sources)
-    original = "PX-" + precheck_skills._digest([sources[0]["active"], inputs, strategy, manifest[strategy]])[:28]
+    original = "PX-" + precheck_skills._digest([sources[0]["active"], inputs, strategy, protocol])[:28]
     jobs = state.setdefault("precheck_evaluations", {}).setdefault(project, {})
     retry_of = payload.get("retry_of")
     if retry_of:
         previous = jobs.get(retry_of)
         if not previous or previous["status"] not in {"failed", "cancelled"} or previous.get("original", retry_of) != original:
             raise PlatformError("仅可重试同一固定输入的失败或中断评测", 409)
+        if prior_event := previous.get("event"):
+            if (_frozen_evidence(sources) != _frozen_evidence(previous["sources"])
+                    or sources[0]["event"] != prior_event or (event and event != prior_event)):
+                raise PlatformError("重试与原事件的固定输入不同，请重新核对", 409)
+            event = prior_event
     key = "PX-" + precheck_skills._digest([original, retry_of])[:28] if retry_of else original
     if key in jobs:
-        return _public_job(jobs[key])
+        existing = jobs[key]
+        if event:
+            if existing["sources"] != sources or existing.get("event", event) != event:
+                raise PlatformError("已有评测的主失败或固定证据不同，请查看现有评测", 409)
+            existing["event"] = event
+        return _public_job(existing)
     if any(job["status"] in OPEN for job in jobs.values()):
         raise PlatformError("项目已有一组单仓预检评测，请等待当前评测结束", 409)
-    jobs[key] = {"id": key, "project": project, "strategy": strategy, "protocol": manifest[strategy],
+    jobs[key] = {"id": key, "project": project, "strategy": strategy, "protocol": protocol,
                  "sources": sources, "cases": cases, "status": "queued", "created_at": now()}
+    if event:
+        jobs[key]["event"] = event
     if retry_of:
         jobs[key].update(retry_of=retry_of, original=original)
     activity(state, "单仓预检评测已排队", key, cases[0]["run"], actor=actor)

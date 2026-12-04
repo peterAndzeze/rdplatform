@@ -43,7 +43,7 @@ OWNER = {
     "activate_release_skill", "rollback_release_skill", "set_release_skill_policy", "approve_repair_skill", "rollback_repair_skill",
     "set_repair_exploration_policy", "request_known_skill_regression",
     "approve_precheck_skill", "rollback_precheck_skill",
-    precheck_exploration.REQUEST,
+    precheck_exploration.REQUEST, precheck_exploration.PREVIEW,
 } | model_approvals.OWNER_ACTIONS | delivery_knowledge.OWNER_ACTIONS | template_improvements.OWNER_ACTIONS | {
     pr_review_automation.SET_POLICY, conversation_events.SET_POLICY, conversation_events.SET_SEMANTIC_POLICY}
 DELIVERY = {
@@ -420,6 +420,14 @@ class Platform:
         segment(actor.workspace)
         if action == "sync_git_repository":
             return self._sync_git_repository(actor, payload)
+        if action == precheck_exploration.PREVIEW:
+            with self.store.transaction(write=False) as db:
+                actor = maintenance.check_actor(db, actor, owner=True, registered=True)
+                state = self.store.load(db, actor.workspace) or seed(actor.workspace)
+                try:
+                    return precheck_exploration.preview(self, db, state, actor, payload)
+                except (OSError, subprocess.SubprocessError) as error:
+                    raise PlatformError("无法读取固定预检失败的本地 Git 证据", 502) from error
         if action in {"preview_project", "preview_case", "preview_case_context"}:
             with self.store.transaction(write=False) as db:
                 actor = maintenance.check_actor(db, actor, owner=action in OWNER)

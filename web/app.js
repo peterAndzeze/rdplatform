@@ -997,6 +997,8 @@ function trackedDetails(run) {
       ${deliveryFrictionCard(run)}
       ${conversationTurnsCard(run, {esc, card, table})}
       ${improvementCard(run, {esc, btn, card, time, table, project: data.requirements[run.requirement]?.project,
+        precheck: {...precheckEventLinks(data, run),
+          available: isOwner() && isCurrent && !!data.precheck_evaluation_options?.[req.project]?.length},
         canEdit: canEdit(), repairLabels: {arms: repairArmLabels, outcomes: repairComparisonOutcomes,
           reasons: repairComparisonReasons, verdicts: repairComparisonVerdicts, skills: repairSkillStates}})}
       ${templateImprovementCard(run, {esc, btn, card, empty, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}
@@ -1374,6 +1376,8 @@ function precheckSkillCard(project) {
 function precheckEvaluationCard(project) {
   const strategies = data.precheck_evaluation_options?.[project] ?? [];
   const jobs = Object.values(data.precheck_evaluations?.[project]?.jobs ?? {}).reverse();
+  const selectedJob = pathParts()[2];
+  jobs.sort((left, right) => Number(right.id === selectedJob) - Number(left.id === selectedJob));
   if (!strategies.length && !jobs.length) return "";
   const runs = Object.values(data.runs).filter(run => data.requirements[run.requirement]?.project === project
     && run.workflow?.stages.some(step => step.precheck_retry_available));
@@ -1397,7 +1401,8 @@ function precheckEvaluationCard(project) {
     const canRetry = canQueue && strategies.includes(job.strategy) && ["failed", "cancelled"].includes(job.status)
       && job.cases.every(row => runs.some(run => run.key === row.run));
     return `<div class="rail-item"><div class="actions">${badge(labels[job.status])}
-      <strong>${esc(precheckStrategies[job.strategy] ?? job.strategy)}</strong></div>
+    <strong>${esc(precheckStrategies[job.strategy] ?? job.strategy)}</strong>
+    <span class="mono">${esc(job.id)}</span></div>
     ${job.cases.map(row => data.runs[row.run] ? `<p><a href="#delivery/${encodeURIComponent(row.run)}">${esc(row.requirement)} · v${esc(row.version)}</a></p>` : "").join("")}
     ${job.detail ? `<p>${esc(job.detail)}</p>` : ""}
     ${(job.results ?? []).map((result, index) => `<p>${index === 0 ? "主评测" : "独立复测"} ·
@@ -1412,6 +1417,44 @@ function precheckEvaluationCard(project) {
       primary: job.cases[0].run, independent: job.cases[1].run, retry_of: job.id}, "small") : ""}</div>`;
   }).join("");
   return card("单仓预检对照", form + history + (!form && !history ? empty("需要同一项目的两条不同需求，且各自有固定的失败预检。") : ""));
+}
+
+function precheckEventLinks(workspace, run) {
+  const project = workspace.requirements[run.requirement]?.project;
+  const events = new Set((run.improvement?.children ?? []).flatMap(child =>
+    child.events.filter(event => event.source === "local_model_precheck").map(event => event.id)));
+  const jobs = Object.values(workspace.precheck_evaluations?.[project]?.jobs ?? {}).reverse()
+    .filter(job => events.has(job.event)).map(({id, event}) => ({id, event}));
+  return {project, jobs, options: workspace.precheck_evaluation_options?.[project] ?? []};
+}
+
+function precheckEventPreview(payload) {
+  const primary = data.runs[payload.primary];
+  const event = primary?.improvement?.children.flatMap(child => child.events).find(item => item.id === payload.event);
+  const strategies = data.precheck_evaluation_options?.[payload.project] ?? [];
+  if (!isOwner() || !strategies.length || !event?.active || event.state !== "open"
+      || event.source !== "local_model_precheck" || !event.evidence.draft_commit) return;
+  const candidates = Object.values(data.runs).filter(run => run.requirement !== primary.requirement
+    && data.requirements[run.requirement]?.project === payload.project
+    && run.workflow?.stages.some(step => step.precheck_retry_available));
+  if (!candidates.length) return evidenceDialog("预检对照缺少独立需求", "<p>本项目需要另一条含固定预检失败证据的需求。</p>");
+  dialog("核对预检对照", "preview_precheck_evaluation",
+    `<p>${esc(primary.requirement)} v${esc(primary.version)} · ${esc(event.evidence.repo)}</p>
+    <label>独立需求失败交付<select name="independent" required><option value="">请选择</option>
+      ${candidates.map(run => `<option value="${esc(run.key)}">${esc(data.requirements[run.requirement].title)} · ${esc(run.requirement)}</option>`).join("")}</select></label>
+    <label>候选方案<select name="strategy" required>${strategies.map(strategy =>
+      `<option value="${esc(strategy)}">${esc(precheckStrategies[strategy] ?? strategy)}</option>`).join("")}</select></label>`,
+    payload, "核对两组证据");
+}
+
+function confirmPrecheckEvent(payload, result) {
+  const rows = result.cases.map((row, index) => [
+    index === 0 ? "当前失败" : "独立需求", `${esc(row.requirement)} v${esc(row.version)}`,
+    esc(row.repo), `<span class="mono" title="${esc(row.draft)}">${esc(row.draft.slice(0, 12))}</span>`,
+  ]);
+  dialog("确认安排预检对照", "request_precheck_evaluation",
+    table(["输入", "需求版本", "仓库", "固定草稿"], rows),
+    {...payload, preview: result.proof}, "确认排队");
 }
 
 function repairExplorationCard(project) {
@@ -1797,6 +1840,10 @@ async function action(name, payload, button) {
       projectPreview(result);
       return;
     }
+    if (name === "preview_precheck_evaluation") {
+      confirmPrecheckEvent(payload, result);
+      return;
+    }
     if (name === "preview_case") {
       casePreview = {...result, run: payload.run};
       render();
@@ -1823,6 +1870,9 @@ async function action(name, payload, button) {
     if (name === "replay_release_skill") location.hash = "capability/" + encodeURIComponent(result.project);
     if (["approve_precheck_skill", "rollback_precheck_skill"].includes(name)) {
       location.hash = "capability/" + encodeURIComponent(payload.project);
+    }
+    if (name === "request_precheck_evaluation" && result.event) {
+      location.hash = `capability/${encodeURIComponent(payload.project)}/${encodeURIComponent(result.id)}`;
     }
     render();
     if (result?.access_token) showMaintenanceToken(result, {esc, btn});
@@ -1865,7 +1915,7 @@ async function action(name, payload, button) {
     }
     const refreshOnConflict = ["accept_handoff", "activate_release_skill", "rollback_release_skill",
       "approve_repair_skill", "rollback_repair_skill", "approve_precheck_skill", "rollback_precheck_skill",
-      "request_precheck_evaluation",
+      "request_precheck_evaluation", "preview_precheck_evaluation",
       "template_override", "publish_template", "resolve_template", "set_template_reference",
       "request_test_approval", "approve_test_approval", "reject_test_approval",
       "request_model_approval", "approve_model_approval", "reject_model_approval", "revoke_model_approval",
@@ -1917,6 +1967,9 @@ app.addEventListener("click", async (event) => {
   }
   if (name === "ui:route_delivery_improvement" || name === "ui:resolve_delivery_improvement") {
     return improvementDialog(name === "ui:route_delivery_improvement", payload, {dialog, esc, run: data.runs[payload.run]});
+  }
+  if (name === "ui:preview_precheck_evaluation") {
+    return precheckEventPreview(payload);
   }
   if (name === "ui:record_conversation_outcome") {
     return conversationOutcomeDialog(payload, {dialog, esc, run: data.runs[payload.run]});
@@ -2195,7 +2248,8 @@ function visibleWorkflowRuns(workspace) {
     .filter((item) => item.kind !== "tracked").sort((a, b) => b.version - a.version)[0];
   if (!run) return [];
   return run.kind === "tracked"
-    ? [run, run.commit_group ? testEnvironment(workspace, run) : null, preproductionEnvironment(workspace, run)]
+    ? [run, run.commit_group ? testEnvironment(workspace, run) : null, preproductionEnvironment(workspace, run),
+        precheckEventLinks(workspace, run)]
     : [run];
 }
 

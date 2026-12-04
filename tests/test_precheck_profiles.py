@@ -185,7 +185,7 @@ class PrecheckProfileTests(unittest.TestCase):
                 precheck_profiles.require_frozen_scope(platform, None, point, precheck_profiles.STRUCTURED)
         tracked.original_file.return_value = ("100644", b"x: int\n")
         precheck_profiles.require_frozen_scope(platform, None, point, precheck_profiles.STRUCTURED)
-        tracked.original_file.assert_called_with(None, point["draft"], "audit.pyi", maximum=16_000)
+        tracked.original_file.assert_called_with(None, point["draft"], "audit.pyi", maximum=16_000, local_only=True)
 
     def test_live_unsupported_scope_uses_local_baseline_and_records_actual_route(self):
         with TemporaryDirectory() as target:

@@ -3,8 +3,9 @@
 import unittest
 from unittest.mock import patch
 
-from rdplatform import precheck_exploration
-from rdplatform.domain import PlatformError
+from rdplatform import maintenance, model_transport, precheck_exploration, precheck_profiles
+from rdplatform.domain import Actor, PlatformError
+from rdplatform.git_workspace import GitWorkspace
 from tests import test_precheck_platform as fixtures
 
 
@@ -19,9 +20,21 @@ class PrecheckExplorationTests(unittest.TestCase):
         self.independent, _ = self.fixture.failed_run(self.fixture.project, "Preserve the second receipt type")
         self.payload = {"project": self.fixture.project, "primary": self.primary,
                         "independent": self.independent, "strategy": "entrypoint"}
+        self.event = self.event_for(self.primary)
 
     def request(self, **updates):
         return self.fixture.apply("request_precheck_evaluation", **(self.payload | updates))
+
+    def preview(self, **updates):
+        return self.fixture.apply("preview_precheck_evaluation", **(self.payload | {"event": self.event} | updates))
+
+    def state(self):
+        with self.platform.store.transaction(write=False) as db:
+            return self.platform.store.load(db, self.actor.workspace)
+
+    def event_for(self, run):
+        event, = self.state()["delivery_improvements"][run]["events"]
+        return event
 
     def public(self):
         return self.platform.view(self.actor)["precheck_evaluations"][self.fixture.project]["jobs"]
@@ -33,6 +46,118 @@ class PrecheckExplorationTests(unittest.TestCase):
             authorize(db, self.platform.store.load(db, actor.workspace))
         self.orders.append(arm_order)
         return self.fixture.comparison_fixture(source)
+
+    def test_owner_previews_exact_event_and_pair_without_changing_state_or_refs(self):
+        before = self.state()
+        repo = self.fixture.root / "repo"
+        refs = GitWorkspace.git(repo, "for-each-ref").stdout
+        with patch.object(model_transport, "chat") as model, patch.object(self.platform.store, "save") as save:
+            preview = self.preview()
+            self.assertEqual(self.preview(), preview)
+
+        self.assertEqual(preview["status"], "ready")
+        self.assertEqual(preview["event"], self.event)
+        self.assertRegex(preview["proof"], r"^[a-f0-9]{64}$")
+        self.assertEqual([case["run"] for case in preview["cases"]], [self.primary, self.independent])
+        self.assertEqual(set(preview), {"status", "event", "proof", "cases"})
+        model.assert_not_called()
+        save.assert_not_called()
+        self.assertEqual(self.state(), before)
+        self.assertEqual(GitWorkspace.git(repo, "for-each-ref").stdout, refs)
+
+    def test_preview_rejects_wrong_event_incompatible_pair_and_unauthorized_owner(self):
+        cross_project, _ = self.fixture.failed_run(self.fixture.other_project, "A distinct project")
+        unregistered = Actor("Unregistered owner", self.actor.workspace, "owner", "unregistered")
+        outside_workspace = Actor("Other workspace", "other-workspace", "owner", self.actor.identity)
+        cases = (({"event": self.event_for(self.independent)}, 409), ({"independent": self.primary}, 409),
+                 ({"independent": cross_project}, 404), ({"actor": self.fixture.reader}, 403),
+                 ({"actor": unregistered}, 401), ({"actor": outside_workspace}, 401),
+                 ({"strategy": "unknown"}, 409), ({"report": "untrusted"}, 400))
+        before = self.state()
+        with patch.object(model_transport, "chat") as model:
+            for changes, status in cases:
+                with self.subTest(changes=changes), self.assertRaises(PlatformError) as failure:
+                    self.preview(**changes)
+                self.assertEqual(failure.exception.status, status)
+        model.assert_not_called()
+        self.assertEqual(self.state(), before)
+
+    def test_preview_reads_drafts_and_blobs_without_allowing_lazy_git_fetch(self):
+        development = self.platform.development
+        strategy = precheck_profiles.STRUCTURED
+        strategies = {**development.precheck_strategies, strategy: ("2" * 64, self.fixture.candidate_adapter)}
+        manifest = {**development.precheck_manifest, strategy: "2" * 64}
+        with patch.object(development, "precheck_strategies", strategies), \
+             patch.object(development, "precheck_manifest", manifest), \
+             patch.object(GitWorkspace, "git", wraps=GitWorkspace.git) as git:
+            self.assertEqual(self.preview(strategy=strategy)["status"], "ready")
+        read_ops = {"ls-tree", "cat-file", "rev-list", "diff-tree"}
+        reads = [call for call in git.call_args_list if call.args[1] in read_ops]
+        self.assertEqual({call.args[1] for call in reads}, read_ops)
+        pins = [call for call in git.call_args_list if call.args[1:3] == ("rev-parse", "--verify")
+                and call.args[-1].startswith("refs/ai-rd-precheck/")]
+        self.assertEqual(len(pins), 2)
+        self.assertTrue(all(call.kwargs.get("local_only") is True for call in reads + pins))
+        self.assertFalse(any(call.args[1] in {"update-ref", "fetch"} for call in git.call_args_list))
+
+    def test_queue_rejects_a_preview_after_either_failure_moves_or_closes(self):
+        preview = self.preview()
+        with self.platform.store.transaction() as db:
+            state = self.platform.store.load(db, self.actor.workspace)
+            state["runs"][self.independent]["evidence_revision"] += 1
+            self.platform.store.save(db, self.actor.workspace, state)
+        after_drift = self.state()
+        with self.assertRaises(PlatformError) as failure:
+            self.request(event=self.event, preview=preview["proof"])
+        self.assertEqual(failure.exception.status, 409)
+        self.assertEqual(self.state(), after_drift)
+        preview = self.preview()
+        with self.platform.store.transaction() as db:
+            state = self.platform.store.load(db, self.actor.workspace)
+            state["delivery_improvements"][self.primary]["events"][self.event]["state"] = "done"
+            self.platform.store.save(db, self.actor.workspace, state)
+        after_close = self.state()
+        for request in (self.preview, lambda: self.request(event=self.event, preview=preview["proof"])):
+            with self.assertRaises(PlatformError) as failure:
+                request()
+            self.assertEqual(failure.exception.status, 409)
+        self.assertEqual(self.state(), after_close)
+
+    def test_queue_rejects_preview_after_confirming_a_new_requirement_version(self):
+        preview = self.preview()
+        requirement = preview["cases"][0]["requirement"]
+        self.fixture.apply("revise", requirement=requirement, source="# 验收\nKeep the changed receipt format")
+        self.fixture.apply("confirm", requirement=requirement, version=2)
+        before = self.state()
+        with self.assertRaises(PlatformError) as failure:
+            self.request(event=self.event, preview=preview["proof"])
+        self.assertEqual(failure.exception.status, 409)
+        self.assertEqual(self.state(), before)
+
+    def test_event_queue_links_only_to_its_exact_pair_and_is_idempotent(self):
+        preview = self.preview()
+        for extras in ({"event": self.event}, {"preview": preview["proof"]},
+                       {"event": self.event, "preview": "0" * 64}):
+            with self.assertRaises(PlatformError):
+                self.request(**extras)
+        self.assertFalse(self.platform.view(self.actor)["precheck_evaluations"])
+
+        legacy = self.request()
+        self.assertNotIn("event", legacy)
+        reversed_pair = {"primary": self.independent, "independent": self.primary,
+                         "event": self.event_for(self.independent)}
+        reversed_preview = self.preview(**reversed_pair)
+        with self.assertRaises(PlatformError) as failure:
+            self.request(**reversed_pair, preview=reversed_preview["proof"])
+        self.assertEqual(failure.exception.status, 409)
+        self.assertNotIn("event", self.public()[legacy["id"]])
+
+        linked = self.request(event=self.event, preview=preview["proof"])
+        self.assertEqual(linked, {**legacy, "event": self.event})
+        self.assertEqual(self.request(event=self.event, preview=preview["proof"]), linked)
+        self.assertEqual(self.public()[legacy["id"]], linked)
+        event = self.state()["delivery_improvements"][self.primary]["events"][self.event]
+        self.assertEqual(event["state"], "open")
 
     def test_owner_queues_exactly_once_and_worker_registers_pending_from_both_results(self):
         first = self.request()
@@ -51,7 +176,8 @@ class PrecheckExplorationTests(unittest.TestCase):
         self.assertFalse(self.platform.precheck_exploration.tick())
 
     def test_non_improvement_is_archived_without_a_version(self):
-        key = self.request()["id"]
+        preview = self.preview()
+        key = self.request(event=self.event, preview=preview["proof"])["id"]
         self.orders = []
 
         def no_lift(*args, **kwargs):
@@ -65,8 +191,11 @@ class PrecheckExplorationTests(unittest.TestCase):
         result = self.public()[key]
         self.assertEqual(result["status"], "completed")
         self.assertIsNone(result["pending_version"])
+        self.assertEqual(result["event"], self.event)
         self.assertEqual([row["verdict"] for row in result["results"]], ["no_improvement", "no_improvement"])
         self.assertFalse(self.platform.view(self.actor)["precheck_skills"])
+        event = self.state()["delivery_improvements"][self.primary]["events"][self.event]
+        self.assertEqual(event["state"], "open")
 
     def test_no_client_report_cross_project_or_same_source_can_be_queued(self):
         other, _ = self.fixture.failed_run(self.fixture.other_project, "A different project")
@@ -108,6 +237,41 @@ class PrecheckExplorationTests(unittest.TestCase):
         self.assertNotEqual(first["id"], successor["id"])
         self.assertEqual(successor["retry_of"], first["id"])
         self.assertEqual(self.request(retry_of=first["id"])["id"], successor["id"])
+
+    def test_retried_job_keeps_event_only_for_the_original_ordered_sources(self):
+        preview = self.preview()
+        first = self.request(event=self.event, preview=preview["proof"])
+        with self.platform.store.transaction() as db:
+            state = self.platform.store.load(db, self.actor.workspace)
+            state["precheck_evaluations"][self.fixture.project][first["id"]]["status"] = "failed"
+            self.platform.store.save(db, self.actor.workspace, state)
+
+        with self.assertRaises(PlatformError):
+            self.request(retry_of=first["id"], primary=self.independent, independent=self.primary)
+        second = self.request(retry_of=first["id"])
+        self.assertEqual(second["event"], self.event)
+        self.assertEqual(self.public()[second["id"]]["event"], self.event)
+
+    def test_replacement_owner_retries_cancelled_event_with_fresh_authorization(self):
+        preview = self.preview()
+        first = self.request(event=self.event, preview=preview["proof"])
+        replacement = Actor("Replacement owner", self.actor.workspace, "owner", "replacement-owner")
+        maintenance.register_bootstrap(self.platform.store, [replacement])
+        with self.platform.store.transaction() as db:
+            db.execute("UPDATE workspace_members SET enabled = 0 WHERE workspace = ? AND principal = ?",
+                       (self.actor.workspace, self.actor.identity))
+
+        with patch.object(precheck_exploration.Worker, "_run_pair") as disallowed:
+            self.assertTrue(self.platform.precheck_exploration.tick())
+            disallowed.assert_not_called()
+        selection = {**self.payload, "event": self.event}
+        fresh = self.platform.apply(replacement, "preview_precheck_evaluation", selection)
+        self.assertNotEqual(fresh["proof"], preview["proof"])
+        new = self.platform.apply(replacement, "request_precheck_evaluation",
+                                  {**selection, "preview": fresh["proof"], "retry_of": first["id"]})
+        self.assertEqual((new["status"], new["event"], new["retry_of"]), ("queued", self.event, first["id"]))
+        saved = self.state()["precheck_evaluations"][self.fixture.project][new["id"]]["sources"]
+        self.assertTrue(all(source["authority"]["id"] == replacement.identity for source in saved))
 
     def test_approval_rejects_current_alias_with_different_protected_configuration(self):
         from dataclasses import replace

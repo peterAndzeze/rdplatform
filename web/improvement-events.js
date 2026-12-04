@@ -133,7 +133,7 @@ function ciAttemptArchive(archive, esc, time) {
 export function improvementCard(run, ui) {
   const board = run.improvement;
   if (!board) return "";
-  const {esc, card, btn, time, canEdit} = ui;
+  const {esc, card, btn, time, canEdit, precheck} = ui;
   const children = board.children.map(child => {
     const editable = canEdit && child.status === "open";
     const conversation = child.kind === "conversation_review";
@@ -153,6 +153,9 @@ export function improvementCard(run, ui) {
       const proof = followup ? null : event.resolved_by;
       const outcome = event.conversation_outcome;
       const hosted = event.channels?.includes("actions_api");
+      const precheckJob = precheck?.jobs.find(job => job.event === event.id);
+      const canPreview = precheck?.available && editable && event.source === "local_model_precheck"
+        && event.active && event.state === "open" && event.evidence.draft_commit && event.evidence.check_sha256;
       const result = proof?.knowledge ? `替换知识 ${proof.knowledge}`
         : proof?.template_change ? `项目模板变更 ${proof.template_change}`
         : proof?.repair_attempt ? `交付已通过 · 第 ${proof.repair_attempt} 次修复 · ${proof.trace} · ${proof.group}`
@@ -172,6 +175,9 @@ export function improvementCard(run, ui) {
         ${(event.conversation_links ?? []).map(link => `<p class="micro">关联${esc(conversationKinds[link.conversation_kind])}反馈
           · ${esc(feedbackTypes[link.category])} · <span class="mono">${esc(link.message)}</span></p>`).join("")}
         ${repairEvaluation(event.repair_evaluation, ui)}
+        ${precheckJob ? `<p class="micro"><a href="#capability/${encodeURIComponent(precheck.project)}/${encodeURIComponent(precheckJob.id)}">查看预检对照 · ${esc(precheckJob.id)}</a></p>` : ""}
+        ${btn("核对预检对照", "ui:preview_precheck_evaluation", {project: precheck?.project, primary: run.key, event: event.id},
+          "small", canPreview)}
         ${conversationReworkEvidence(rework, esc, time)}
         ${btn("复核同套件失败", "ui:review_template_followup", {...payload, event: event.id}, "small",
           followup && editable && event.active && event.state === "open" && run.status !== "superseded")}

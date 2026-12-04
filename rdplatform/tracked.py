@@ -160,8 +160,8 @@ class TrackedDelivery:
         return binding
 
     @staticmethod
-    def _git(binding, *args, check=True):
-        return GitWorkspace.git(binding.path, *args, check=check)
+    def _git(binding, *args, check=True, local_only=False):
+        return GitWorkspace.git(binding.path, *args, check=check, local_only=local_only)
 
     def _check_commit(self, binding, value, ceiling):
         if not isinstance(value, str) or len(value) != len(ceiling) or not GIT_OBJECT_ID.fullmatch(value):
@@ -521,15 +521,15 @@ class TrackedDelivery:
             log = output.read().decode("utf-8", errors="replace")
         return code, log, round((monotonic() - started) * 1000)
 
-    def original_file(self, binding, base, path, *, maximum=None):
-        entry = self._git(binding, "ls-tree", base, "--", path).stdout
+    def original_file(self, binding, base, path, *, maximum=None, local_only=False):
+        entry = self._git(binding, "ls-tree", base, "--", path, local_only=local_only).stdout
         fields = entry.split(maxsplit=1)
         if not fields or fields[0] not in {"100644", "100755"}:
             raise PlatformError("模型只能改动基线中的普通文件")
         blob = f"{base}:{path}"
-        if maximum is not None and int(self._git(binding, "cat-file", "-s", blob).stdout) > maximum:
+        if maximum is not None and int(self._git(binding, "cat-file", "-s", blob, local_only=local_only).stdout) > maximum:
             raise PlatformError("单仓文件超过模型输入上限", 400)
-        return fields[0], GitWorkspace.git(binding.path, "cat-file", "blob", blob, binary=True).stdout
+        return fields[0], GitWorkspace.git(binding.path, "cat-file", "blob", blob, binary=True, local_only=local_only).stdout
 
     def commit_candidate(self, binding, base, root, changed, key):
         index = root.parent / "candidate.index"
@@ -545,15 +545,17 @@ class TrackedDelivery:
     def precheck_draft(self, binding, workspace, key, task, commit, paths, *, pin=False):
         base = task["base"]
         if (not isinstance(commit, str) or not GIT_OBJECT_ID.fullmatch(commit) or len(commit) != len(base)
-                or self._git(binding, "rev-list", "--parents", "-n", "1", commit).stdout.split() != [commit, base]):
+                or self._git(binding, "rev-list", "--parents", "-n", "1", commit,
+                             local_only=True).stdout.split() != [commit, base]):
             raise PlatformError("预检草稿与固定 Git 基线不一致", 409)
-        changed = set(self._git(binding, "diff-tree", "--no-commit-id", "--name-only", "-r", base, commit).stdout.splitlines())
+        changed = set(self._git(binding, "diff-tree", "--no-commit-id", "--name-only", "-r", base, commit,
+                                local_only=True).stdout.splitlines())
         if not changed or not changed <= set(paths):
             raise PlatformError("预检草稿超出已授权文件范围", 403)
         ref = f"refs/ai-rd-precheck/{workspace}/{key}/{commit}"
-        existing = self._git(binding, "rev-parse", "--verify", ref, check=False)
+        existing = self._git(binding, "rev-parse", "--verify", ref, check=False, local_only=True)
         if existing.returncode and pin:
-            self._git(binding, "update-ref", ref, commit, "0" * len(commit))
+            self._git(binding, "update-ref", ref, commit, "0" * len(commit), local_only=True)
         elif existing.returncode or existing.stdout.strip() != commit:
             raise PlatformError("固定预检草稿不存在或已变化", 409)
 
