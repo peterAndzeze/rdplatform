@@ -23,7 +23,7 @@ VERIFICATION_FIELDS = (
 )
 REJECTION_KINDS = {
     "invalid_edit", "invalid_region", "invalid_replacement", "empty_edit", "invalid_json",
-    "invalid_schema", "invalid_syntax", "NameError", "token_limit",
+    "invalid_schema", "invalid_syntax", "NameError", "overlap", "token_limit",
 }
 
 
@@ -159,9 +159,18 @@ def _arm_metrics(arm, checkpoint, seen):
     if ((elapsed is not None and (type(elapsed) is not int or elapsed < 0))
             or ("reworks" in arm and (type(arm["reworks"]) is not int or arm["reworks"] != reworks))):
         raise PlatformError("预检对照的耗时或返工次数无效", 409)
-    return {"outcome": "model_rejected" if rejection else outcome, "protocol_sha256": arm["protocol_sha256"], "calls": len(requests),
-            "requests": requests, "output_tokens": sum(item["output_tokens"] for item in requests),
-            "reworks": reworks, "elapsed_ms": elapsed, "verification": verification, "rejection": rejection}
+    result = {"outcome": "model_rejected" if rejection else outcome, "protocol_sha256": arm["protocol_sha256"], "calls": len(requests),
+              "requests": requests, "output_tokens": sum(item["output_tokens"] for item in requests),
+              "reworks": reworks, "elapsed_ms": elapsed, "verification": verification, "rejection": rejection}
+    if "first_proposal_verification" in arm:
+        first = next((item for item in requests if item["purpose"] == "proposal"), None)
+        if not first:
+            raise PlatformError("首个提案预检缺少对应的模型请求", 409)
+        first_outcome, first_proof = _check_verification(arm["first_proposal_verification"], checkpoint, [first])
+        statuses = {"no_precheck": "not_run", "delivered": "passed", "preview_passed": "passed",
+                    "precheck_failed": "failed", "execution_unconfirmed": "unconfirmed"}
+        result.update(first_proposal_precheck=statuses[first_outcome], first_proposal_verification=first_proof)
+    return result
 
 
 def _decide(control, candidate):

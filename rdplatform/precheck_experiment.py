@@ -255,7 +255,7 @@ def _run_arm(state, actor, point, live_binding, model, adapter, protocol, root, 
                                             max_tokens=point["max_output_tokens"], verify=preview)
             current()
             return proposal, receipt
-        except PlatformError as error:
+        except (PlatformError, OSError) as error:
             receipt = getattr(error, "model_receipt", None)
             diagnostic = getattr(error, "diagnostic", None)
             raise
@@ -281,6 +281,22 @@ def _run_arm(state, actor, point, live_binding, model, adapter, protocol, root, 
     result = {"checkpoint_digest": point["digest"], "protocol_sha256": protocol, "requests": requests,
               "verification": _verification(tracked, binding, run, point, requests),
               "elapsed_ms": round((monotonic_ns() - started) / 1_000_000)}
+    for preceding, (request, (ordinal, _)) in enumerate(zip(requests, matched, strict=True), 1):
+        if preceding != ordinal:
+            break
+        if request["purpose"] == "proposal":
+            first_previews = previews.get(ordinal, ())
+            delivery_proof = result["verification"]
+            if not first_previews:
+                result["first_proposal_verification"] = (
+                    delivery_proof if delivery_proof and delivery_proof["request"] == request["request"] else None
+                )
+            elif len(first_previews) == 1 and request["finish_reason"] == "stop":
+                commit, check = first_previews[0]
+                proof = _check_evidence(binding, point, request["request"], commit, check, "preview")
+                if proof:
+                    result["first_proposal_verification"] = proof
+            break
     if (result["verification"] or not matched or not isinstance(diagnostic, dict)
             or matched[-1][0] != len(observed) or receipt.get("request") != requests[-1]["request"]):
         return result

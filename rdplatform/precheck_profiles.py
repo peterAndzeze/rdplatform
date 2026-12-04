@@ -4,17 +4,19 @@ import json
 from hashlib import sha256
 from pathlib import Path
 
-from . import diagnostic_repair, model_transport, models, precheck_repair
+from . import diagnostic_repair, model_transport, models, precheck_evaluation, precheck_repair, repair_evaluation
 from .domain import PlatformError
 
 
 STRUCTURED = "structured-v2"
+CHECK_ERROR_TYPES = {"AssertionError", "SyntaxError", "IndentationError", "TabError", "NameError", "UnboundLocalError",
+                     "TypeError", "KeyError", "ValueError", "IndexError", "AttributeError", "ZeroDivisionError", "RuntimeError"}
 
 
 def artifact_digest(development_path):
     root = Path(development_path).parent
     paths = [root / f"{name}.py" for name in ("development", "diagnostic_repair", "model_transport", "models",
-                                               "precheck_profiles", "precheck_repair", "repair_evaluation")]
+                                               "precheck_evaluation", "precheck_profiles", "precheck_repair", "repair_evaluation")]
     return sha256(b"\0".join(sha256(Path(path).read_bytes()).digest() for path in paths)).hexdigest()
 
 
@@ -77,19 +79,39 @@ def _review(model, requirement, proposal, limit, authorize):
     return {"ordinal": 2, "purpose": "review", "status": status, **receipt}
 
 
+def _protected_rejection(check, files):
+    from . import development
+
+    output = check["output"]
+    location = development._check_location(output, None, {None: files}, grouped=False)
+    evidence = {"error": "protected precheck failed", "output": output, "diagnostic": location}
+    if check["returncode"] != 1 or not repair_evaluation.attributable_patch_failure(evidence):
+        return None
+    reason = {"kind": "protected_precheck"}
+    if location["kind"] in CHECK_ERROR_TYPES:
+        reason["error_type"] = location["kind"]
+    if cases := development._check_cases(output):
+        reason["cases"] = cases
+    if location.get("path") in files and location["line"] > 0:
+        reason.update(path=location["path"], line=location["line"])
+    return reason
+
+
 def ordinary(model, requirement, base, files, *, authorize, max_tokens, verify):
     """Give ordinary development the trial budget without changing live retry semantics."""
-    from . import development, precheck_repair
+    from . import development
 
     failure = requirement.get("precheck_feedback")
     if (not callable(verify) or not failure or not models.is_local(model) or model.get("runtime") != "managed-qwen"):
         raise PlatformError("普通重试对照需要固定的本机预检", 409)
     anchor = {key: failure[key] for key in ("request", "suite", "check_sha256", "draft_commit")}
     attempts = []
+    options = {"authorize": authorize, "max_tokens": max_tokens}
     for ordinal in (1, 2):
         receipt = {}
         try:
-            patch, receipt = development.propose(model, requirement, base, files, authorize=authorize, max_tokens=max_tokens)
+            with development.retain_precheck_attempts(attempts, anchor):
+                patch, receipt = development.propose(model, requirement, base, files, **options)
             if receipt.get("finish_reason") == "length":
                 raise development.RepairPatchError("本机模型补丁响应达到长度上限", diagnostic={"kind": "token_limit"})
             result = verify(patch)
@@ -97,13 +119,23 @@ def ordinary(model, requirement, base, files, *, authorize, max_tokens, verify):
             receipt = error.model_receipt or receipt
             issue = error.diagnostic or {"kind": "token_limit" if receipt.get("finish_reason") == "length" else "invalid_json"}
             status = "rejected"
+            kind = issue.get("kind")
+            rejection = {"kind": kind} if kind in precheck_evaluation.REJECTION_KINDS else None
         else:
             status = "check_failed" if result["returncode"] else "checked"
-            issue = precheck_repair._check_failure(result, next(iter(files))) if result["returncode"] else None
+            issue = rejection = _protected_rejection(result, files) if result["returncode"] else None
         attempts.append({"ordinal": ordinal, "purpose": "proposal", "status": status, **receipt})
+        if status == "check_failed" and issue is None:
+            raise development.RepairPatchError("受保护预检失败，无法归因于本轮补丁", diagnostic={"kind": "protected_precheck"},
+                model_receipt={**receipt, "precheck_input": anchor, "precheck_attempts": attempts})
         if issue is None:
             if ordinal == 1:
-                attempts.append(_review(model, requirement, patch, max_tokens, authorize))
+                with development.retain_precheck_attempts(attempts, anchor):
+                    attempts.append(_review(model, requirement, patch, max_tokens, authorize))
             return patch, {**receipt, "precheck_input": anchor, "precheck_attempts": attempts}
+        if ordinal == 1:
+            requirement = {**requirement, "precheck_feedback": {key: value for key, value in failure.items() if key != "draft"}}
+            if rejection is not None:
+                options["precheck_rejection"] = rejection
     raise development.RepairPatchError(issue.get("message") or "普通重试未修复固定预检", diagnostic=issue,
         model_receipt={**receipt, "precheck_input": anchor, "precheck_attempts": attempts})

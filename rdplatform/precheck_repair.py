@@ -17,7 +17,8 @@ MAX_REMOVED_LINES = 8
 MAX_SNIPPET = 900
 SYSTEM = (
     "Fix the confirmed Python requirement in the numbered retained draft. Return only a JSON edits list. "
-    "Each edit contains line, remove, and code. line is a visible line number. Use remove=0 to insert BEFORE that line; "
+    "Each edit contains line, remove, and code. Choose line only from draft rows marked with * after the number. "
+    "Return the number as an integer. Choose the statement you intend to edit. Use remove=0 to insert BEFORE that line; "
     "otherwise remove exactly that many lines starting there. Code is a short snippet with no leading indentation "
     "on its first line; use four spaces inside nested blocks. The caller adds the original line's indentation. "
     "Return only new or changed lines. Do not repeat the existing function or the file. "
@@ -40,7 +41,7 @@ LOOP_SYSTEM = (
 )
 
 
-def _schema(review, loop_fields):
+def _schema(review, loop_fields, allowed):
     if review:
         fields = {"verdict": {"type": "string", "enum": ["accept", "concern"]}, "reason": {"type": "string"}}
     elif loop_fields:
@@ -48,7 +49,8 @@ def _schema(review, loop_fields):
                                       "items": {"type": "string", "enum": loop_fields}},
                   "message": {"type": "string", "maxLength": 100}}
     else:
-        item = {"line": {"type": "integer"}, "remove": {"type": "integer"}, "code": {"type": "string"}}
+        item = {"line": {"type": "integer", "enum": sorted(allowed)}, "remove": {"type": "integer"},
+                "code": {"type": "string"}}
         fields = {"edits": {"type": "array", "minItems": 1, "maxItems": MAX_EDITS, "items": {
             "type": "object", "additionalProperties": False, "required": list(item), "properties": item}}}
     return {"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields}
@@ -61,6 +63,24 @@ def _positions(path, lines):
     except SyntaxError:
         return {index for index, line in enumerate(lines, 1) if line.strip()}
     return {node.lineno for node in ast.walk(tree) if isinstance(node, ast.stmt)}
+
+
+def _invalid_start(line, lines, allowed):
+    count = len(lines)
+    details = {"draft_line_count": count}
+    if type(line) is not int:
+        reason = "invalid_line_type"
+    else:
+        if abs(line) <= MAX_SOURCE_BYTES:
+            details["line"] = line
+        if not 1 <= line <= count:
+            reason = "out_of_range"
+        else:
+            reason = "not_statement" if lines[line - 1].strip() else "blank_line"
+        nearby = sorted(allowed, key=lambda start: (abs(start - line), start))[:4]
+        details["nearby_allowed_starts"] = sorted(nearby)
+    return diagnostic_repair.DiagnosticPatchError(
+        "invalid_edit", "Choose an intended statement start marked with * in the original draft", reason=reason, **details)
 
 
 def _loop_slots(source, requirement):
@@ -126,8 +146,9 @@ def _edit(path, source, lines, allowed, value):
         if not isinstance(edit, dict) or set(edit) != {"line", "remove", "code"}:
             raise error("invalid_schema", "Each edit must have line, remove and code")
         line, remove, code = edit["line"], edit["remove"], edit["code"]
-        if (type(line) is not int or line not in allowed or type(remove) is not int
-                or not 0 <= remove <= min(MAX_REMOVED_LINES, len(lines) - line + 1)
+        if type(line) is not int or line not in allowed:
+            raise _invalid_start(line, lines, allowed)
+        if (type(remove) is not int or not 0 <= remove <= min(MAX_REMOVED_LINES, len(lines) - line + 1)
                 or not isinstance(code, str) or re.search(r"[\x00\t\ud800-\udfff]", code)
                 or len(code.encode("utf-8")) > MAX_SNIPPET):
             raise error("invalid_edit", "Select a visible numbered statement and a short, spaces-only snippet", line=line)
@@ -135,8 +156,10 @@ def _edit(path, source, lines, allowed, value):
             raise error("empty_edit", "An insertion must contain code", line=line)
         start = line - 1
         stop = start + remove
-        if any(start == first or (start < last and first < stop) for first, last, _ in spans):
-            raise error("overlap", "Numbered edits must not overlap", line=line)
+        conflict = next((first + 1 for first, last, _ in spans if start == first or (start < last and first < stop)), None)
+        if conflict is not None:
+            raise error("overlap", "Use distinct starts and non-overlapping removals in the original draft",
+                        line=line, conflicts_with=conflict)
         indent = re.match(r"[ \t]*", lines[start]).group()
         newline = "\r\n" if lines[start].endswith("\r\n") else "\n"
         block = textwrap.dedent(code.strip("\r\n"))
@@ -194,8 +217,8 @@ def _loop_edits(value, slots, source, record, fields):
 def _check_failure(check, path):
     output = check["output"]
     evidence = {"error": "protected precheck failed", "output": output}
-    if not repair_evaluation.attributable_patch_failure(evidence):
-        raise PlatformError("受保护预检失败，无法归因于本轮补丁", 409)
+    if check["returncode"] != 1 or not repair_evaluation.attributable_patch_failure(evidence):
+        return None
     failure_lines = [line for line in output.splitlines() if line.startswith(("FAIL:", "ERROR:"))
                      or re.match(r"^[A-Za-z]+Error:", line)]
     return {"kind": "protected_precheck", "path": path, "suite": check.get("suite"),
@@ -204,7 +227,7 @@ def _check_failure(check, path):
 
 def propose(model, requirement, base, files, *, max_tokens=1100, authorize=None, verify=None):
     """Generate coordinated source edits and retain the two actual model requests."""
-    from .development import RepairPatchError, _local_repair_response
+    from .development import RepairPatchError, _local_repair_response, retain_precheck_attempts
 
     if not (models.is_local(model) and model.get("runtime") == "managed-qwen"):
         raise PlatformError("预检补丁纠错只允许受管的本机 Qwen", 403)
@@ -230,7 +253,8 @@ def propose(model, requirement, base, files, *, max_tokens=1100, authorize=None,
         packet.update(loop_source="".join(lines[start - 1:slots["step"]]), available_fields=fields,
                       before_loop=lines[slots["setup"] - 1].strip(), before_accumulation=lines[slots["step"] - 1].strip())
     else:
-        packet["draft"] = "".join(f"{line:03d} {text}" for line, text in enumerate(lines, 1))
+        packet["draft"] = "".join(f"{number:03d}{'*' if number in allowed else ' '}{line}"
+                                  for number, line in enumerate(lines, 1))
     system = LOOP_SYSTEM if selected_loop else SYSTEM
     attempts = []
     issue = previous = None
@@ -246,8 +270,9 @@ def propose(model, requirement, base, files, *, max_tokens=1100, authorize=None,
                              {"role": "user", "content": json.dumps(context, ensure_ascii=False)}],
                 "response_format": {"type": "json_schema", "json_schema": {
                     "name": "precheck_review" if review else "loop_precheck_patch" if selected_loop else "numbered_precheck_patch",
-                    "strict": True, "schema": _schema(review, fields)}}}
-        response = model_transport.chat(model, body, authorize=authorize, timeout=110)
+                    "strict": True, "schema": _schema(review, fields, allowed)}}}
+        with retain_precheck_attempts(attempts, proof):
+            response = model_transport.chat(model, body, authorize=authorize, timeout=110)
         receipt = {}
         value = None
         try:
@@ -262,9 +287,15 @@ def propose(model, requirement, base, files, *, max_tokens=1100, authorize=None,
             proposal = _edit(path, source, lines, allowed, numbered)
             selected = receipt
             check = verify(proposal) if verify else None
-            issue = _check_failure(check, path) if check and check["returncode"] != 0 else None
-            attempts.append({"ordinal": number, "status": "check_failed" if issue else "checked" if check else "decoded",
+            failed = check and check["returncode"] != 0
+            issue = _check_failure(check, path) if failed else None
+            unconfirmed = failed and issue is None
+            if unconfirmed:
+                issue = {"kind": "protected_precheck", "message": "受保护预检失败，无法归因于本轮补丁"}
+            attempts.append({"ordinal": number, "status": "check_failed" if failed else "checked" if check else "decoded",
                              "diagnostic": issue, **receipt})
+            if unconfirmed:
+                break
             previous = {"proposal": value, "protected_check": "failed" if issue else "passed" if check else "not_run"}
         except (RepairPatchError, diagnostic_repair.DiagnosticPatchError) as error:
             receipt = getattr(error, "model_receipt", None) or receipt

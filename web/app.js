@@ -1391,6 +1391,7 @@ function precheckEvaluationCard(project) {
   const labels = {queued: "排队中", running: "评测中", completed: "评测完成", cancelled: "已取消", failed: "执行失败"};
   const outcomes = {delivered: "固定提交通过", precheck_failed: "预检失败", model_rejected: "补丁被拒绝",
     execution_unconfirmed: "执行未确认", preview_passed: "仅预检通过", no_precheck: "未取得预检回执"};
+  const firstPrecheck = {passed: "通过", failed: "失败", not_run: "未运行", unconfirmed: "未确认"};
   const history = jobs.map(job => {
     const version = data.precheck_skills?.[project]?.versions[job.pending_version];
     const canRetry = canQueue && strategies.includes(job.strategy) && ["failed", "cancelled"].includes(job.status)
@@ -1401,8 +1402,9 @@ function precheckEvaluationCard(project) {
     ${job.detail ? `<p>${esc(job.detail)}</p>` : ""}
     ${(job.results ?? []).map((result, index) => `<p>${index === 0 ? "主评测" : "独立复测"} ·
       ${esc(precheckComparisonReasons[result.reason] ?? repairComparisonVerdicts[result.verdict])}</p>
-      ${table(["方案", "结果", "模型调用", "返工", "耗时（秒）"], Object.entries(result.arms).map(([name, arm]) => [
-        name === "control" ? "生效方案" : "候选", esc(outcomes[arm.outcome] ?? arm.outcome), esc(arm.calls), esc(arm.reworks),
+      ${table(["方案", "结果", "首个提案预检", "模型调用", "返工", "耗时（秒）"], Object.entries(result.arms).map(([name, arm]) => [
+        name === "control" ? "生效方案" : "候选", esc(outcomes[arm.outcome] ?? arm.outcome),
+        esc(firstPrecheck[arm.first_proposal_precheck] ?? "—"), esc(arm.calls), esc(arm.reworks),
         arm.elapsed_ms != null ? esc((arm.elapsed_ms / 1000).toFixed(3)) : "—",
       ]))}`).join("")}
     ${version ? `<p>${esc(version.id)} · ${esc(repairSkillStates[version.status] ?? version.status)}</p>` : ""}

@@ -16,7 +16,8 @@ from .domain import PlatformError, activity, entity, now
 
 BASELINE = "baseline"
 HASH = re.compile(r"[0-9a-f]{64}\Z")
-REPORT_FIELDS = ("protocol_sha256", "requests", "verification", "rejection", "elapsed_ms", "reworks")
+REPORT_FIELDS = ("protocol_sha256", "requests", "verification", "rejection", "elapsed_ms", "reworks",
+                 "first_proposal_verification")
 
 
 def _digest(value):
@@ -156,7 +157,8 @@ def _normalize_report(source, report, protocol):
             or arms["control"]["protocol_sha256"] != source["active"]["protocol_sha256"]
             or arms["candidate"]["protocol_sha256"] != protocol):
         raise PlatformError("预检修复需要原固定失败及同一对照协议下的真实独立收益", 409)
-    recorded = {name: {"checkpoint_digest": source["checkpoint"]["digest"], **{key: arm[key] for key in REPORT_FIELDS}}
+    recorded = {name: {"checkpoint_digest": source["checkpoint"]["digest"],
+                       **{key: arm[key] for key in REPORT_FIELDS if key in arm}}
                 for name, arm in arms.items()}
     return {"report": {"checkpoint": source["checkpoint"], "arms": recorded}, "id": comparison["report_sha256"],
             "verdict": comparison["verdict"], "reason": comparison["reason"]}

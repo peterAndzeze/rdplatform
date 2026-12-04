@@ -57,6 +57,64 @@ class PrecheckRepairTests(unittest.TestCase):
     def assert_replacement(self, proposal, new):
         self.assertEqual(proposal, {"edits": [{"path": PATH, "old": DRAFT, "new": new}]})
 
+    def test_numbered_schema_marks_only_the_editable_statement_starts(self):
+        first = response("invalid-comment", [{"line": 4, "remove": 1, "code": "return 'wrong'"}])
+        final = response("valid-return", [{"line": 6, "remove": 1, "code": "return value or 'unnamed'"}])
+        with patch.object(model_transport, "chat", side_effect=[first, final]) as chat:
+            propose(MODEL, REQUIREMENT, BASE, {PATH: DRAFT})
+
+        for call in chat.call_args_list:
+            body = call.args[1]
+            schema = body["response_format"]["json_schema"]["schema"]
+            line = schema["properties"]["edits"]["items"]["properties"]["line"]
+            self.assertEqual(line.get("enum"), [1, 3, 5, 6])
+            draft = json.loads(body["messages"][1]["content"])["draft"].splitlines()
+            self.assertEqual([line[:4] for line in draft], ["001*", "002 ", "003*", "004 ", "005*", "006*"])
+
+    def test_empty_or_past_end_anchor_is_explicitly_rejected_before_reproposal(self):
+        source = "def render(value):\n" + "    checkpoint = value\n" * 24 + "\n"
+        source += "    checkpoint = value\n" * 92 + "    return checkpoint\n"
+        self.assertEqual(len(source.splitlines()), 119)
+        final = response("valid-return", [{"line": 119, "remove": 1, "code": "return checkpoint or 'unnamed'"}])
+        scenarios = [(26, "blank_line", [24, 25, 27, 28]), (120, "out_of_range", [116, 117, 118, 119])]
+        for rejected, reason, nearby in scenarios:
+            with self.subTest(rejected=rejected):
+                first = response("invalid-anchor", [{"line": rejected, "remove": 1, "code": "return 'wrong'"}])
+                verify = Mock(return_value={"returncode": 0, "output": "OK", "suite": "fixed"})
+                with patch.object(model_transport, "chat", side_effect=[first, final]) as chat:
+                    proposal, receipt = propose(MODEL, REQUIREMENT, BASE, {PATH: source}, max_tokens=740, verify=verify)
+                self.assertEqual([call.args[1]["max_tokens"] for call in chat.call_args_list], [740, 740])
+                self.assertEqual(proposal["edits"][0]["new"], source.replace("return checkpoint\n", "return checkpoint or 'unnamed'\n"))
+                verify.assert_called_once_with(proposal)
+                retry = json.loads(chat.call_args.args[1]["messages"][1]["content"])["rejection"]
+                self.assertEqual(retry["kind"], "invalid_edit")
+                self.assertEqual(retry["line"], rejected)
+                self.assertEqual(retry.get("reason"), reason)
+                self.assertEqual(retry.get("nearby_allowed_starts"), nearby)
+                self.assertEqual(retry.get("draft_line_count"), 119)
+                self.assertEqual(receipt["precheck_attempts"][0]["diagnostic"], retry)
+
+    def test_overlap_identifies_both_original_line_numbers_before_reproposal(self):
+        first = response("overlap", [{"line": 5, "remove": 2, "code": "value = str(path)"},
+                                     {"line": 6, "remove": 1, "code": "return value"}])
+        final = response("corrected", [{"line": 6, "remove": 1, "code": "return value"}])
+        proposal, second = self.run_two_requests(first, final)
+        self.assert_replacement(proposal, DRAFT.replace("return f'wrong:{value}'", "return value"))
+        diagnostic = json.loads(second)["rejection"]
+        self.assertEqual((diagnostic["kind"], diagnostic["line"], diagnostic.get("conflicts_with")), ("overlap", 6, 5))
+
+    def test_execution_failure_keeps_actual_receipt_and_stops_structured_retry(self):
+        first = response("verified", [{"line": 6, "remove": 1, "code": "return value"}])
+        verify = Mock(return_value={"returncode": 2, "output": "AssertionError: runner aborted", "suite": "fixed"})
+        with patch.object(model_transport, "chat", return_value=first) as chat:
+            with self.assertRaises(PlatformError) as problem:
+                propose(MODEL, REQUIREMENT, BASE, {PATH: DRAFT}, verify=verify)
+        chat.assert_called_once()
+        verify.assert_called_once()
+        self.assertEqual(problem.exception.diagnostic["kind"], "protected_precheck")
+        self.assertEqual(problem.exception.model_receipt["request"], "verified")
+        self.assertEqual([row["status"] for row in problem.exception.model_receipt["precheck_attempts"]], ["check_failed"])
+
     def test_parseable_truncated_response_is_rejected_and_retried(self):
         first = response("length-attempt", [{"line": 6, "remove": 1, "code": "return 'truncated'"}], finish="length")
         final = response("complete-attempt", [{"line": 6, "remove": 1, "code": "return value or 'unnamed'"}])

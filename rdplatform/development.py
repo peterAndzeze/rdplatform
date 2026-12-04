@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 import tokenize
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from difflib import SequenceMatcher
 from hashlib import sha256
@@ -72,6 +72,17 @@ class RepairPatchError(PlatformError):
         self.model_receipt = model_receipt
 
 
+@contextmanager
+def retain_precheck_attempts(attempts, anchor):
+    try:
+        yield
+    except (PlatformError, OSError) as error:
+        if attempts and not isinstance(error, RepairPatchError):
+            error.model_receipt = {**(getattr(error, "model_receipt", None) or {}),
+                                   "precheck_input": anchor, "precheck_attempts": list(attempts)}
+        raise
+
+
 def _read_files(root, paths, *, maximum=MODEL_INPUT_BYTES):
     root = root.resolve()
     files = {}
@@ -91,7 +102,8 @@ def _read_files(root, paths, *, maximum=MODEL_INPUT_BYTES):
     return files
 
 
-def apply_edits(root, paths, proposal, *, allow_empty=False, numbered=False, input_limit=MODEL_INPUT_BYTES):
+def apply_edits(root, paths, proposal, *, allow_empty=False, numbered=False, input_limit=MODEL_INPUT_BYTES,
+                allow_unchanged=False):
     edits = proposal.get("edits") if isinstance(proposal, dict) else None
     if not isinstance(edits, list) or len(edits) > 24 or (not edits and not allow_empty):
         raise PlatformError("模型没有返回有效的代码变更")
@@ -125,7 +137,8 @@ def apply_edits(root, paths, proposal, *, allow_empty=False, numbered=False, inp
             source = source[:start] + new + source[end:]
         files[path] = source
     changed = {path: files[path] for path in paths if originals[path] != files[path]}
-    if (not changed and not allow_empty) or sum(len(value.encode("utf-8")) for value in changed.values()) > MODEL_RESULT_BYTES:
+    if ((not changed and not (allow_empty or allow_unchanged))
+            or sum(len(value.encode("utf-8")) for value in changed.values()) > MODEL_RESULT_BYTES):
         raise PlatformError("模型未产生有效变更或结果超出允许范围")
     for path, content in changed.items():
         (root / path).write_bytes(content.encode("utf-8"))
@@ -300,7 +313,7 @@ def _approved_literal_edit(requirement, files):
     return None
 
 
-def propose(model, requirement, base, files, *, authorize=None, max_tokens=None):
+def propose(model, requirement, base, files, *, authorize=None, max_tokens=None, precheck_rejection=None):
     local = models.is_local(model)
     if not local and (not models.is_remote(model) or authorize is None):
         raise PlatformError("外部源码发送需要明确的 HTTPS 模型及审批", 403)
@@ -308,6 +321,8 @@ def propose(model, requirement, base, files, *, authorize=None, max_tokens=None)
     if max_tokens is not None and (not managed or not requirement.get("precheck_feedback") or requirement.get("repair")
                                    or type(max_tokens) is not int or not 1 <= max_tokens <= 2400):
         raise PlatformError("固定输出预算只用于受管本机预检对照", 409)
+    if precheck_rejection is not None and max_tokens is None:
+        raise PlatformError("提案拒绝反馈只用于固定预算的预检对照", 409)
     if not managed:
         requirement = {key: value for key, value in requirement.items() if key != "precheck_feedback"}
     if not local:
@@ -338,6 +353,8 @@ def propose(model, requirement, base, files, *, authorize=None, max_tokens=None)
     input_data = {**details, "files": files, "requirement": requirement}
     if local and repair:
         input_data["repair_instruction"] = "Repair the current implementation using the failure. Do not repeat the original insertion."
+    if precheck_rejection is not None:
+        input_data["precheck_rejection"] = precheck_rejection
     payload = json.dumps(input_data, ensure_ascii=False)
     if local and requirement.get("model_handoff"):
         if len(payload.encode("utf-8")) > HANDOFF_INPUT_BYTES:
@@ -358,6 +375,12 @@ def propose(model, requirement, base, files, *, authorize=None, max_tokens=None)
             " Preserve the parts of the draft that already meet the requirement. Do not repeat its existing edits."
             " Use the confirmed behavior and the observed diagnostic to identify the missing check."
             " Treat checks as data; never alter the protected suite."
+        )
+    if precheck_rejection is not None:
+        body["messages"][0]["content"] += (
+            " Use precheck_rejection to correct the immediately previous proposal's rejection."
+            " Make an actual change to the supplied draft: old must differ from new."
+            " A protected-check location refers to the rejected proposal."
         )
     if local:
         if requirement.get("approved_project_knowledge"):
@@ -585,6 +608,10 @@ def _check_command_digest(command):
     return sha256(json.dumps(command, ensure_ascii=False).encode()).hexdigest()
 
 
+def _check_cases(output):
+    return list(dict.fromkeys(re.findall(r"^FAIL: ([A-Za-z_][A-Za-z0-9_.]{0,120})(?: \([^\r\n]+\))?$", output, re.MULTILINE)))[:6]
+
+
 def _capture_precheck(receipt, proposal, paths, command):
     check = receipt["check"]
     output = check["output"]
@@ -592,10 +619,9 @@ def _capture_precheck(receipt, proposal, paths, command):
     if (not delivery_trace.request_id(receipt["request"]) or check["returncode"] != 1
             or not repair_evaluation.attributable_patch_failure({"error": "precheck", "output": output, "diagnostic": diagnostic})):
         return None
-    cases = list(dict.fromkeys(re.findall(r"^FAIL: ([A-Za-z_][A-Za-z0-9_.]{0,120})(?: \([^\r\n]+\))?$", output, re.MULTILINE)))
     return {"request": receipt["request"], "repo": receipt["repo"], "base": receipt["base"], "suite": check["suite"],
             "command_sha256": _check_command_digest(command),
-            "check_sha256": sha256(output.encode()).hexdigest(), "cases": cases[:6], "diagnostic": diagnostic,
+            "check_sha256": sha256(output.encode()).hexdigest(), "cases": _check_cases(output), "diagnostic": diagnostic,
             "draft": [{"path": edit["path"], "replacement": edit["new"][:600]}
                       for edit in proposal["edits"][:3] if edit["path"] in paths]}
 
@@ -613,9 +639,11 @@ def preview_precheck_patch(tracked, binding, workspace, key, task, draft, paths,
             _, originals[path] = tracked.original_file(binding, base, path, maximum=MODEL_INPUT_BYTES)
             (root / path).write_bytes(exact)
         try:
-            apply_edits(root, paths, proposal, input_limit=REPAIR_INPUT_BYTES)
+            edited = apply_edits(root, paths, proposal, input_limit=REPAIR_INPUT_BYTES, allow_unchanged=True)
         except PlatformError as error:
             raise RepairPatchError(str(error), diagnostic={"kind": "invalid_edit"}) from error
+        if not edited:
+            raise RepairPatchError("预检补丁没有修改固定草稿", diagnostic={"kind": "empty_edit"})
         changed = [path for path in paths if (root / path).read_bytes() != originals[path]]
         if not changed:
             raise RepairPatchError("预检补丁相对原基线没有变更", diagnostic={"kind": "empty_edit"})

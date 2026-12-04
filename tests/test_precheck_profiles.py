@@ -1,5 +1,7 @@
+import json
 import unittest
 from contextlib import nullcontext
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -34,17 +36,99 @@ class PrecheckProfileTests(unittest.TestCase):
         self.assertNotIn("structured-v2", disabled.precheck_manifest)
 
     def test_two_ordinary_proposals_share_frozen_inputs_when_first_check_fails(self):
-        failed = {"returncode": 1, "output": "AssertionError: old", "suite": "fixed"}
+        secret = "private-value-in-traceback"
+        output = (f'FAIL: test_example (tests.Check.test_example)\nTraceback (most recent call last):\n'
+                  f'  File "/isolated/source/audit.py", line 1, in validate\n    {secret}\nAssertionError: {secret}\n')
+        failed = {"returncode": 1, "output": output, "suite": "fixed"}
+        original = {**REQUIREMENT, "precheck_feedback": {**REQUIREMENT["precheck_feedback"], "cases": ["test_previous"],
+            "draft": [{"path": "audit.py", "replacement": "rejected draft excerpt"}]}}
+        frozen = deepcopy(original)
         with patch.object(development, "propose", side_effect=[(PATCH, receipt("first")), (PATCH, receipt("second"))]) as draft:
             with self.assertRaises(development.RepairPatchError) as rejected:
-                precheck_profiles.ordinary(MODEL, REQUIREMENT, "1" * 40, FILES, max_tokens=1100,
+                precheck_profiles.ordinary(MODEL, original, "1" * 40, FILES, max_tokens=1100,
                                            authorize=None, verify=lambda _patch: failed)
         attempts = rejected.exception.model_receipt["precheck_attempts"]
         self.assertEqual([row["status"] for row in attempts], ["check_failed", "check_failed"])
-        self.assertEqual(draft.call_count, 2)
-        self.assertEqual(draft.call_args_list[0], draft.call_args_list[1])
-        self.assertEqual(draft.call_args.kwargs["max_tokens"], 1100)
+        first, second = draft.call_args_list
+        self.assertEqual(original, frozen)
+        self.assertEqual(first.args[1], frozen)
+        self.assertEqual(second.args[1], {**original, "precheck_feedback": {
+            **REQUIREMENT["precheck_feedback"], "cases": ["test_previous"],
+        }})
+        self.assertEqual((first.args[0], first.args[2:]), (second.args[0], second.args[2:]))
+        self.assertEqual([call.kwargs["max_tokens"] for call in (first, second)], [1100, 1100])
+        reason = second.kwargs["precheck_rejection"]
+        self.assertEqual(reason, {"kind": "protected_precheck", "error_type": "AssertionError",
+                                 "cases": ["test_example"], "path": "audit.py", "line": 1})
+        self.assertNotIn(secret, json.dumps(second.args[1]) + json.dumps(reason))
         self.assertEqual(rejected.exception.model_receipt["request"], "second")
+
+    def test_bounded_retry_corrects_verified_six_hundred_byte_no_op_without_copying_draft_excerpt(self):
+        excerpt = "#" * 599 + "\n"
+        source = excerpt + FILES["audit.py"]
+        requirement = {**REQUIREMENT, "precheck_feedback": {**REQUIREMENT["precheck_feedback"],
+            "draft": [{"path": "audit.py", "replacement": excerpt}]}}
+        copied = {"edits": [{"path": "audit.py", "old": excerpt, "new": excerpt}]}
+        responses = [{"id": request, "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(value)}}]}
+                     for request, value in (("first", copied), ("second", PATCH))]
+        with TemporaryDirectory() as target, patch.object(model_transport, "chat", side_effect=responses) as chat:
+            root = Path(target)
+            (root / "audit.py").write_text(source)
+            tracked = Mock()
+            tracked.snapshot.return_value = nullcontext(root)
+            tracked.original_file.side_effect = lambda _binding, commit, _path, *, maximum: (
+                "100644", (source if commit == "b" * 40 else FILES["audit.py"]).encode())
+            tracked.check_candidate.return_value = (0, "OK", 1)
+
+            def verify(value):
+                _, check = development.preview_precheck_patch(tracked, SimpleNamespace(suite="fixed"), "ws",
+                    "run", {"base": "1" * 40, "repo": "repo"}, "b" * 40, ("audit.py",), value, (), Mock(), nullcontext)
+                return check
+
+            result, proof = precheck_profiles.ordinary(MODEL, requirement, "1" * 40, {"audit.py": source},
+                max_tokens=1100, authorize=None, verify=verify)
+        self.assertEqual(result, PATCH)
+        self.assertEqual([row["status"] for row in proof["precheck_attempts"]], ["rejected", "checked"])
+        self.assertEqual(proof["precheck_input"], REQUIREMENT["precheck_feedback"])
+        tracked.commit_candidate.assert_called_once()
+        tracked.check_candidate.assert_called_once()
+        first, second = (call.args[1] for call in chat.call_args_list)
+        first_packet, second_packet = (json.loads(body["messages"][1]["content"]) for body in (first, second))
+        self.assertEqual([body["max_tokens"] for body in (first, second)], [1100, 1100])
+        self.assertEqual(first["response_format"], second["response_format"])
+        self.assertEqual(second_packet["files"], first_packet["files"])
+        self.assertEqual(second_packet["requirement"]["precheck_feedback"], REQUIREMENT["precheck_feedback"])
+        self.assertEqual(first_packet["requirement"]["precheck_feedback"]["draft"][0]["replacement"], excerpt)
+        self.assertEqual(second_packet["precheck_rejection"], {"kind": "empty_edit"})
+        self.assertIn("must differ", second["messages"][0]["content"])
+
+    def test_same_old_and_new_outside_authorized_paths_still_rejected_as_invalid(self):
+        with TemporaryDirectory() as target:
+            root = Path(target)
+            (root / "audit.py").write_text(FILES["audit.py"])
+            tracked = Mock()
+            tracked.snapshot.return_value = nullcontext(root)
+            tracked.original_file.return_value = ("100644", FILES["audit.py"].encode())
+            edits = {"edits": [{"path": "unapproved.py", "old": "'old'", "new": "'old'"}]}
+            with self.assertRaises(development.RepairPatchError) as rejected:
+                development.preview_precheck_patch(tracked, SimpleNamespace(suite="fixed"), "ws",
+                    "run", {"base": "1" * 40, "repo": "repo"}, "b" * 40, ("audit.py",), edits, (), Mock(), nullcontext)
+        self.assertEqual(rejected.exception.diagnostic, {"kind": "invalid_edit"})
+        tracked.commit_candidate.assert_not_called()
+
+    def test_non_contract_protected_failure_leaves_the_comparison_unconfirmed(self):
+        failed = {"returncode": 2, "output": "AssertionError: test runner aborted", "suite": "fixed"}
+        with patch.object(development, "propose", return_value=(PATCH, receipt("first"))) as draft:
+            with self.assertRaises(development.RepairPatchError) as unconfirmed:
+                precheck_profiles.ordinary(MODEL, REQUIREMENT, "1" * 40, FILES, max_tokens=1100,
+                                           authorize=None, verify=lambda _patch: failed)
+        draft.assert_called_once()
+        self.assertEqual(unconfirmed.exception.diagnostic, {"kind": "protected_precheck"})
+        receipt_data = unconfirmed.exception.model_receipt
+        self.assertEqual(receipt_data["precheck_input"], REQUIREMENT["precheck_feedback"])
+        self.assertEqual(receipt_data["precheck_attempts"], [
+            {"ordinal": 1, "purpose": "proposal", "status": "check_failed", **receipt("first")}
+        ])
 
     def test_first_passing_proposal_gets_actual_review_without_counting_a_rework(self):
         response = {"id": "review", "choices": [{"finish_reason": "stop", "message": {"content":
@@ -60,12 +144,31 @@ class PrecheckProfileTests(unittest.TestCase):
         self.assertEqual(result["request"], "first")
         self.assertEqual([row["purpose"] for row in result["precheck_attempts"]], ["proposal", "review"])
 
+    def test_ordinary_keeps_first_proposal_receipt_when_review_times_out(self):
+        with patch.object(development, "propose", return_value=(PATCH, receipt("first"))), \
+             patch.object(model_transport, "chat", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError) as interrupted:
+                precheck_profiles.ordinary(MODEL, REQUIREMENT, "1" * 40, FILES, max_tokens=1100, authorize=None,
+                                           verify=lambda _patch: {"returncode": 0, "output": "OK"})
+        self.assertEqual(interrupted.exception.model_receipt["precheck_attempts"], [
+            {"ordinal": 1, "purpose": "proposal", "status": "checked", **receipt("first")}
+        ])
+
     def test_ordinary_live_prompt_budget_only_changes_for_explicit_bounded_precheck(self):
         response = {"id": "proposal", "choices": [{"finish_reason": "stop", "message": {"content": '{"edits":[]}'}}]}
         with patch.object(model_transport, "chat", return_value=response) as chat:
             development.propose(MODEL, REQUIREMENT, "1" * 40, FILES)
             development.propose(MODEL, REQUIREMENT, "1" * 40, FILES, max_tokens=1100)
         self.assertEqual([call.args[1]["max_tokens"] for call in chat.call_args_list], [2400, 1100])
+        for call in chat.call_args_list:
+            packet = json.loads(call.args[1]["messages"][1]["content"])
+            self.assertNotIn("precheck_rejection", packet)
+
+    def test_retry_feedback_rejects_unbounded_calls(self):
+        with patch.object(model_transport, "chat") as chat:
+            with self.assertRaises(PlatformError):
+                development.propose(MODEL, REQUIREMENT, "1" * 40, FILES, precheck_rejection={"kind": "empty_edit"})
+        chat.assert_not_called()
 
     def test_unsupported_structured_scopes_are_refused_before_enqueue(self):
         tracked = Mock()

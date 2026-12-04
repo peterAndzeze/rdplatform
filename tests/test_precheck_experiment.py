@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from rdplatform import access, maintenance, model_transport, models, precheck_evaluation, precheck_experiment, precheck_skills
-from rdplatform.development import RepairPatchError
+from rdplatform.development import RepairPatchError, retain_precheck_attempts
 from rdplatform.domain import Actor, PlatformError
 from rdplatform.git_workspace import GitWorkspace
 from rdplatform.platform import Platform
@@ -40,6 +40,7 @@ class PrecheckExperimentTests(unittest.TestCase):
         self.preview_failure = False
         self.preview_rejected = False
         self.feedback_dependent = False
+        self.review_timeout = False
         self.mismatched_budget = False
         self.selected_feedback = []
         self.platform = Platform(root / "state", tracked_repos=self.repos, development_proposal=self.failed_proposal,
@@ -124,7 +125,10 @@ class PrecheckExperimentTests(unittest.TestCase):
                 selected = second
                 proposal = {"edits": [{**edit, "new": "print('new')"}]}
             else:
-                second = send(2, "review")
+                if self.review_timeout and name == "candidate":
+                    self.assertEqual(verify(proposal)["returncode"], 0)
+                with retain_precheck_attempts([first], proof):
+                    second = send(2, "review")
             return proposal, {**selected, "precheck_attempts": [first, second], "precheck_input": {
                 key: proof[key] for key in ("request", "suite", "check_sha256", "draft_commit")}}
 
@@ -133,6 +137,8 @@ class PrecheckExperimentTests(unittest.TestCase):
     def transport_fixture(self, _model, payload, *, authorize, **_options):
         with authorize() if authorize else nullcontext():
             self.calls.append((payload["fixture_arm"], payload["max_tokens"], payload["fixture_source"]))
+        if self.review_timeout and payload["fixture_request"] == "candidate-2":
+            raise TimeoutError("fixture review transport timed out")
         return {"id": payload["fixture_request"], "usage": {"prompt_tokens": 10, "completion_tokens": 4},
                 "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]}
 
@@ -152,6 +158,11 @@ class PrecheckExperimentTests(unittest.TestCase):
         self.assertEqual(report["arms"]["control"]["verification"]["gate"], "preview")
         candidate = report["arms"]["candidate"]["verification"]
         self.assertEqual((candidate["gate"], candidate["input"], candidate["paths"]), ("registered", "git_archive", ["app.py"]))
+        self.assertEqual(verdict["arms"]["candidate"]["first_proposal_precheck"], "passed")
+        self.assertEqual(verdict["arms"]["candidate"]["first_proposal_verification"]["request"], "candidate-1")
+        protocol = verdict["arms"]["candidate"]["protocol_sha256"]
+        normalized = precheck_skills._normalize_report(self.source, report, protocol)
+        self.assertEqual(precheck_evaluation.compare(normalized["report"]), verdict)
         self.assertEqual(self.stored_state(), state)
         self.assertEqual(GitWorkspace.git(self.repo, "for-each-ref").stdout, refs)
         self.assertNotEqual(GitWorkspace.git(self.repo, "cat-file", "-t", candidate["commit"], check=False).returncode, 0)
@@ -163,7 +174,12 @@ class PrecheckExperimentTests(unittest.TestCase):
 
         proof = report["arms"]["control"]["verification"]
         self.assertEqual((proof["gate"], proof["request"], proof["returncode"]), ("preview", "control-2", 1))
-        self.assertTrue(precheck_evaluation.compare(report)["eligible"])
+        verdict = precheck_evaluation.compare(report)
+        self.assertTrue(verdict["eligible"])
+        self.assertEqual(verdict["arms"]["control"]["first_proposal_precheck"], "not_run")
+        report["arms"]["control"]["first_proposal_verification"] = proof
+        with self.assertRaises(PlatformError):
+            precheck_evaluation.compare(report)
 
     def test_protected_rejection_still_has_the_unique_host_preview(self):
         self.preview_rejected = True
@@ -172,6 +188,16 @@ class PrecheckExperimentTests(unittest.TestCase):
 
         proof = report["arms"]["control"]["verification"]
         self.assertEqual((proof["gate"], proof["request"], proof["failure_kind"]), ("preview", "control-2", "contract"))
+
+    def test_interrupted_second_request_keeps_the_first_verified_preview(self):
+        self.review_timeout = True
+        report = precheck_experiment.run_pair(self.platform, self.actor, self.source, "candidate")
+
+        finding = precheck_evaluation.compare(report)
+        candidate = finding["arms"]["candidate"]
+        self.assertEqual((candidate["calls"], candidate["first_proposal_precheck"]), (1, "passed"))
+        self.assertEqual(candidate["first_proposal_verification"]["request"], "candidate-1")
+        self.assertEqual(finding["verdict"], "inconclusive")
 
     def test_installed_runtime_adapter_receives_the_evaluated_budget_and_protected_preview(self):
         self.feedback_dependent = True
@@ -182,6 +208,9 @@ class PrecheckExperimentTests(unittest.TestCase):
         comparison = precheck_experiment.run_pair(self.platform, self.actor, matching, "candidate")
         tested = comparison["arms"]["control"]
         self.assertEqual(tested["verification"]["request"], "control-2")
+        self.assertEqual(tested["first_proposal_verification"]["request"], "control-1")
+        self.assertEqual(tested["first_proposal_verification"]["returncode"], 1)
+        self.assertEqual(precheck_evaluation.compare(comparison)["arms"]["control"]["first_proposal_precheck"], "failed")
         self.assertEqual(self.selected_feedback, [1])
         expected_calls = [call for call in self.calls if call[0] == "control"]
         self.calls.clear()
