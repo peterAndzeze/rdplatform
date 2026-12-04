@@ -1,0 +1,110 @@
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from rdplatform import development, model_transport, precheck_experiment, precheck_profiles
+from rdplatform.domain import PlatformError
+
+
+MODEL = {"provider": "local", "id": "local-qwen", "runtime": "managed-qwen", "model": "fixture",
+         "base_url": "http://127.0.0.1:8795/v1"}
+REQUIREMENT = {"source": "Repair the confirmed failure.", "precheck_feedback": {
+    "request": "old-request", "suite": "fixed", "check_sha256": "a" * 64, "draft_commit": "b" * 40,
+}}
+FILES = {"audit.py": "print('old')\n"}
+PATCH = {"edits": [{"path": "audit.py", "old": "'old'", "new": "'new'"}]}
+
+
+def receipt(identifier):
+    return {"request": identifier, "finish_reason": "stop", "output_tokens": 22}
+
+
+class PrecheckProfileTests(unittest.TestCase):
+    def test_enabling_catalog_keeps_active_runtime_baseline_and_uses_a_bounded_control(self):
+        disabled = development.Development(None, {})
+        enabled = development.Development(None, {}, precheck_strategies=precheck_profiles.builtin())
+        base = {"strategy": "baseline", "protocol_sha256": disabled.precheck_manifest["baseline"]}
+        self.assertEqual(enabled.precheck_manifest["baseline"], base["protocol_sha256"])
+        self.assertIsNone(enabled.precheck_adapter(base))
+        self.assertIs(enabled.precheck_evaluation_adapter(base), precheck_profiles.ordinary)
+        self.assertTrue(precheck_experiment.supports_evaluation(enabled.precheck_strategies["structured-v2"][1]))
+        self.assertNotIn("structured-v2", disabled.precheck_manifest)
+
+    def test_two_ordinary_proposals_share_frozen_inputs_when_first_check_fails(self):
+        failed = {"returncode": 1, "output": "AssertionError: old", "suite": "fixed"}
+        with patch.object(development, "propose", side_effect=[(PATCH, receipt("first")), (PATCH, receipt("second"))]) as draft:
+            with self.assertRaises(development.RepairPatchError) as rejected:
+                precheck_profiles.ordinary(MODEL, REQUIREMENT, "1" * 40, FILES, max_tokens=1100,
+                                           authorize=None, verify=lambda _patch: failed)
+        attempts = rejected.exception.model_receipt["precheck_attempts"]
+        self.assertEqual([row["status"] for row in attempts], ["check_failed", "check_failed"])
+        self.assertEqual(draft.call_count, 2)
+        self.assertEqual(draft.call_args_list[0], draft.call_args_list[1])
+        self.assertEqual(draft.call_args.kwargs["max_tokens"], 1100)
+        self.assertEqual(rejected.exception.model_receipt["request"], "second")
+
+    def test_first_passing_proposal_gets_actual_review_without_counting_a_rework(self):
+        response = {"id": "review", "choices": [{"finish_reason": "stop", "message": {"content":
+                    '{"verdict":"concern","reason":"Check existing behavior"}'}}], "usage": {"completion_tokens": 20}}
+        with patch.object(development, "propose", return_value=(PATCH, receipt("first"))) as draft:
+            with patch.object(model_transport, "chat", return_value=response) as chat:
+                _, result = precheck_profiles.ordinary(MODEL, REQUIREMENT, "1" * 40, FILES, max_tokens=1100,
+                    authorize=None, verify=lambda _patch: {"returncode": 0, "output": "OK"})
+        draft.assert_called_once()
+        chat.assert_called_once()
+        self.assertEqual(chat.call_args.args[1]["max_tokens"], 1100)
+        self.assertEqual(chat.call_args.args[1]["response_format"]["json_schema"]["name"], "precheck_review")
+        self.assertEqual(result["request"], "first")
+        self.assertEqual([row["purpose"] for row in result["precheck_attempts"]], ["proposal", "review"])
+
+    def test_ordinary_live_prompt_budget_only_changes_for_explicit_bounded_precheck(self):
+        response = {"id": "proposal", "choices": [{"finish_reason": "stop", "message": {"content": '{"edits":[]}'}}]}
+        with patch.object(model_transport, "chat", return_value=response) as chat:
+            development.propose(MODEL, REQUIREMENT, "1" * 40, FILES)
+            development.propose(MODEL, REQUIREMENT, "1" * 40, FILES, max_tokens=1100)
+        self.assertEqual([call.args[1]["max_tokens"] for call in chat.call_args_list], [2400, 1100])
+
+    def test_unsupported_structured_scopes_are_refused_before_enqueue(self):
+        tracked = Mock()
+        platform = SimpleNamespace(tracked=tracked)
+        point = {"paths": ["audit.py", "other.py"], "draft": "b" * 40}
+        with self.assertRaises(PlatformError):
+            precheck_profiles.require_frozen_scope(platform, None, point, "baseline", precheck_profiles.STRUCTURED)
+        tracked.original_file.assert_not_called()
+
+        point["paths"] = ["audit.pyi"]
+        for source in (b"\xff", b"# Only a comment\n", b"a = 1\n" * 3000):
+            tracked.original_file.return_value = ("100644", source)
+            with self.assertRaises(PlatformError):
+                precheck_profiles.require_frozen_scope(platform, None, point, precheck_profiles.STRUCTURED)
+        tracked.original_file.return_value = ("100644", b"x: int\n")
+        precheck_profiles.require_frozen_scope(platform, None, point, precheck_profiles.STRUCTURED)
+        tracked.original_file.assert_called_with(None, point["draft"], "audit.pyi", maximum=16_000)
+
+    def test_live_unsupported_scope_uses_local_baseline_and_records_actual_route(self):
+        with TemporaryDirectory() as target:
+            root = Path(target)
+            tracked = Mock()
+            paths = ("audit.py", "other.py")
+            for path in paths:
+                (root / path).write_text("print('old')\n")
+            tracked.snapshot.return_value = nullcontext(root)
+            tracked.original_file.return_value = ("100644", b"print('old')\n")
+            tracked.commit_candidate.return_value = "c" * 40
+            tracked.check_candidate.return_value = (0, "OK", 1)
+            structured = Mock()
+            proposal = Mock(return_value=(PATCH, receipt("live")))
+            strategy = precheck_profiles.STRUCTURED
+            app = development.Development(tracked, {}, proposal=proposal, precheck_strategies={strategy: ("a" * 64, structured)})
+            active = {"strategy": strategy, "protocol_sha256": "a" * 64}
+            task = {"repo": "local-repo", "base": "1" * 40}
+            with patch.object(app, "_check_scope", return_value=SimpleNamespace(suite="fixed")):
+                row, _ = app._develop_repository("workspace", "run", MODEL, REQUIREMENT, task, paths, {}, (),
+                                                 Mock(), nullcontext, Mock(), None, precheck_skill=active)
+            structured.assert_not_called()
+            proposal.assert_called_once()
+            self.assertIs(proposal.call_args.kwargs["authorize"], nullcontext)
+            self.assertEqual((row["precheck_strategy"], row["destination"], row["commit"]), ("baseline", "local", "c" * 40))

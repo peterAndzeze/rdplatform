@@ -293,8 +293,14 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=Path(".data"))
     parser.add_argument("--no-demo-login", action="store_true")
     parser.add_argument("--scenario", action="store_true", help="运行门店订单验收案例并退出")
+    parser.add_argument("--precheck-evaluation", action="store_true", help="安装本机单仓预检对照协议")
     args = parser.parse_args()
-    platform = Platform(args.data_dir)
+    if args.precheck_evaluation:
+        from . import precheck_profiles
+
+        platform = Platform(args.data_dir, precheck_strategies=precheck_profiles.builtin())
+    else:
+        platform = Platform(args.data_dir)
     if args.scenario:
         data = platform.start_scenario(DEMO)
         run, skill = data["runs"]["req-042-v2"], data["evolution"]

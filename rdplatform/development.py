@@ -19,7 +19,7 @@ from types import MappingProxyType
 from .checks import isolation_available
 from .coordination import repository_plan
 from .domain import PlatformError
-from . import delivery_knowledge, delivery_trace, diagnostic_repair, expected_field_repair, model_transport, models, repair_evaluation, repair_skills, scoped_expression_repair
+from . import delivery_knowledge, delivery_trace, diagnostic_repair, expected_field_repair, model_transport, models, precheck_profiles, repair_evaluation, repair_skills, scoped_expression_repair
 
 
 PATH = re.compile(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*(/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)*\Z")
@@ -44,7 +44,7 @@ LOCAL_INSTRUCTION = (
     "Local source excerpts may contain omission markers. Never copy a marker into an edit."
 )
 HANDOFF_INPUT_BYTES = 24_000
-BASELINE_PRECHECK_SHA256 = sha256(Path(__file__).read_bytes()).hexdigest()
+BASELINE_PRECHECK_SHA256 = precheck_profiles.artifact_digest(__file__)
 
 
 def source_paths(value):
@@ -300,11 +300,14 @@ def _approved_literal_edit(requirement, files):
     return None
 
 
-def propose(model, requirement, base, files, *, authorize=None):
+def propose(model, requirement, base, files, *, authorize=None, max_tokens=None):
     local = models.is_local(model)
     if not local and (not models.is_remote(model) or authorize is None):
         raise PlatformError("外部源码发送需要明确的 HTTPS 模型及审批", 403)
     managed = local and model.get("runtime") == "managed-qwen"
+    if max_tokens is not None and (not managed or not requirement.get("precheck_feedback") or requirement.get("repair")
+                                   or type(max_tokens) is not int or not 1 <= max_tokens <= 2400):
+        raise PlatformError("固定输出预算只用于受管本机预检对照", 409)
     if not managed:
         requirement = {key: value for key, value in requirement.items() if key != "precheck_feedback"}
     if not local:
@@ -347,7 +350,7 @@ def propose(model, requirement, base, files, *, authorize=None):
     body = {"model": model["model"],
             "messages": [{"role": "system", "content": INSTRUCTION + LOCAL_INSTRUCTION if local else INSTRUCTION},
                          {"role": "user", "content": payload}],
-            "max_tokens": 2400 if local else 5000}
+            "max_tokens": max_tokens if max_tokens is not None else 2400 if local else 5000}
     if precheck:
         body["messages"][0]["content"] += (
             " The supplied files are the retained rejected draft from the original Git baseline."
@@ -609,10 +612,13 @@ def preview_precheck_patch(tracked, binding, workspace, key, task, draft, paths,
             _, exact = tracked.original_file(binding, draft, path, maximum=REPAIR_INPUT_BYTES)
             _, originals[path] = tracked.original_file(binding, base, path, maximum=MODEL_INPUT_BYTES)
             (root / path).write_bytes(exact)
-        apply_edits(root, paths, proposal, input_limit=REPAIR_INPUT_BYTES)
+        try:
+            apply_edits(root, paths, proposal, input_limit=REPAIR_INPUT_BYTES)
+        except PlatformError as error:
+            raise RepairPatchError(str(error), diagnostic={"kind": "invalid_edit"}) from error
         changed = [path for path in paths if (root / path).read_bytes() != originals[path]]
         if not changed:
-            raise RepairPatchError("预检补丁相对原基线没有变更")
+            raise RepairPatchError("预检补丁相对原基线没有变更", diagnostic={"kind": "empty_edit"})
         with candidate_write():
             commit = tracked.commit_candidate(binding, base, root, changed, key)
     require_current()
@@ -646,6 +652,12 @@ class Development:
             raise PlatformError("预检修复的运行制品与冻结版本不一致", 409)
         entry = self.precheck_strategies.get(strategy)
         return entry[1] if entry else None
+
+    def precheck_evaluation_adapter(self, skill):
+        adapter = self.precheck_adapter(skill)
+        if adapter is None and skill["strategy"] == "baseline":
+            return precheck_profiles.ordinary
+        return adapter
 
     def configure(self, workspace, run, payload, *, preview=False):
         identifier = payload.get("development_model")
@@ -910,6 +922,8 @@ class Development:
                 (root / path).write_bytes(original)
             require_current()
             files = _read_files(root, paths, maximum=maximum)
+            structured_fallback = (precheck_adapter is not None and precheck_skill
+                                   and not precheck_profiles.supports_files(precheck_skill["strategy"], files))
             if previous or feedback:
                 before = {path: self.tracked.original_file(binding, task["base"], path)[1] for path in paths}
             if previous:
@@ -924,6 +938,9 @@ class Development:
             elif previous and not diagnostic and models.is_local(model):
                 proposal, call = self._local_repair_proposal(model, requirement, task["base"], files, original,
                                                              require_current, candidate_write)
+            elif structured_fallback:
+                proposal, call = self.propose(model, requirement, task["base"], files, authorize=candidate_write)
+                call = {**call, "precheck_strategy": "baseline"}
             elif feedback and precheck_adapter is not None:
                 options = {"authorize": candidate_write}
                 if precheck_skill:
@@ -1011,6 +1028,8 @@ class Development:
             receipt["precheck_input"] = call["precheck_input"]
         if call.get("precheck_attempts"):
             receipt["precheck_attempts"] = call["precheck_attempts"]
+        if call.get("precheck_strategy"):
+            receipt["precheck_strategy"] = call["precheck_strategy"]
         if previous:
             receipt.update(previous_commit=source_commit, reused=reused)
         if repair.get("reuse_reason"):

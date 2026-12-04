@@ -4,7 +4,7 @@ import logging
 from copy import deepcopy
 from subprocess import SubprocessError
 
-from . import access, precheck_evaluation, precheck_skills
+from . import access, precheck_evaluation, precheck_profiles, precheck_skills
 from .domain import Actor, PlatformError, activity, entity, now
 
 
@@ -36,7 +36,7 @@ def available(platform, state, project):
         active = precheck_skills.snapshot(state, project, development.precheck_manifest)
     except PlatformError:
         return []
-    if not precheck_experiment.supports_evaluation(development.precheck_adapter(active)):
+    if not precheck_experiment.supports_evaluation(development.precheck_evaluation_adapter(active)):
         return []
     return sorted(key for key in development.precheck_strategies if key != active["strategy"]
                   and key != precheck_skills.BASELINE and development.precheck_manifest[key] != active["protocol_sha256"]
@@ -57,7 +57,7 @@ def request(platform, db, state, actor, payload):
         run = entity(state["runs"], payload[field], "真实交付")
         if access.project_for_run(state, run) != project:
             raise PlatformError("需要同一项目的两条失败交付", 404)
-        sources.append(freeze(platform, db, state, actor, run["key"]))
+        sources.append(freeze(platform, db, state, actor, run["key"], candidate=strategy))
     precheck_skills.require_independent_sources(*sources)
     cases = [{key: item["checkpoint"][key] for key in ("run", "requirement", "version", "repo", "draft", "failure_sha256")}
              for item in sources]
@@ -82,12 +82,13 @@ def request(platform, db, state, actor, payload):
     return _public_job(jobs[key])
 
 
-def freeze(platform, db, state, actor, run_key):
+def freeze(platform, db, state, actor, run_key, *, candidate=None):
     from . import precheck_experiment
 
     source = precheck_skills.freeze_source(db, state, actor, run_key, platform.development.precheck_manifest,
                                            max_output_tokens=OUTPUT_TOKENS)
     _, _, binding, _ = precheck_experiment.check_source(platform, db, actor, source)
+    precheck_profiles.require_frozen_scope(platform, binding, source["checkpoint"], source["active"]["strategy"], candidate)
     return {**source, "binding_sha256": precheck_experiment.binding_fingerprint(binding)}
 
 

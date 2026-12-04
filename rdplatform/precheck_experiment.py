@@ -10,7 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
 from time import monotonic_ns
 
-from . import access, delivery_trace, development, maintenance, model_transport, precheck_evaluation, precheck_skills, repair_evaluation, workflow
+from . import (access, delivery_trace, development, maintenance, model_transport, precheck_evaluation, precheck_profiles,
+               precheck_skills, repair_evaluation, workflow)
 from .domain import PlatformError, seed
 from .git_workspace import GitWorkspace, segment
 from .store import Store
@@ -308,7 +309,8 @@ def run_pair(platform, actor, source, strategy, *, authorize=None, arm_order=("c
     control = source["active"]
     candidate = {"strategy": strategy, "protocol_sha256": precheck_skills._protocol(manifest, strategy)}
     protocols = {"control": control["protocol_sha256"], "candidate": candidate["protocol_sha256"]}
-    adapters = {"control": platform.development.precheck_adapter(control), "candidate": platform.development.precheck_adapter(candidate)}
+    adapters = {"control": platform.development.precheck_evaluation_adapter(control),
+                "candidate": platform.development.precheck_evaluation_adapter(candidate)}
     if not all(supports_evaluation(adapter) for adapter in adapters.values()) or protocols["control"] == protocols["candidate"]:
         raise PlatformError("预检对照需要两种已安装的不同固定协议", 409)
 
@@ -323,6 +325,7 @@ def run_pair(platform, actor, source, strategy, *, authorize=None, arm_order=("c
             yield
 
     state, actor, binding, model = current()
+    precheck_profiles.require_frozen_scope(platform, binding, point, control["strategy"], strategy)
     scratch = Path(gettempdir()).resolve()
     if any(scratch.is_relative_to(path.resolve()) for path in (binding.path, platform.store.path.parent)):
         raise PlatformError("预检对照目录必须独立于原仓库和数据", 409)
