@@ -170,6 +170,8 @@ python3 -m rdplatform.server --port 8789 --data-dir .data
 
 本平台的自验项目使用 `ai-rd-platform` 和 `ai-rd-acceptance`。启动服务前用 `AI_RD_ACCEPTANCE_REPO` 指定独立验收仓的绝对路径，再将这两个仓库登记到同一项目。通用的本地预设通过 `RepoBinding` 和 `IntegrationBinding` 配置。联调命令只接收 JSON 清单，输出和退出码由平台记录。
 
+新生成的仓库 Git 归档检查回执带有 `receipt_schema`，当前值为 `rdplatform.git-archive/v1`。此版本要求 `input` 为 `git_archive`，`elapsed_ms` 和 `output_lines` 为非负整数。没有 `receipt_schema` 的历史回执沿用可选字段规则，即使 `input` 是 `git_archive`。独立验收程序拒绝未知版本和缺失必填字段的 v1 回执。接棒摘要、联调结果和模型预检证据各自沿用现有格式。
+
 ## 多仓自动部署到测试环境
 
 勾选「联调通过后自动部署到测试环境」，或在已验收的多仓交付页点击「部署到测试环境」。平台按项目隔离本地测试环境，校验研发联调、测试联调与各仓测试记录的完整提交组。组内 Git 制品安装后，平台记录各仓 SHA 和摘要，并从已安装制品自动运行联调契约。失败时重新检查上一组已验收制品，检查通过后一次切换当前版本。

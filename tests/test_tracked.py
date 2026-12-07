@@ -646,7 +646,14 @@ class TrackedDeliveryTests(unittest.TestCase):
         self.op("tracked_commit", run=self.run, repo="project-local", commit=commit)
         result = self.op("tracked_validate", run=self.run)
         self.assertEqual(result["status"], "tracked_verified")
-        self.assertEqual(result["validation"][0]["input"], "git_archive")
+        receipt, = result["validation"]
+        self.assertEqual(receipt["input"], "git_archive")
+        self.assertEqual(receipt["receipt_schema"], "rdplatform.git-archive/v1")
+        self.assertIs(type(receipt["elapsed_ms"]), int)
+        self.assertGreaterEqual(receipt["elapsed_ms"], 0)
+        self.assertEqual(receipt["output_lines"], 0)
+        saved, = self.system.view(self.actor)["runs"][self.run]["validation"]
+        self.assertEqual(saved, receipt)
 
     def test_managed_project_alias_does_not_bind_to_the_tracked_checkout(self):
         project = self.op("create_project", name="另一个项目", mode="new", repos="project-local")
@@ -825,6 +832,8 @@ class RoleWorkflowTests(unittest.TestCase):
         result = self.pump()
         self.assertEqual(result["workflow"]["status"], "blocked")
         self.assertEqual(result["validation"][0]["returncode"], 1)
+        self.assertEqual(result["validation"][0]["receipt_schema"], "rdplatform.git-archive/v1")
+        self.assertEqual(result["validation"][0]["output_lines"], 1)
         self.assertEqual(result["workflow"]["stages"][-1]["status"], "failed")
         self.record("print('fixed')\n")
         recovered = self.pump()

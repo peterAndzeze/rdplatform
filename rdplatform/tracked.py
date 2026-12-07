@@ -30,6 +30,9 @@ from .domain import PlatformError, activity, entity, now, text
 from .git_workspace import GIT_OBJECT_ID, GitWorkspace, segment
 
 
+GIT_ARCHIVE_RECEIPT_SCHEMA = "rdplatform.git-archive/v1"
+
+
 @dataclass(frozen=True)
 class RepoBinding:
     path: Path
@@ -343,9 +346,14 @@ class TrackedDelivery:
                 isolated=bool(binding.remote or task["change"].get("candidate_ref")))
             self._require_current(is_current)
             self._require_test_input(binding, task)
-            results.append({"repo": task["repo"], "commit": commit, "returncode": code,
-                            "passed": code == 0, "output": log, "input": "git_archive", "suite": binding.suite,
-                            "at": now(), "elapsed_ms": elapsed_ms, "elapsed_source": "monotonic", "output_sha256": sha256(log.encode('utf-8')).hexdigest(), "output_bytes": len(log.encode('utf-8')), "output_lines": log.count('\n') + (1 if log and not log.endswith('\n') else 0)})
+            output = log.encode("utf-8")
+            results.append({
+                "repo": task["repo"], "commit": commit, "returncode": code, "passed": code == 0,
+                "output": log, "input": "git_archive", "receipt_schema": GIT_ARCHIVE_RECEIPT_SCHEMA,
+                "suite": binding.suite, "at": now(), "elapsed_ms": elapsed_ms, "elapsed_source": "monotonic",
+                "output_sha256": sha256(output).hexdigest(), "output_bytes": len(output),
+                "output_lines": log.count("\n") + int(bool(log) and not log.endswith("\n")),
+            })
         return results
 
     def check_candidate(self, workspace, repo, commit, dependencies, lock_fds, *, isolated=True):
