@@ -294,11 +294,19 @@ def main():
     parser.add_argument("--no-demo-login", action="store_true")
     parser.add_argument("--scenario", action="store_true", help="运行门店订单验收案例并退出")
     parser.add_argument("--precheck-evaluation", action="store_true", help="安装本机单仓预检对照协议")
+    parser.add_argument("--precheck-contract-guard", action="store_true", help="在本机预检对照中安装回执边界候选")
     args = parser.parse_args()
+    if args.precheck_contract_guard and not args.precheck_evaluation:
+        parser.error("--precheck-contract-guard 需要 --precheck-evaluation")
     if args.precheck_evaluation:
         from . import precheck_profiles
 
-        platform = Platform(args.data_dir, precheck_strategies=precheck_profiles.builtin())
+        strategies = precheck_profiles.builtin()
+        if args.precheck_contract_guard:
+            from . import precheck_contract_runtime
+
+            strategies.update(precheck_contract_runtime.builtin())
+        platform = Platform(args.data_dir, precheck_strategies=strategies)
     else:
         platform = Platform(args.data_dir)
     if args.scenario:

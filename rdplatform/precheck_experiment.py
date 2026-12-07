@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
 from time import monotonic_ns
 
-from . import (access, delivery_trace, development, maintenance, model_transport, precheck_evaluation, precheck_profiles,
+from . import (access, delivery_trace, development, maintenance, model_transport, precheck_contract_runtime, precheck_evaluation,
                precheck_skills, repair_evaluation, workflow)
 from .domain import PlatformError, seed
 from .git_workspace import GitWorkspace, segment
@@ -341,7 +341,7 @@ def run_pair(platform, actor, source, strategy, *, authorize=None, arm_order=("c
             yield
 
     state, actor, binding, model = current()
-    precheck_profiles.require_frozen_scope(platform, binding, point, control["strategy"], strategy)
+    precheck_contract_runtime.require_frozen_scope(platform, binding, point, control["strategy"], strategy, state=state)
     scratch = Path(gettempdir()).resolve()
     if any(scratch.is_relative_to(path.resolve()) for path in (binding.path, platform.store.path.parent)):
         raise PlatformError("预检对照目录必须独立于原仓库和数据", 409)

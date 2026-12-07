@@ -1319,7 +1319,7 @@ const precheckComparisonReasons = {
   control_only_delivered: "仅生效方案完成固定交付",
   more_verified_reworks: "候选通过验收所需返工更多",
 };
-const precheckStrategies = {entrypoint: "按入口定位修复", "structured-v2": "结构化补丁"};
+const precheckStrategies = {entrypoint: "按入口定位修复", "structured-v2": "结构化补丁", "contract-guard-v1": "回执边界校验"};
 const precheckHistoryActions = {recorded: "登记待审批版本", approved: "批准并启用", rolled_back: "回退"};
 const precheckVersionLabel = (version) => version === "baseline" ? "基线" : version;
 

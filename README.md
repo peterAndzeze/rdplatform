@@ -114,6 +114,8 @@ python3 -m rdplatform.server --port 8789 --data-dir .data
 
 用 `python3 -m rdplatform.server --precheck-evaluation` 启用内置结构化补丁的评测入口。生效策略为基线时，对照在隔离环境使用普通重试协议及共同预算。首份补丁预检通过后用第二次调用复核，否则用第二次调用重试。正常岗位的普通重试沿用原预算，候选须通过评测和审批才接手实际任务。已启用的候选在重启时继续使用此启动选项。
 
+需要评测回执边界候选 `contract-guard-v1` 时，同时传入 `--precheck-evaluation --precheck-contract-guard`。对照需要一个已授权的 Python 文件，且固定草稿不超过 16 KB。候选可在原有校验旁增加明确的 Git 回执边界检查，包括保留旧格式的可选字段上限。旧回执也可能带有 `git_archive` 标记，仅凭该标记增加必填字段的需求会在对照预览时被拒绝。项目启用该候选后，超出文件支持范围的实际重试仍使用普通方案，并在回执中标明实际使用的策略。
+
 可信的本机服务启动代码也可通过 `Platform(..., precheck_strategies=...)` 安装协议。该映射以策略名为键，值为审核过的 SHA-256 制品摘要和适配器。适配器接收 `authorize`、`verify` 和 `max_tokens`，并通过受管模型传输与固定 Git 预检返回证据。
 
 ## 交付轨迹

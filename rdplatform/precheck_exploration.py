@@ -4,7 +4,7 @@ import logging
 from copy import deepcopy
 from subprocess import SubprocessError
 
-from . import access, precheck_evaluation, precheck_profiles, precheck_skills
+from . import access, precheck_evaluation, precheck_skills
 from .domain import Actor, PlatformError, activity, entity, now
 
 
@@ -130,12 +130,13 @@ def request(platform, db, state, actor, payload):
 
 
 def freeze(platform, db, state, actor, run_key, *, candidate=None):
-    from . import precheck_experiment
+    from . import precheck_contract_runtime, precheck_experiment
 
     source = precheck_skills.freeze_source(db, state, actor, run_key, platform.development.precheck_manifest,
                                            max_output_tokens=OUTPUT_TOKENS)
     _, _, binding, _ = precheck_experiment.check_source(platform, db, actor, source)
-    precheck_profiles.require_frozen_scope(platform, binding, source["checkpoint"], source["active"]["strategy"], candidate)
+    precheck_contract_runtime.require_frozen_scope(platform, binding, source["checkpoint"], source["active"]["strategy"],
+                                                 candidate, state=state)
     return {**source, "binding_sha256": precheck_experiment.binding_fingerprint(binding)}
 
 
