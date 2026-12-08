@@ -86,10 +86,6 @@ def public_release(record):
     return result
 
 
-def public_environment(env):
-    return {**env, "releases": {key: public_release(record) for key, record in env["releases"].items()}}
-
-
 class PreproductionDeployments(TestDeployments):
     environment = "preproduction"
     state_key = "preproduction_environments"
@@ -173,6 +169,21 @@ class PreproductionDeployments(TestDeployments):
             db, state, requested, project, repos=repos, environment="test", permission="read"
         ) and access.execution_allowed(
             db, state, requested, project, repos=repos, environment=self.environment, permission="request")
+
+    def workspace_environment(self, db, state, project, environment):
+        releases = {}
+        for key, record in environment["releases"].items():
+            view = public_release(record)
+            if record["status"] == WAITING:
+                run = state["runs"].get(record["run"])
+                usable = False
+                if run and release_access.tracked_release_is_current(state, run, project, record["group"]):
+                    source, remote = _test_source(state, run)
+                    usable = _matches_source(record, source, remote) and self._request_authorized(
+                        db, state, project, access.repositories(run), record["requested"])
+                view = {**view, "usable": usable}
+            releases[key] = view
+        return {**environment, "releases": releases}
 
     def _authorization_error(self, db, state, project, release):
         run = state["runs"].get(release["run"])

@@ -9,6 +9,7 @@ import {maintenanceCard, handleMaintenanceDialog, showMaintenanceToken} from "./
 import {frozenRequirementDesign, requirementDesignDependencies, requirementDesignMessages, requirementDesignPanel} from "./requirement-design.js";
 import {accessDialog, approvedTestRelease, grantPayload, projectAccessCard,
   repositoryWritePermission, runPermission, testApprovalCard, testApprovalRequest, updateRepositoryAccess} from "./access.js";
+import {renderWorkbench, workbenchRoute} from "./workbench.js";
 
 const views = {
   home: ["交付工作台", "⌂", "按需求版本查看研发任务、模型接力和发布状态。"],
@@ -247,16 +248,38 @@ function modelStatus(run) {
 }
 
 function dashboard() {
+  if (showsCaseDashboard(data)) return caseDashboard();
+  return renderWorkbench(data, workbenchSelection(), {esc, heading, card, empty, time});
+}
+
+function showsCaseDashboard(workspace) {
+  const [, view] = pathParts();
+  return workspace.workbench?.sample_available === true &&
+    (view === "case" || (view !== "project" && !workspace.workbench.projects.length));
+}
+
+function workbenchSelection() {
+  const [, view, project = "all", kind = "all"] = pathParts();
+  if (view === "project") {
+    try { return {project: decodeURIComponent(project), kind}; } catch { return {project: "all", kind}; }
+  }
+  return {project: "all", kind: "all"};
+}
+
+function caseDashboard() {
   const req = data.requirements["REQ-042"];
-  const run = caseRun(false);
+  const caseRuns = Object.values(data.runs).filter((item) => item.requirement === req?.id && item.kind !== "tracked");
+  const run = caseRuns.sort((a, b) => b.version - a.version)[0];
   const status = next(run, req);
+  const targets = new Set([req?.id, data.evolution?.id, ...caseRuns.map((item) => item.key)]);
   const stats = [
-    ["已确认需求", Object.values(data.requirements).filter((x) => x.active).length, "▤", "可查业务版本"],
+    ["已确认需求", req?.active ? 1 : 0, "▤", "可查业务版本"],
     ["交付仓库", run?.tasks.length ?? 0, "◇", "按需求版本绑定"],
     ["业务验收", `${run?.tests.filter((x) => x.passed).length ?? 0}/6`, "✓", "门店订单场景"],
     ["能力候选", data.evolution ? 1 : 0, "✧", data.evolution?.active_version === "v1" ? "已有启用版本" : "独立评测后启用"],
   ];
-  return heading("交付工作台", entry("home")[2], link("打开交付中心", "delivery")) +
+  return heading("交付工作台", entry("home")[2],
+    link("真实工作台", "home/project/all/all") + link("打开交付中心", "delivery")) +
     `<div class="metrics">${stats.map(([label, value, icon, foot]) => `<section class="card metric">
       <div><span>${label}</span><h2>${esc(value)}</h2><p class="micro">${foot}</p></div><span class="metric-icon" aria-hidden="true">${icon}</span></section>`).join("")}</div>
     <div class="grid-two">
@@ -265,12 +288,11 @@ function dashboard() {
           <h2>${esc(req.title)}</h2><p class="lead">${esc(status.detail)}</p></div><div class="actions">${status.button ?? ""} ${link("查看需求", "requirements", "light")}</div></section>`
           : card("项目接入", empty(status.detail), btn("接入项目", "ui:project", {}, "primary", canEdit()))}
         ${card("交付路径", flow(run))}
-        ${trackedLinks()}
         ${card("仓库任务", repoTable(run), link("查看证据", "delivery", "small"))}
       </div>
       <div class="stack">
         ${card("模型接力", modelStatus(run), badge("离线演练"))}
-        ${card("最近动态", timeline(data.activity))}
+        ${card("最近动态", timeline(data.activity.filter((event) => targets.has(event.target))))}
       </div>
     </div>`;
 }
@@ -1813,6 +1835,9 @@ function settings() {
 
 function render({followCapabilityLink = false} = {}) {
   if (!data) return;
+  const activeElement = document.activeElement;
+  const restoreProjectFocus = activeElement?.id === "workbench-project";
+  const workbenchFilter = activeElement?.dataset.workbenchFilter;
   const detailRows = "[data-improvement-child], [data-template-change], [data-precheck-evaluation], [data-precheck-skill]";
   const detailId = element => element.dataset.improvementChild ?? element.dataset.templateChange ??
     element.dataset.precheckEvaluation ?? element.dataset.precheckSkill;
@@ -1836,6 +1861,9 @@ function render({followCapabilityLink = false} = {}) {
     if (expanded.has(detailId(element))) element.open = true;
   }
   app.setAttribute("aria-busy", "false");
+  const focusedWorkItemControl = restoreProjectFocus ? document.getElementById("workbench-project") :
+    workbenchFilter ? app.querySelector(`[data-workbench-filter="${CSS.escape(workbenchFilter)}"]`) : null;
+  focusedWorkItemControl?.focus({preventScroll: true});
   if (followCapabilityLink && page === "capability") {
     const target = document.getElementById(location.hash.slice(1));
     target?.focus({preventScroll: true});
@@ -2454,6 +2482,10 @@ app.addEventListener("submit", async (event) => {
 });
 
 app.addEventListener("change", (event) => {
+  if (event.target.id === "workbench-project") {
+    location.hash = workbenchRoute(event.target.value, workbenchSelection().kind);
+    return;
+  }
   if (event.target.id === "template-improvement-node") {
     const {run} = JSON.parse(event.target.form.dataset.payload);
     updateTemplateImprovementValue(event.target, data.runs[run], esc);
@@ -2518,7 +2550,12 @@ function visibleWorkflowRuns(workspace) {
   }
   const page = currentPage();
   if (!["delivery", "release", "home"].includes(page)) return [];
-  const key = page === "home" ? null : pathParts()[1];
+  if (page === "home") {
+    const {mode, clients} = workspace.native_dispatch ?? {};
+    if (!showsCaseDashboard(workspace)) return [workspace.workbench, mode, clients];
+    return [workspace.workbench, ...Object.values(workspace.runs).filter((run) => run.kind !== "tracked")];
+  }
+  const key = pathParts()[1];
   const run = key ? workspace.runs[key] : Object.values(workspace.runs)
     .filter((item) => item.kind !== "tracked").sort((a, b) => b.version - a.version)[0];
   if (!run) return [];

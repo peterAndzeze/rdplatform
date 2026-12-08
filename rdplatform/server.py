@@ -33,6 +33,8 @@ STATIC = {
     "/template-improvements.js": ("template-improvements.js", "text/javascript; charset=utf-8"),
     "/maintenance.js": ("maintenance.js", "text/javascript; charset=utf-8"),
     "/access.js": ("access.js", "text/javascript; charset=utf-8"),
+    "/workbench.js": ("workbench.js", "text/javascript; charset=utf-8"),
+    "/workbench.css": ("workbench.css", "text/css; charset=utf-8"),
 }
 DEMO = Actor("本地演示管理员", "store-demo", "owner")
 LOGGER = logging.getLogger(__name__)

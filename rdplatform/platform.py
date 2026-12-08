@@ -21,6 +21,7 @@ from .git_workspace import GitWorkspace, segment
 from . import access, deployments, development, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import native_recovery, recovery_improvements, requirement_design, requirement_intake
+from . import workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
@@ -330,7 +331,8 @@ class Platform:
             workspace["native_dispatch"].update(self.dispatch.visible_dispatch(state, visible_workflows))
         for environment, field in (("test", "test_environments"), ("preproduction", "preproduction_environments")):
             workspace[field] = {
-                key: promotions.public_environment(env) if environment == "preproduction" else env
+                key: self.preproduction.workspace_environment(db, state, key, env)
+                if environment == "preproduction" else env
                 for key, env in state.get(field, {}).items()
                 if key in projects and access.allowed(
                     state, actor, key, repos=access.project_repositories(state["projects"][key]), environment=environment,
@@ -373,6 +375,7 @@ class Platform:
                 rules := conversation_events.policies(state, key, self.conversation_sources))}
         workspace["skill_policies"] = {key: self._auto_promote(state, key) for key in projects}
         workspace["integrations"] = {"versioned_templates": True, "release_skill_evolution": True, "preproduction_promotion": True, "test_deployment": True, "execution": "local_scenario", "native_workflow": True, "model_development": True, "multi_repository_development": True}
+        workspace["workbench"] = workbench.build(state, actor, workspace)
         return workspace
 
     @staticmethod

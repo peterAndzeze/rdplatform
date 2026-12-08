@@ -1,0 +1,186 @@
+.real-workbench-scope {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 16px;
+  align-items: center;
+}
+.real-workbench-scope-copy {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(125px, 1.3fr);
+  gap: 10px 20px;
+  align-items: start;
+}
+.real-workbench-scope-copy > div,
+.real-workbench-scope-copy > label {
+  min-width: 0;
+}
+.real-workbench-scope-copy strong {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.real-workbench-caption {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.real-workbench-scope select {
+  width: 100%;
+  min-height: 34px;
+  margin-top: 2px;
+  padding: 4px 8px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--paper);
+}
+.real-workbench-client {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-left: 16px;
+  border-left: 1px solid var(--edge);
+}
+.real-workbench-client-status,
+.real-workbench-client a {
+  white-space: nowrap;
+}
+.real-workbench-client a,
+.real-workbench-case a {
+  color: var(--blue);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.real-workbench-filters {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin: 13px 0;
+}
+.real-workbench-filter {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  padding: 12px 15px;
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+  background: var(--paper);
+  color: var(--muted);
+}
+.real-workbench-filter strong {
+  color: var(--ink);
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+.real-workbench-filter:hover,
+.real-workbench-filter[aria-current] {
+  border-color: var(--blue);
+  background: var(--blue-pale);
+  color: var(--blue);
+}
+.real-workbench-filter[aria-current] strong {
+  color: var(--blue);
+}
+.real-workbench-scope + .card {
+  margin-top: 13px;
+}
+.real-workbench-items {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.real-workbench-items li {
+  border-top: 1px solid var(--edge);
+}
+.real-workbench-items li > a,
+.real-workbench-item-static {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 4px;
+}
+.real-workbench-items li:last-child > * {
+  padding-bottom: 4px;
+}
+.real-workbench-items li > a:hover .real-workbench-item-copy > strong {
+  color: var(--blue);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.real-workbench-item-copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.real-workbench-item-context,
+.real-workbench-item-end {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.real-workbench-item-context {
+  margin-bottom: 4px;
+}
+.real-workbench-item-kind {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--blue-pale);
+  color: var(--blue);
+}
+.real-workbench-item-kind.execution {
+  background: #dff3ea;
+  color: var(--teal);
+}
+.real-workbench-item-kind.attention {
+  background: #fff0d8;
+  color: #8a4b0a;
+}
+.real-workbench-item-copy p {
+  margin-top: 4px;
+  color: var(--muted);
+}
+.real-workbench-item-end {
+  flex: none;
+}
+.real-workbench-arrow {
+  color: var(--blue);
+  font-size: 17px;
+}
+.real-workbench-case {
+  margin-top: 14px;
+}
+@media (max-width: 930px) {
+  .real-workbench-scope {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .real-workbench-client {
+    justify-content: space-between;
+    padding: 9px 0 0;
+    border-left: 0;
+    border-top: 1px solid var(--edge);
+  }
+}
+@media (max-width: 580px) {
+  .real-workbench-scope-copy {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .real-workbench-scope-copy label {
+    grid-column: 1 / -1;
+  }
+  .real-workbench-filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .real-workbench-items li > a,
+  .real-workbench-item-static {
+    align-items: flex-start;
+  }
+  .real-workbench-item-end {
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 2px;
+  }
+}
