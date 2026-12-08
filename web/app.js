@@ -758,7 +758,8 @@ function remoteDeliveryCard(run) {
         if (pullStates.size) {
           const observed = pullStates.get(repo.repo);
           const state = observed?.pull === repo.pull ? observed : null;
-          const label = state?.merged ? "已合并" : ({open: "已打开", closed: "已关闭"}[state?.state] ?? "待核对");
+          const prLabels = {open: "已打开", closed: "已关闭", merged: "已合并", changed: "基线或候选已变化"};
+          const label = state?.merged && state.state === "closed" ? prLabels.merged : (prLabels[state?.state] ?? "待核对");
           const stamp = githubSubscriptionTime(state?.updated_at);
           cells.push(`${label}${stamp ? `<small>${stamp}</small>` : ""}`);
         }

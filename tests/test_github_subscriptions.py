@@ -1,7 +1,11 @@
 import copy
 import unittest
+from dataclasses import replace
+from email.message import Message
+from email.utils import formatdate
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 from rdplatform import access, improvement_events, maintenance, remote_pr
@@ -16,8 +20,9 @@ class GithubSubscriptionTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.directory = temporary.name
         self.owner = Actor("Owner", "example", "owner", "owner")
+        self.actors = [self.owner]
         self.platform = Platform(self.directory, tracked_repos={})
-        maintenance.register_bootstrap(self.platform.store, (self.owner,))
+        maintenance.register_bootstrap(self.platform.store, self.actors)
         self.tasks = [{"repo": "engine", "base": "a" * 40, "change": {"commit": "b" * 40}}]
         self.key = "req-fixed-v1"
         group = commit_group(self.owner.workspace, self.key, self.tasks)
@@ -91,6 +96,97 @@ class GithubSubscriptionTests(unittest.TestCase):
     def tick(self):
         with patch.object(remote_pr, "_request", side_effect=self.remote):
             return self.platform.github_subscriptions.tick()
+
+    def test_rate_limit_headers_apply_only_to_subscription_reads(self):
+        config = replace(self.config, api_token_env=None)
+        cases = ((429, {"Retry-After": "120"}, 1120),
+                 (429, {"Retry-After": formatdate(1150, usegmt=True)}, 1150),
+                 (429, {"X-RateLimit-Reset": "1400"}, 1400),
+                 (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1400", "Retry-After": "120"}, 1400),
+                 (403, {"Retry-After": "120", "X-RateLimit-Remaining": "12", "X-RateLimit-Reset": "1400"}, 1120),
+                 (429, {}, 1060), (429, {"Retry-After": "invalid", "X-RateLimit-Reset": "9" * 20}, 1060),
+                 (403, {"X-RateLimit-Remaining": "12", "X-RateLimit-Reset": "1400"}, None))
+        for status, headers, deadline in cases:
+            values = Message()
+            for key, value in headers.items():
+                values[key] = value
+            error = HTTPError("https://api.github.com", status, "fixture", values, None)
+            with (self.subTest(status=status, headers=headers), patch.object(remote_pr, "build_opener") as opener,
+                  patch.object(remote_pr, "time", return_value=1000, create=True)):
+                opener.return_value.open.side_effect = error
+                with self.assertRaises(PlatformError) as subscription:
+                    remote_pr.subscription_pull(config, self.target)
+                self.assertEqual(getattr(subscription.exception, "retry_at", None), deadline)
+                with self.assertRaises(PlatformError) as release:
+                    remote_pr.verify_ci(config, self.target, lambda: None, observations=[])
+                self.assertFalse(hasattr(release.exception, "retry_at"))
+
+    def _enable_other_workspace(self, workspace, *, public=False):
+        actor = Actor("Other Owner", workspace, "owner", "owner")
+        self.actors.append(actor)
+        maintenance.register_bootstrap(self.platform.store, self.actors)
+        state = self.stored()
+        state.pop("github_subscriptions", None)
+        state["workspace"] = workspace
+        run = state["runs"][self.key]
+        group = commit_group(workspace, self.key, run["tasks"])
+        target = run["remote_delivery"]["repositories"][0]
+        target["branch"] = f"ci/{workspace}/{self.key}/{target['commit']}"
+        run["commit_group"] = run["remote_delivery"]["group"] = group
+        with self.platform.store.transaction() as db:
+            self.platform.store.save(db, workspace, state)
+        self.platform.apply(actor, "set_github_subscription", {"run": self.key, "enabled": True, "public": public})
+        return actor
+
+    def test_rate_limit_survives_restart_and_shares_only_its_credential(self):
+        self.enable()
+        self._enable_other_workspace("later-authenticated")
+        public_owner = self._enable_other_workspace("later-public", public=True)
+
+        def limited(config, path, **kwargs):
+            self.calls.append((config.api_token_env, path))
+            if config.api_token_env:
+                raise remote_pr.SubscriptionRateLimited(1180)
+            raise remote_pr.CIUnavailable("unrelated fixture", 502)
+
+        with (patch.dict("os.environ", {"TOKEN": "fixed-fixture-credential"}),
+              patch.object(remote_pr, "_request", side_effect=limited)):
+            self.assertTrue(self.platform.github_subscriptions.tick())
+            self.assertEqual((self.subscription()["status"], self.subscription()["next_poll"]), ("retrying", 1180))
+            self.platform = Platform(self.directory, tracked_repos={})
+            self.assertTrue(self.platform.github_subscriptions.tick())
+            self.assertTrue(self.platform.github_subscriptions.tick())
+            self.assertEqual(self.calls, [("TOKEN", "/pulls/5"), (None, "/pulls/5")])
+            with self.platform.store.transaction(write=False) as db:
+                shared = self.platform.store.load(db, "later-authenticated")
+                blocked = self.platform.github_subscriptions.public(shared, self.key)
+                self.assertEqual((blocked["status"], blocked["next_poll"], blocked["failures"], blocked["last_checked"]),
+                                 ("retrying", 1180, 0, None))
+        self.platform.apply(public_owner, "set_github_subscription", {"run": self.key, "enabled": False})
+        self.timestamp = 1180
+        with patch.dict("os.environ", {"TOKEN": "fixed-fixture-credential"}):
+            self.assertTrue(self.tick())
+        self.assertEqual(self.calls[-2:], [("TOKEN", "/pulls/5"), ("TOKEN", "/actions/workflows/7/runs")])
+        self.assertEqual(self.subscription()["status"], "active")
+
+    def test_history_limit_keeps_latest_receipt_and_retries_missing_attempt(self):
+        self.enable(public=True)
+        self.latest_attempt = 2
+        path = "/actions/runs/19/attempts/1"
+
+        def limited_history(config, requested, **kwargs):
+            if requested == path:
+                self.assertTrue(kwargs["subscription_read"])
+                raise remote_pr.SubscriptionRateLimited(1250)
+            return self.remote(config, requested, **kwargs)
+
+        with patch.object(remote_pr, "_request", side_effect=limited_history):
+            self.assertTrue(self.platform.github_subscriptions.tick())
+        self.assertEqual(self.archive(), [(2, "success")])
+        self.assertEqual((self.subscription()["status"], self.subscription()["next_poll"]), ("retrying", 1250))
+        self.timestamp = 1250
+        self.assertTrue(self.tick())
+        self.assertEqual(self.archive(), [(1, "failure"), (2, "success")])
 
     def test_completed_delivery_polls_without_credentials_and_recovers_after_reopen(self):
         initial_workflow = copy.deepcopy(self.stored()["runs"][self.key]["workflow"])

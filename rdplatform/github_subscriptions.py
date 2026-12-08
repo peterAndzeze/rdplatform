@@ -3,8 +3,10 @@
 import logging
 import os
 from dataclasses import replace
+from hashlib import sha256
 from threading import Lock
 from time import time
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import access, improvement_events, maintenance, remote_pr
@@ -24,6 +26,14 @@ class SubscriptionChanged(Exception):
     """The consent, delivery identity, or active process changed during collection."""
 
 
+def _rate_limit_key(config):
+    url = urlsplit(config.api_url)
+    origin = url.scheme, url.hostname, url.port or (443 if url.scheme == "https" else 80)
+    credential = os.environ.get(config.api_token_env, "") if config.api_token_env else None
+    # Repository aliases and environment variable names can reference the same credential.
+    return sha256(repr((origin, credential)).encode()).hexdigest()
+
+
 class GithubSubscriptions:
     def __init__(self, store, tracked):
         self.store, self.tracked = store, tracked
@@ -32,6 +42,9 @@ class GithubSubscriptions:
         self.interval = None if value is None else int(value)
         if self.interval is not None and not 10 <= self.interval <= 3600:
             raise ValueError("GitHub 补查间隔须为 10 至 3600 秒")
+        with self.store.transaction() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS github_subscription_cooldowns "
+                       "(credential_scope TEXT PRIMARY KEY, retry_at REAL NOT NULL)")
 
     @staticmethod
     def public(state, key):
@@ -126,6 +139,20 @@ class GithubSubscriptions:
                             due = workspace, key, row
         return due
 
+    def _cooldown(self, credential_scope):
+        with self.store.transaction(write=False) as db:
+            row = db.execute("SELECT retry_at FROM github_subscription_cooldowns WHERE credential_scope=? AND retry_at>?",
+                             (credential_scope, time())).fetchone()
+        return row[0] if row else None
+
+    def _remember_cooldown(self, credential_scope, retry_at):
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM github_subscription_cooldowns WHERE retry_at<=?", (time(),))
+            db.execute("""
+                INSERT INTO github_subscription_cooldowns (credential_scope, retry_at) VALUES (?, ?)
+                ON CONFLICT (credential_scope) DO UPDATE SET retry_at=MAX(retry_at, excluded.retry_at)
+            """, (credential_scope, retry_at))
+
     def _collect(self, workspace, key, snapshot, stopped):
         def current():
             if stopped is not None and stopped.is_set():
@@ -140,15 +167,28 @@ class GithubSubscriptions:
             known = improvement_events.known_ci(state, run)
             configs = self._configs(state, snapshot["targets"], snapshot["public"])
         snapshots, observations = {}, []
+        cooldowns = []
+        attempted = succeeded = ordinary_failure = False
         failed = False
         for repo, target in snapshot["targets"].items():
             config = configs[repo]
+            credential_scope = _rate_limit_key(config)
+            if (retry_at := self._cooldown(credential_scope)) is not None:
+                cooldowns.append(retry_at)
+                continue
             try:
                 current()
+                attempted = True
                 snapshots[repo] = remote_pr.subscription_pull(config, target)
                 remote_pr.subscription_ci(config, target, current, observations, known.get(repo, {}))
-            except PlatformError:
+            except remote_pr.SubscriptionRateLimited as error:
+                self._remember_cooldown(credential_scope, error.retry_at)
+                cooldowns.append(error.retry_at)
                 failed = True
+            except PlatformError:
+                failed = ordinary_failure = True
+            else:
+                succeeded = True
         current()
         with self.store.transaction() as db:
             if stopped is not None and stopped.is_set():
@@ -163,12 +203,18 @@ class GithubSubscriptions:
                 if not prior or prior["updated_at"] <= entry["updated_at"]:
                     visible[repo] = entry
             clock = time()
-            row.update(last_checked=clock, repositories=[visible[repo] for repo in sorted(visible)])
-            if failed:
-                row.update(status="retrying", failures=row["failures"] + 1,
-                           next_poll=clock + RETRY_DELAYS[min(row["failures"], len(RETRY_DELAYS) - 1)])
+            interval = self.interval or (PUBLIC_INTERVAL if row["public"] else AUTHENTICATED_INTERVAL)
+            row["repositories"] = [visible[repo] for repo in sorted(visible)]
+            if attempted:
+                row["last_checked"] = clock
+            if failed or cooldowns:
+                deadlines = cooldowns
+                if ordinary_failure:
+                    deadlines.append(clock + RETRY_DELAYS[min(row["failures"], len(RETRY_DELAYS) - 1)])
+                elif succeeded:
+                    deadlines.append(clock + interval)
+                row.update(status="retrying", failures=row["failures"] + int(failed), next_poll=min(deadlines))
             else:
-                interval = self.interval or (PUBLIC_INTERVAL if row["public"] else AUTHENTICATED_INTERVAL)
                 row.update(status="active", failures=0, last_success=clock, next_poll=clock + interval)
             self.store.save(db, workspace, state)
 

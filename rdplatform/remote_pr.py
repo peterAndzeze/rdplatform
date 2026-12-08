@@ -5,10 +5,12 @@ import os
 import re
 import subprocess
 from dataclasses import asdict, dataclass
+from email.utils import parsedate_to_datetime
 from errno import EHOSTUNREACH, ENETDOWN, ENETUNREACH
 from hashlib import sha256
 from http.client import IncompleteRead
 from socket import EAI_AGAIN, gaierror
+from time import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener
@@ -38,6 +40,12 @@ class CIFailed(CIPending):
 
 class CIUnavailable(CIPending):
     priority = 2
+
+
+class SubscriptionRateLimited(PlatformError):
+    def __init__(self, retry_at):
+        super().__init__("GitHub 订阅暂受 API 限流", 429)
+        self.retry_at = retry_at
 
 
 @dataclass(frozen=True)
@@ -103,7 +111,7 @@ def plan(tracked, workspace, tasks):
     return frozen
 
 
-def _request(config, path, *, query=None, payload=None, ci_read=False):
+def _request(config, path, *, query=None, payload=None, ci_read=False, subscription_read=False):
     ci_read = ci_read and payload is None
     url = f"{config.api_url}/repos/{config.repository}{path}"
     if query:
@@ -132,12 +140,39 @@ def _request(config, path, *, query=None, payload=None, ci_read=False):
         return json.loads(raw)
     except (OSError, ValueError, IncompleteRead) as error:
         if isinstance(error, HTTPError):
+            retry_at = _subscription_retry_at(error) if subscription_read and payload is None else None
             error.close()
+            if retry_at is not None:
+                raise SubscriptionRateLimited(retry_at) from error
         if ci_read and _temporary_ci_error(error):
             raise CIUnavailable(f"托管 CI 核验暂不可用 · {config.repository}", 502) from error
         if isinstance(error, IncompleteRead):
             raise
         raise PlatformError("远程 PR 或 CI 服务未返回可验证回执", 502) from error
+
+
+def _subscription_retry_at(error):
+    headers = error.headers or {}
+    retry = headers.get("Retry-After", "").strip()
+    remaining = headers.get("X-RateLimit-Remaining", "").strip()
+    if error.code != 429 and (error.code != 403 or not (retry or remaining == "0")):
+        return None
+
+    clock = time()
+    deadlines = []
+    reset = headers.get("X-RateLimit-Reset", "").strip()
+    if (remaining == "0" or error.code == 429 and not remaining) and re.fullmatch(r"[0-9]{1,12}", reset):
+        deadlines.append(int(reset))
+    if re.fullmatch(r"[0-9]{1,12}", retry):
+        deadlines.append(clock + int(retry))
+    elif retry:
+        try:
+            date = parsedate_to_datetime(retry)
+            if date.tzinfo is not None:
+                deadlines.append(date.timestamp())
+        except (ValueError, OverflowError):
+            pass
+    return max((deadline for deadline in deadlines if deadline > clock), default=clock + 60)
 
 
 def _temporary_ci_error(error):
@@ -374,9 +409,10 @@ def verify_bundle(tracked, workspace, run, tasks, policy, delivery, current, *, 
     return {"group": expected, "repositories": receipts, "at": now()}
 
 
-def _latest_ci(config, target, workflow, known, *, ci_read):
+def _latest_ci(config, target, workflow, known, *, ci_read, subscription_read=False):
     page = _request(config, f"/actions/workflows/{workflow}/runs", query={
-        "branch": target["branch"], "head_sha": target["commit"], "event": "push", "per_page": 100}, ci_read=ci_read)
+        "branch": target["branch"], "head_sha": target["commit"], "event": "push", "per_page": 100},
+        ci_read=ci_read, subscription_read=subscription_read)
     runs = page.get("workflow_runs") if isinstance(page, dict) else None
     if (not isinstance(runs, list) or any(not isinstance(row, dict) for row in runs)
             or type(page.get("total_count", len(runs))) is not int):
@@ -409,7 +445,7 @@ def _latest_ci(config, target, workflow, known, *, ci_read):
             "status": status, "conclusion": conclusion}
 
 
-def _backfill_ci(config, target, latest, known, current):
+def _backfill_ci(config, target, latest, known, current, *, subscription_read=False):
     archived = known.get("archived_attempts", ()) if known and known["id"] == latest["id"] else ()
     latest_attempt = latest["run_attempt"]
     start = max(1, latest_attempt - MAX_CI_BACKFILL_ATTEMPTS)
@@ -419,7 +455,10 @@ def _backfill_ci(config, target, latest, known, current):
             continue
         current()
         try:
-            row = _request(config, f"/actions/runs/{run_id}/attempts/{attempt}", ci_read=True)
+            row = _request(config, f"/actions/runs/{run_id}/attempts/{attempt}", ci_read=True,
+                           subscription_read=subscription_read)
+        except SubscriptionRateLimited:
+            raise
         except PlatformError:
             # Historical read errors must not override the current CI decision.
             continue
@@ -495,7 +534,7 @@ def verify_ci(config, target, current, *, observations=None, known=None):
 
 def subscription_pull(config, target):
     """Read lifecycle metadata without using it as a release decision."""
-    pull = _request(config, f"/pulls/{target['pull']}", ci_read=True)
+    pull = _request(config, f"/pulls/{target['pull']}", ci_read=True, subscription_read=True)
     if not isinstance(pull, dict):
         raise PlatformError("订阅的远程 PR 回执格式不合法", 409)
     head, base = pull.get("head"), pull.get("base")
@@ -526,14 +565,16 @@ def subscription_ci(config, target, current, observations, known):
         current()
         previous = known.get(workflow)
         try:
-            latest = _latest_ci(config, target, workflow, previous, ci_read=True)
+            latest = _latest_ci(config, target, workflow, previous, ci_read=True, subscription_read=True)
         except CIUnavailable:
             unavailable = True
             continue
         except CIPending:
             continue
-        observations.extend({**target, "receipt": historical, "backfill": True}
-                            for historical in _backfill_ci(config, target, latest, previous, current))
-        observations.append({**target, "receipt": latest})
+        try:
+            observations.extend({**target, "receipt": historical, "backfill": True} for historical in
+                                _backfill_ci(config, target, latest, previous, current, subscription_read=True))
+        finally:
+            observations.append({**target, "receipt": latest})
     if unavailable:
         raise CIUnavailable("至少一个托管工作流暂不可读", 502)
