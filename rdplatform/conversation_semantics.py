@@ -26,13 +26,15 @@ STATUS_QUESTION = re.compile(
     r"|(?:是否|有没有)(?:已经|顺利)?(?:跑完|跑通|完成|结束|恢复|通过|解决)"
     r"|(?:处理到|进行到|跑到)(?:了)?哪(?:里|儿|一步)"
     r"|(?:什么时候|何时|还能)(?:能)?(?:修好|恢复|跑完|解决|通过)"
+    r"|(?:什么时候|何时)(?:能|才能)?(?:把|将)[^，,。！？!?]{1,28}(?:修好|恢复|跑完|解决|通过)"
     r"|(?:怎么|为什么|为何|为啥)(?:还|仍|至今)?(?:没(?:有|能)?|未)(?:跑完|跑通|完成|恢复|通过|修好|解决)"
     r"|\b(?:has|have|did)\b.{0,28}\b(?:finished|completed|resumed|passed)\b",
     re.IGNORECASE,
 )
 FOLLOWUP_QUESTION = re.compile(
     r"^\s*(?:(?:那)?(?:现在|这次|这项|这个|刚才|它|目前|怎么|为什么|为何|为啥)"
-    r"|(?:请|麻烦)?(?:接着|继续)(?:把|处理|修复|完成|跟进|解决)?(?:这个|这项|原|上轮|刚才|它))"
+    r"|(?:什么时候|何时)(?:能|才能)?(?:把|将)"
+    r"|(?:请|麻烦)?(?:接着|继续)(?:把|处理|修复|完成|跟进|解决)?(?:这个|这项|这轮|这次|原|上轮|刚才|它))"
 )
 REPAIR_REQUEST = re.compile(
     r"(?:先|优先|请|麻烦|帮我|尽快|接着|继续)(?:先|本轮)?\s*"
@@ -42,6 +44,12 @@ REPAIR_REQUEST = re.compile(
     r"|\b(?:please |first )?(?:resume|rerun|fix)\b",
     re.IGNORECASE,
 )
+DECLINED_ACTION = re.compile(
+    r"(?:不必|无需|不用|不需要|不要|别)(?:现在|马上|立即|急着|着急)?(?:再|接着|继续)?\s*"
+    r"(?:解决|修复|修好|处理|恢复|排查|定位|跑完|跑通|做完|完成|复跑|重跑|开发|检查|往下推)"
+    r"|\b(?:no need to|do not|don't)\s+(?:(?:now|continue)\s+)?(?:resume|rerun|fix)\b",
+    re.IGNORECASE,
+)
 QUOTED = re.compile(r'「[^」]*」|『[^』]*』|“[^”]*”|"[^"\n]*"|`[^`]*`')
 MARKDOWN_QUOTE = re.compile(
     r"^[ \t]*>[^\n]*|^[ \t]*(?P<fence>```|~~~)[^\n]*(?:\n[\s\S]*?(?:^[ \t]*(?P=fence)[ \t]*$|\Z))?",
@@ -49,7 +57,7 @@ MARKDOWN_QUOTE = re.compile(
 )
 EXAMPLE = re.compile(r"(?:示例|例句|用例|举例|例如|引用)(?:如下)?\s*[：:]|^\s*(?:假如|假设|设想|如果(?:下回|下次|以后))")
 REAL_WORK = re.compile(r"(?:实际情况|实际问题|实际工作|实际上|当前实际|真实(?:问题|情况)|回到当前)[：:]?")
-NEW_WORK = re.compile(r"新(?:的)?(?:任务|需求|工作|项目)|下一(?:项|个|轮)|另(?:一|个)(?:项)?(?:任务|需求)")
+NEW_WORK = re.compile(r"新(?:的)?(?:任务|需求|工作|项目)|下一(?:项|个|轮|条)|另(?:一|个)(?:项)?(?:任务|需求)")
 RESOLVED = re.compile(r"(?:已经|现已|已)(?:恢复|通过|解决|跑通|完成|修复|修好|结束)|(?:恢复|通过|跑通)了")
 WORK_OBJECT = re.compile(r"联调|测试|检查|回归|验收|交付|构建|提交|回执|部署|流水线")
 WORK_REFERENCE = re.compile(
@@ -107,10 +115,14 @@ def _model(platform, workspace):
     return model if model and model.get("runtime") == managed_qwen.RUNTIME else None
 
 
-def _progress_anchor(state, run, receipts):
-    active = {row.get("diagnosis_anchor", row["reference"]) for row in receipts
-              if conversation_turns._blocked(state, run, row)}
-    return next(iter(active)) if len(active) == 1 else None
+def _blocker_scope(state, run, receipts):
+    return frozenset((row["reference"], row.get("diagnosis_anchor", row["reference"])) for row in receipts
+                     if conversation_turns._blocked(state, run, row))
+
+
+def _progress_anchor(blockers):
+    anchors = {anchor for _, anchor in blockers}
+    return next(iter(anchors)) if len(anchors) == 1 else None
 
 
 def _local_result(model, name, schema, instruction, evidence, authorize, *, timeout):
@@ -188,7 +200,8 @@ def _work_link(failure, action):
 
 def _paired_work(clauses):
     blocks = [re.split(r"[,，]", line) for line in clauses]
-    actions = [[part for part in row if STATUS_QUESTION.search(part) or REPAIR_REQUEST.search(part)] for row in blocks]
+    actions = [[part for part in row if not DECLINED_ACTION.search(part)
+                and (STATUS_QUESTION.search(part) or REPAIR_REQUEST.search(part))] for row in blocks]
     eligible = []
     for index, clause in enumerate(clauses):
         failure = [part for part in blocks[index] if USER_BLOCKER.search(part)]
@@ -289,63 +302,68 @@ def receive(platform, source, payload):
                 return "ignored"
             if last["status"] == "finished":
                 return "duplicate"
+            if last["status"] == "discarded":
+                return "ignored"
         if any(row.get("semantic_analysis", {}).get("until", 0) > time()
                and row["semantic_analysis"]["revision"] == revision for row in inbox.values()):
             raise PlatformError("该来源的本机研判正在运行，请稍后重试", 503)
         model = _model(platform, workspace)
         if not model:
             raise PlatformError("本机语义模型暂不可用，请重试该回执", 503)
-        blocked = any(conversation_turns._blocked(state, run, item) for item in receipts)
-        progress_anchor = _progress_anchor(state, run, receipts)
+        blockers = _blocker_scope(state, run, receipts)
+        progress_anchor = _progress_anchor(blockers)
         token = uuid4().hex
         turn["semantic_analysis"] = {"status": "running", "revision": revision, "digest": digest,
                                      "token": token, "until": time() + LEASE_SECONDS}
         store.save(db, workspace, state)
 
-    def active(state):
-        target = _current(platform, state, source, payload)
-        if not target:
-            return None
-        analysis = target[2].get("semantic_analysis", {})
-        if analysis.get("token") != token or analysis.get("until", 0) <= time():
-            return None
-        if progress_anchor is not None and _progress_anchor(state, target[0], target[3]) != progress_anchor:
-            return None
-        return target
+    def inputs_current(state, target):
+        return _model(platform, workspace) == model and _blocker_scope(state, target[0], target[3]) == blockers
 
     @contextmanager
     def authorize():
         with store.transaction() as db:
-            if not active(store.load(db, workspace)) or _model(platform, workspace) != model:
+            state = store.load(db, workspace)
+            target = _current(platform, state, source, payload)
+            lease = target[2].get("semantic_analysis", {}) if target else {}
+            if lease.get("token") != token or lease["until"] <= time() or not inputs_current(state, target):
                 raise PlatformError("语义授权或回执已变化", 409)
             yield
 
     suggestion = None
     try:
-        suggestion = _suggest(model, excerpts, blocked, authorize, progress_allowed=progress_anchor is not None)
-    except PlatformError:
-        return "ignored"
-    except (IndexError, KeyError, TypeError, OSError, ValueError):
+        suggestion = _suggest(model, excerpts, bool(blockers), authorize, progress_allowed=progress_anchor is not None)
+    except (PlatformError, IndexError, KeyError, TypeError, OSError, ValueError):
         pass
 
     with store.transaction() as db:
         state = store.load(db, workspace)
-        target = active(state)
-        if not target or _model(platform, workspace) != model:
+        inbox = conversation_turns._inbox(state or {}, scope["project"]).get(source, {})
+        turn = inbox.get(payload["message"], {})
+        lease = turn.get("semantic_analysis", {})
+        target = _current(platform, state, source, payload)
+        if lease.get("token") != token:
+            if target and lease.get("revision") == revision and hmac.compare_digest(lease["digest"], digest):
+                if lease["status"] == "finished":
+                    return "duplicate"
+                if lease["status"] in ("running", "retry"):
+                    raise PlatformError("本机研判尚未完成，请按原内容重试该回执", 503)
             return "ignored"
-        run, inbox, turn, _ = target
-        if suggestion:
+        analysis = {"revision": revision, "digest": digest, "at": now()}
+        if not target:
+            turn["semantic_analysis"] = {**analysis, "status": "discarded"}
+            store.save(db, workspace, state)
+            return "ignored"
+        if suggestion and lease["until"] > time() and inputs_current(state, target):
+            run, inbox, turn, _ = target
             if suggestion["category"] == "progress":
                 suggestion["blocker"] = progress_anchor
             suggestion["request"] = token
-            turn["semantic_analysis"] = {"status": "finished", "revision": revision, "digest": digest,
-                                         "suggestion": suggestion, "at": now()}
+            turn["semantic_analysis"] = {**analysis, "status": "finished", "suggestion": suggestion}
             result = conversation_turns._complete(state, platform.conversation_sources, source, payload, run, inbox, turn,
                                                  semantic=suggestion)
-        else:
-            turn["semantic_analysis"] = {"status": "retry", "revision": revision, "digest": digest, "at": now()}
-            result = "observed"
+            store.save(db, workspace, state)
+            return result
+        turn["semantic_analysis"] = {**analysis, "status": "retry"}
         store.save(db, workspace, state)
-    if not suggestion:
-        raise PlatformError("本机模型暂未返回可核对结果，请重试该回执", 503)
-    return result
+    raise PlatformError("本机研判暂未生成可核对的当前结果，请按原内容重试该回执", 503)

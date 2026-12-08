@@ -294,6 +294,16 @@ PR 评审来源的岗位指引候选可以选用一条本机 Git 失败作为比
 
 Codex 本地会话可用 `python3 -m rdplatform.conversation_forwarder --help` 接入签名入口。来源的 `kind` 设为 `session`，`channel` 设为该 JSONL 首行的会话 ID。所有者启用会话来源和语义授权后，操作者指定当前交付和回执、原消息行号及字符范围。行号从 1 开始，字符范围从 0 开始且不含结束位置。先选择可见的 AI 回复，再选择关联的用户发言。每段节选须落在单个可见文本块。转发器通过签名质询验证 `127.0.0.1` 上的平台接收端，再在同一连接发送节选。可传入来源内稳定的 `--participant`，平台只接收它的带密钥摘要。签名密钥通过来源绑定的环境变量提供。
 
+需要持续转发时，用 `conversation_forwarder enqueue` 把明确选中的轮次写入本机队列，启动 `serve` 处理队列。发送端逐份记录接收确认。平台暂时无法连接、确认响应中断或本机 Qwen 暂不可用时，发送端使用原轮次 UUID 自动补交。重新启动发送端时使用相同的队列目录和来源密钥。
+
+```bash
+python3 -m rdplatform.conversation_forwarder enqueue --help
+python3 -m rdplatform.conversation_forwarder serve --outbox .data/conversation-outbox
+python3 -m rdplatform.conversation_forwarder status --outbox .data/conversation-outbox
+```
+
+队列保留待提交选段的位置、带密钥的内容摘要、必要的授权坐标和进度。会话节选、签名密钥和参与者原始标识留在原来源或其进程环境中。发送前重新核对选段和本机接收端。授权或原选段失效时停止该轮提交。建议继续由人工复核，采纳率以已复核的候选为分母，返工以登记的 Git 验收回执计数。
+
 项目所有者可在能力中心启用本机 PR 研判并设置每 24 小时尝试上限。拥有当前仓库和测试证据读取权限的研发员工领取任务，按已登记 PR、提交和签名正文摘要读取该条评论。常规确认走确定规则，其他评论由本机 Qwen 返回分类并核对原文引用。界面展示建议和回执，成员核对原 PR 后作出分派决定。评论正文保留在来源端。平台持久化租约和尝试次数，执行中断后可在租约到期时续跑。连续三次未完成交给人工，可在额度内重新排队。签名编辑会重新核对，签名删除会撤销待处理的建议和派生任务。能力中心列出最近 24 小时的建议来源、人工复核与采纳分母，以及当前待接管数。[GitHub 评审评论 API](https://docs.github.com/en/rest/pulls/comments)
 
 ## 运行范围

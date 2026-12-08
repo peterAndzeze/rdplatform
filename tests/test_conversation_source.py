@@ -99,8 +99,8 @@ class ConversationSourceTests(unittest.TestCase):
     def test_progress_requires_one_frozen_diagnosis(self):
         receipts = [{"reference": "A"}, {"reference": "B"}, {"reference": "dup", "diagnosis_anchor": "A"}]
         with patch("rdplatform.conversation_turns._blocked", return_value=True):
-            self.assertIsNone(conversation_semantics._progress_anchor({}, {}, receipts))
-            self.assertEqual(conversation_semantics._progress_anchor({}, {}, [receipts[0], receipts[2]]), "A")
+            self.assertIsNone(conversation_semantics._progress_anchor(conversation_semantics._blocker_scope({}, {}, receipts)))
+            self.assertEqual(conversation_semantics._progress_anchor(conversation_semantics._blocker_scope({}, {}, [receipts[0], receipts[2]])), "A")
 
     def test_neutral_first_call_recovers_an_explicit_status_question_only(self):
         inquiry = "先确认一下刚刚中断的集成检查跑完没有。通过后再登记发布回执。"
@@ -149,6 +149,9 @@ class ConversationSourceTests(unittest.TestCase):
             ("上轮验收没通过。请接着处理这个失败。", "neutral", 0, 1, "progress", 2),
             ("刚才的例行验收中断了，请接着把固定检查跑完。", "neutral", 0, 1, "progress", 2),
             ("全量检查在校验环节卡着，怎么还没跑完？", "neutral", 0, 1, "progress", 2),
+            ("这次转发的断连恢复检查卡住了，原来的验收还没跑通。请继续处理这轮断连恢复并复跑。", "neutral", 0, 1, "progress", 2),
+            ("刚才同一组固定检查中断了，现在还没恢复。什么时候能把这轮验收跑完？", "neutral", 0, 1, "progress", 2),
+            ("之前联调失败。什么时候能把下一条需求验收跑完？", "progress", 1, 1, "neutral", 1),
             ("这轮对账中断了，请继续这轮。", "neutral", 0, 1, "progress", 2),
             ("昨天验收没通过，接着把新需求梳理出来。", "progress", 1, 1, "neutral", 1),
             ("现在跑完了吗？上一轮验收刚才中断了。", "neutral", 0, 2, "progress", 2),
@@ -170,6 +173,24 @@ class ConversationSourceTests(unittest.TestCase):
                     self.assertEqual(result["evidence_offset"], first_sentence + 1 if verification == 2 else 0)
                 if calls == 2 and expected == "progress":
                     self.assertIs(chat.call_args.kwargs["authorize"], nullcontext)
+
+    def test_status_report_explicitly_declining_action_cannot_be_promoted_to_reminder(self):
+        cases = (
+            ("例行同步，这轮联调仍没通过，我只是记录，不用继续修复原联调。", "neutral", 1),
+            ("这轮检查没有通过。暂时不需要重跑原检查。", "neutral", 1),
+            ("这轮联调仍没通过，不用重新建任务，请继续修复原联调。", "progress", 2),
+        )
+        for user, category, calls in cases:
+            with self.subTest(user=user), patch("rdplatform.model_transport.chat", side_effect=[
+                self.model_result({"category": "progress", "segment": 1}),
+                self.model_result({"segment": 1}),
+            ]) as chat:
+                result = conversation_semantics._suggest(
+                    {"provider": "local", "model": "Qwen"}, {"user": user, "assistant": "已登记未结检查回执。"},
+                    True, nullcontext,
+                )
+                self.assertEqual(result["category"], category)
+                self.assertEqual(chat.call_count, calls)
 
     def test_confirmed_citation_starts_after_excluded_example_in_same_sentence(self):
         user = "例如：演练失败，实际情况：本轮联调没有通过，请修复原联调。"
