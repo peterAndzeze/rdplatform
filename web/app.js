@@ -319,7 +319,7 @@ function requirements() {
       ? btn("添加过期券规则", "demo_revision") : "") : "";
   const confirm = latest.status === "draft" && rev.number === latest.number ?
     btn(`确认 v${rev.number}`, "confirm", {requirement: req.id, version: rev.number}, "primary", canEdit()) : "";
-  const design = btn("需求核对与设计", "preview_requirement_design", {requirement: req.id, version: rev.number}, "", !req.sample);
+  const design = btn("需求核对与设计", "preview_requirement_design", {requirement: req.id, version: rev.number, impact: true}, "", !req.sample);
   const versions = req.revisions.map((item) => link(`v${item.number} · ${labels[item.status][0]}`,
     `requirements/${routeKey}/${item.number}`, rev.number === item.number ? "chosen small" : "small")).join("");
   const generic = card("原始需求", rev.sections.map((section) =>
@@ -924,7 +924,7 @@ const traceCategories = {correction: "纠正", context: "补充上下文", progr
 const traceOperations = {start_workflow: "启动岗位接力", retry_workflow: "请求重试",
   retry_precheck_feedback: "按预检回执修复", switch_model: "模型接棒",
   native_recovery_queued: "自动恢复已排队", native_recovery_attention: "等待负责人接管", native_recovery_manual: "负责人接管",
-  native_recovery_guidance_acknowledged: "已确认冻结接管指引"};
+  native_recovery_guidance_acknowledged: "已确认冻结接管指引", native_client_cancelled: "客户端已释放失效任务"};
 const traceStages = {development: "开发", review: "研发联调", test: "测试验收"};
 const traceOutcomes = {recorded: "已有回执", rejected: "补丁未采用", truncated: "响应截断", check_failed: "仓库预检未通过"};
 const frictionStatuses = {pending: "待复核", confirmed: "已确认", excluded: "已排除"};
@@ -954,7 +954,7 @@ function traceEventDetails(event, references) {
     const label = reference ? traceReferenceLabel(reference) : event.reference;
     return `<p class="body-text">${esc(event.note)}</p>${label ? `<p class="micro body-text">关联 · ${esc(label)}</p>` : ""}`;
   }
-  if (event.kind === "operation") return [traceStages[event.stage], event.checkpoint].filter(Boolean).map(value =>
+  if (event.kind === "operation") return [traceStages[event.stage], event.checkpoint, event.executor?.id].filter(Boolean).map(value =>
     `<p class="micro">${esc(value)}</p>`).join("");
   if (event.kind === "check") {
     const status = event.passed == null ? "暂无回执" : event.passed ? "verified" : "failed";

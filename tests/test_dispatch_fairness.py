@@ -147,7 +147,7 @@ class DispatchFairnessTests(unittest.TestCase):
         busy = SimpleNamespace(identifier="local-worker-1", online=True)
         offline = SimpleNamespace(identifier="local-worker-2", online=False)
 
-        def execute(job, *, lease_expired=None):
+        def execute(job, *, lease_state=None):
             started.set()
             release.wait(8)
 

@@ -1,6 +1,11 @@
 const kinds = {requirement: "需求", rule: "规则", scenario: "验收场景", service: "服务影响", clarification: "待澄清事项"};
 const decisions = {pending: "待核对", adopted: "已采纳", dismissed: "已排除", clarify: "待澄清"};
 const decisionChoices = {adopted: "采纳", dismissed: "排除", clarify: "需要澄清"};
+const impactDesignStates = {missing: "尚无设计", draft: "设计待批准", stale: "设计草稿已过期", approved: "设计已批准", restricted: "当前授权不可见"};
+const impactDeliveryStates = {missing: "尚无交付", unrecorded: "尚无匹配的远程回执", recorded: "已存档远程回执", restricted: "当前授权不可见"};
+const impactStages = {development: "开发岗", review: "研发岗", test: "测试岗", archive: "已归档的 CI 运行"};
+const ciStates = {queued: "待运行", in_progress: "运行中", completed: "已完成", success: "通过", failure: "失败",
+  cancelled: "已取消", skipped: "已跳过", timed_out: "超时", action_required: "待处理", neutral: "中性结果", stale: "已过期"};
 
 export const requirementDesignMessages = {
   preview_requirement_design: "",
@@ -70,10 +75,74 @@ function reviewItem(item, view, payload, open, ui) {
       ${item.note ? `<p class="body-text">${esc(item.note)}</p>` : ""}`}</details>`;
 }
 
+function impactClause(clause, {esc}) {
+  if (!clause) return "—";
+  const {kind, text, start_line, end_line, repos, note} = clause;
+  const lines = start_line === end_line ? start_line : `${start_line}–${end_line}`;
+  return `<p class="body-text">${esc(text)}</p><p class="micro">${esc(kinds[kind] ?? kind)} · 第 ${esc(lines)} 行</p>
+    ${repos.length ? `<p class="body-text">仓库 ${esc(repos.join("、"))}</p>` : ""}
+    ${note ? `<p class="body-text">${esc(note)}</p>` : ""}`;
+}
+
+function impactTask(task, {esc}) {
+  if (!task) return "—";
+  return `${task.baseline ? `<p>基线 <code class="mono">${esc(task.baseline)}</code></p>` : ""}
+    <p class="body-text">上游依赖 ${esc(task.requires.join("、") || "无")}</p>`;
+}
+
+function impactChangeRows(changes) {
+  return [
+    ...changes.added.map(after => ["新增", null, after]),
+    ...changes.removed.map(before => ["移除", before, null]),
+    ...changes.changed.map(({before, after}) => ["变更", before, after]),
+  ];
+}
+
+function impactDelivery(version, evidence, {esc, table}) {
+  const {run, status, prs} = evidence;
+  return `<div class="rail-item"><h3>v${esc(version)} 远程 PR 与 CI</h3>
+    <p class="micro">${esc(impactDeliveryStates[status] ?? "证据状态未记录")}
+      ${run ? ` · <a href="#delivery/${encodeURIComponent(run)}">打开 v${esc(version)} 交付证据</a>` : ""}</p>
+    ${prs.length ? table(["仓库与 PR", "候选提交", "CI 回执"], prs.map(pr => [
+      `<p class="body-text">${esc(pr.repository || pr.repo)} #${esc(pr.pull)}</p>`,
+      `<code class="mono">${esc(pr.commit)}</code>`,
+      pr.ci.length ? pr.ci.map(({stage, checks}) => `<div class="rail-item"><p>${esc(impactStages[stage] ?? stage)}</p>
+        ${checks.length ? checks.map(check => `<p class="body-text">工作流 ${esc(check.workflow_id)} / ${esc(check.id)} · 第 ${esc(check.run_attempt)} 次 ·
+          ${esc(ciStates[check.conclusion || check.status] ?? (check.conclusion || check.status || "状态未记录"))}</p>`).join("") : "<p>无工作流运行回执</p>"}</div>`).join("")
+        : "尚无匹配的 CI 回执",
+    ])) : ""}</div>`;
+}
+
+function requirementImpactPanel(impact, version, ui) {
+  if (impact?.current_version !== version) return "";
+  const {esc, table} = ui;
+  const {previous_version: previous, clauses, repositories, designs, delivery, gaps} = impact;
+  const oldLabel = previous == null ? "无上一版本" : `v${previous}`;
+  const currentLabel = `v${version}`;
+  const clauseRows = impactChangeRows(clauses).map(([label, before, after]) =>
+    [label, impactClause(before, ui), impactClause(after, ui)]);
+  const repositoryRows = impactChangeRows(repositories).map(([label, before, after]) =>
+    [esc((after ?? before).repo), label, impactTask(before, ui), impactTask(after, ui)]);
+  return `<section aria-labelledby="requirement-impact-title"><h3 id="requirement-impact-title">版本影响与证据</h3>
+    <p class="micro">${previous == null ? "没有上一版本" : `${esc(oldLabel)} ${esc(impactDesignStates[designs.previous] ?? "状态未记录")} · `}
+      ${esc(currentLabel)} ${esc(impactDesignStates[designs.current] ?? "状态未记录")}</p>
+    <details class="details" open><summary>采纳条目变化 · 新增 ${clauses.added.length} · 移除 ${clauses.removed.length} · 变更 ${clauses.changed.length}</summary>
+      ${clauseRows.length ? table(["变化", oldLabel, currentLabel], clauseRows) : '<p class="micro">暂无可对照的采纳条目变化。</p>'}
+      ${clauses.unchanged ? `<p class="micro">另有 ${esc(clauses.unchanged)} 项保持一致。</p>` : ""}</details>
+    <details class="details"><summary>受影响仓库与依赖 · ${repositories.affected.length} 个仓库</summary>
+      ${repositories.affected.length ? `<p class="body-text">${esc(repositories.affected.join("、"))}</p>` : ""}
+      ${repositoryRows.length ? table(["仓库", "变化", oldLabel, currentLabel], repositoryRows)
+        : '<p class="micro">暂无可对照的仓库基线或依赖变化。</p>'}</details>
+    <details class="details"><summary>远程 PR 与 CI</summary>
+      ${previous == null ? "" : impactDelivery(previous, delivery.previous, ui)}${impactDelivery(version, delivery.current, ui)}</details>
+    ${gaps.length ? `<details class="details" open><summary>证据缺口 · ${gaps.length} 项</summary>
+      <ul>${gaps.map(gap => `<li class="body-text">${esc(gap)}</li>`).join("")}</ul></details>` : ""}</section>`;
+}
+
 export function requirementDesignPanel(view, editedItem, message, ui) {
   const {esc, badge, btn, empty} = ui;
-  const {requirement, version, revision, items, plan} = view;
-  const request = {requirement, version};
+  const {requirement, version, revision, items, plan, impact} = view;
+  const request = {requirement, version, impact: true};
   const payload = {...request, expected_revision: revision};
   const focused = editedItem ?? items.find(item => item.decision === "pending")?.id ?? items[0]?.id;
   const adopted = items.filter(item => item.decision === "adopted").length;
@@ -94,6 +163,7 @@ export function requirementDesignPanel(view, editedItem, message, ui) {
     ${message ? `<p role="status">${esc(message)}</p>` : ""}
     <div data-requirement-design-error hidden><p role="alert" class="body-text"></p>
       ${btn("重新加载核对内容", "preview_requirement_design", request, "small")}</div>
+    ${requirementImpactPanel(impact, version, ui)}
     <section><h3>需求条目</h3><p class="micro">已采纳 ${adopted} 项 · 待处理 ${unresolved} 项</p>
       ${items.length ? items.map(item => reviewItem(item, view, payload, item.id === focused, ui)).join("")
         : empty("当前版本没有可核对的条目。")}</section>

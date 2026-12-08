@@ -17,7 +17,7 @@ from . import (
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
 from .development import model_descriptor
-from .dispatch_clients import ClientInterrupted, ClientStalled, report_progress
+from .dispatch_clients import ClientCancelled, ClientInterrupted, ClientStalled, report_progress
 from .domain import Actor, DEFAULT_EMPLOYEES, PlatformError, activity, now
 from .models import is_local
 
@@ -789,21 +789,51 @@ class Dispatcher:
                 self._recover_interruption(db, state, run, self._job_step(run, job), reason)
                 self.store.save(db, job.workspace, state)
 
-    def _client_lease_expired(self, job):
+    def _client_job_state(self, db, state, job):
+        run = (state or {}).get("runs", {}).get(job.run)
+        if not run or run["status"] == "superseded" or (run.get("workflow") or {}).get("round") != job.round:
+            return "cancelled"
+        lease = self._job_step(run, job).get("lease")
+        if not lease:
+            # A completed or deferred job can clear its lease before sending its pipe acknowledgement.
+            return None
+        if not self._leased_execution(db, state, job, allow_expired=True):
+            return "cancelled"
+        if job.stage == "development":
+            try:
+                self._model_authority(db, state, run)
+            except PlatformError:
+                return "cancelled"
+        return "expired" if lease["until"] <= time() else None
+
+    def _client_lease_state(self, job):
         try:
             with self.store.transaction(write=False) as db:
                 db.execute("PRAGMA busy_timeout=0")
                 state = self.store.load(db, job.workspace)
-                run = (state or {}).get("runs", {}).get(job.run, {})
-                flow = run.get("workflow") or {}
-                if flow.get("status") != "active" or flow.get("round") != job.round:
-                    return False
-                lease = self._job_step(run, job).get("lease")
-                # A completed job may clear its lease before sending its final pipe acknowledgement.
-                return bool(lease and lease["token"] == job.lease and lease["until"] <= time())
+                return self._client_job_state(db, state, job)
         except OperationalError:
             LOGGER.debug("客户端租约巡检暂不可用", exc_info=True)
-            return False
+            return None
+
+    def _client_lease_expired(self, job):
+        return self._client_lease_state(job) == "expired"
+
+    def _record_client_cancellation(self, job, executor):
+        with self.store.transaction() as db:
+            state = self.store.load(db, job.workspace)
+            run = (state or {}).get("runs", {}).get(job.run)
+            if not run:
+                return
+            # Do not clear a different worker's lease or advance the invalidated execution.
+            if (run.get("workflow") or {}).get("round") == job.round:
+                step = self._job_step(run, job)
+                if (step.get("lease") or {}).get("token") == job.lease:
+                    step.pop("lease")
+            actor = Actor("岗位调度器", job.workspace, "editor", principal="native-dispatcher")
+            delivery_trace.operation(state, run, actor, "native_client_cancelled", stage=job.stage,
+                                     dispatch={"round": job.round, "executor": executor})
+            self.store.save(db, job.workspace, state)
 
     def _defer_locked_job(self, job):
         with self.store.transaction() as db:
@@ -1290,10 +1320,13 @@ class Dispatcher:
             if client is None:
                 self._run_job(job)
             else:
-                client.run(job, lease_expired=lambda: self._client_lease_expired(job))
+                client.run(job, lease_state=lambda: self._client_lease_state(job))
         except ClientStalled as error:
             LOGGER.warning("本机执行客户端长时间无进展，已回收 · %s · %s", client.identifier, error.reason)
             self._record_interruption(job, reason="executor_stalled")
+        except ClientCancelled:
+            LOGGER.info("本机执行客户端回收已失效任务 · %s", client.identifier)
+            self._record_client_cancellation(job, executor)
         except ClientInterrupted:
             if client is None:
                 raise

@@ -45,6 +45,10 @@ class ClientStalled(ClientInterrupted):
         super().__init__(reason)
 
 
+class ClientCancelled(ClientInterrupted):
+    """The parent no longer authorizes the work in this process."""
+
+
 def report_progress():
     # Heartbeat threads never send progress. Only the executing thread can report a work boundary.
     if sender := _PROGRESS.get():
@@ -80,13 +84,16 @@ def _read_replies(stream, replies):
         replies.put(None)
 
 
-def _lease_poll(lease_expired):
-    next_check = monotonic() + LEASE_POLL_SECONDS if lease_expired is not None else math.inf
+def _lease_poll(lease_state):
+    next_check = monotonic() + LEASE_POLL_SECONDS if lease_state is not None else math.inf
 
     def poll(current):
         nonlocal next_check
         if current >= next_check:
-            if lease_expired():
+            state = lease_state()
+            if state == "cancelled":
+                raise ClientCancelled("执行任务的原授权或交付证据已变化")
+            if state == "expired":
                 raise ClientStalled("lease_timeout")
             next_check = monotonic() + LEASE_POLL_SECONDS
         return next_check
@@ -287,7 +294,11 @@ class Client:
                 raise ClientInterrupted("执行客户端中断，未返回本轮租约的回执")
             idle_deadline = monotonic() + self.idle_timeout
 
-    def run(self, job, *, lease_expired=None):
+    def run(self, job, *, lease_expired=None, lease_state=None):
+        if lease_expired is not None:
+            if lease_state is not None:
+                raise ValueError("执行客户端只能使用一个租约巡检")
+            lease_state = lambda: "expired" if lease_expired() else None
         with self._exchange:
             with self._lifecycle:
                 if not self._online():
@@ -296,7 +307,7 @@ class Client:
             try:
                 started = monotonic()
                 hard_deadline = started + self.job_timeout
-                poll_lease = _lease_poll(lease_expired)
+                poll_lease = _lease_poll(lease_state)
                 self._send_job(process, job, min(hard_deadline, started + self.idle_timeout), poll_lease)
                 self._wait_for_job(replies, job, hard_deadline, poll_lease)
             except (OSError, ValueError) as error:

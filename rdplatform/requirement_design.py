@@ -4,7 +4,7 @@ import json
 from copy import deepcopy
 from hashlib import sha256
 
-from . import access, maintenance, requirement_review
+from . import access, maintenance, requirement_impact, requirement_review
 from .coordination import repository_order
 from .domain import PlatformError, activity, entity, now, text
 from .git_workspace import GIT_OBJECT_ID
@@ -36,24 +36,35 @@ def _delivery_started(state, req, version):
     return f"{req['id'].lower()}-v{version['number']}" in state["runs"]
 
 
-def _view(actor, req, version, project, sheet, *, delivery_started=False):
+def _view(state, actor, req, version, project, sheet, *, include_impact=False, delivery_started=False):
     reviewed = requirement_review.public(req, version, project, sheet)
     plan = (sheet or {}).get("plan")
     latest = req["revisions"][-1]["number"] == version["number"]
     editable = actor.role in {"editor", "owner"} and latest and not delivery_started and not (plan and plan["status"] == "approved")
-    return {**reviewed, "requirement": req["id"], "version": version["number"],
-            "repo_options": list(access.project_repositories(project)), "editable": editable,
-            "can_approve": editable and actor.role == "owner" and req.get("active") == version["number"]
-            and all(row["decision"] in {"adopted", "dismissed"} for row in reviewed["items"]),
-            "plan": deepcopy(plan)}
+    result = {**reviewed, "requirement": req["id"], "version": version["number"],
+              "repo_options": list(access.project_repositories(project)), "editable": editable,
+              "can_approve": editable and actor.role == "owner" and req.get("active") == version["number"]
+              and all(row["decision"] in {"adopted", "dismissed"} for row in reviewed["items"]),
+              "plan": deepcopy(plan)}
+    if include_impact:
+        result["impact"] = requirement_impact.project(state, actor, project, req, version, sheet, reviewed)
+    return result
+
+
+def _impact_option(payload):
+    flag = payload.get("impact", False)
+    if type(flag) is not bool:
+        raise PlatformError("请选择是否查看版本影响", 400)
+    return flag, {key: value for key, value in payload.items() if key != "impact"}
 
 
 def preview(state, actor, payload):
+    include_impact, payload = _impact_option(payload)
     if payload.keys() != {"requirement", "version"}:
         raise PlatformError("请选择需求和要核对的版本", 400)
     req, version, project = _context(state, actor, payload)
-    return _view(actor, req, version, project, _sheet(state, req["id"], version["number"]),
-                 delivery_started=_delivery_started(state, req, version))
+    return _view(state, actor, req, version, project, _sheet(state, req["id"], version["number"]),
+                 include_impact=include_impact, delivery_started=_delivery_started(state, req, version))
 
 
 def _digest(value):
@@ -93,6 +104,7 @@ def dependency_text(plan):
 
 
 def change(db, state, actor, action, payload):
+    include_impact, payload = _impact_option(payload)
     req, version, project = _context(state, actor, payload)
     if req["revisions"][-1]["number"] != version["number"]:
         raise PlatformError("请在最新需求版本核对或审查设计", 409)
@@ -140,7 +152,7 @@ def change(db, state, actor, action, payload):
 
     state.setdefault("requirement_reviews", {}).setdefault(req["id"], {})[str(version["number"])] = sheet
     activity(state, label, f"{req['id']} · v{version['number']}", req["id"], actor=actor)
-    return _view(actor, req, version, project, sheet)
+    return _view(state, actor, req, version, project, sheet, include_impact=include_impact)
 
 
 def for_delivery(state, req, payload):

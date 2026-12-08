@@ -66,8 +66,11 @@ def feedback(state, run, actor, payload):
     return _record(state, run, actor, "feedback", details, identifier=identifier)
 
 
-def operation(state, run, actor, action, *, stage=None, checkpoint=None):
-    return _record(state, run, actor, "operation", {"action": action, "stage": stage, "checkpoint": checkpoint})
+def operation(state, run, actor, action, *, stage=None, checkpoint=None, dispatch=None):
+    details = {"action": action, "stage": stage, "checkpoint": checkpoint}
+    if dispatch is not None:
+        details.update(round=dispatch["round"], executor=dispatch["executor"])
+    return _record(state, run, actor, "operation", details)
 
 
 def models(state, run, actor, receipt):
