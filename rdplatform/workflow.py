@@ -10,7 +10,8 @@ from time import time
 from uuid import uuid4
 
 from . import (
-    access, delivery_trace, handoff, improvement_events, model_approvals, native_recovery, precheck_diagnostics, precheck_skills, remote_pr,
+    access, delivery_trace, handoff, improvement_events, model_approvals, native_recovery, precheck_diagnostics, precheck_skills,
+    recovery_improvements, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
 from .development import model_descriptor
@@ -917,6 +918,7 @@ class Dispatcher:
             detail = "各仓预设测试及跨仓联调通过" if integration else "固定提交的仓库预设测试通过"
             self._complete(state, run, step, detail)
             run["workflow"]["status"] = "completed"
+            recovery_improvements.observe_verification(state, run)
             development = next(row for row in run["workflow"]["stages"] if row["id"] == "development")
             if recovery := development.get("precheck_recovery"):
                 improvement_events.finish_model_precheck(state, run, trace, receipts, recovery)

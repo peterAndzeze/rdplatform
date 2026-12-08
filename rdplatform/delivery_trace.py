@@ -67,7 +67,7 @@ def feedback(state, run, actor, payload):
 
 
 def operation(state, run, actor, action, *, stage=None, checkpoint=None):
-    _record(state, run, actor, "operation", {"action": action, "stage": stage, "checkpoint": checkpoint})
+    return _record(state, run, actor, "operation", {"action": action, "stage": stage, "checkpoint": checkpoint})
 
 
 def models(state, run, actor, receipt):

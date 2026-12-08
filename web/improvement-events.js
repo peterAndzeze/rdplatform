@@ -22,6 +22,9 @@ const followupRecoveryKinds = {rerun: "失败相关提交未变", changed_commit
 const ciConclusions = {success: "通过", failure: "失败", timed_out: "超时", action_required: "需处理"};
 const turnStatuses = {collecting: "收集片段", evidence_only: "已重建", awaiting_repeat: "等待重复信号",
   awaiting_semantics: "等待本机研判", candidate: "已生成复核任务", reviewed: "已复核", withdrawn: "已撤回", stale: "证据已换版"};
+const nativeRecoverySource = "native_role_interruption";
+const nativeStages = {development: "业务系统开发", review: "研发", test: "测试"};
+const nativeReasons = {lease_expired: "执行租约到期", executor_interrupted: "执行器意外中断"};
 const analysisStatuses = {queued: "等待研判", running: "研判中", retry_wait: "等待重试", handover: "需人工接管",
   suggested: "建议待确认", manual: "已人工处理"};
 const failureLabels = {lease_expired: "上次执行中断", model_unavailable: "本机模型暂不可用",
@@ -97,6 +100,73 @@ function followupReviewDetails(event, esc, time) {
   return (event.followup_review ? followupDecisionDetails(event.followup_review, esc, time) : "") + history;
 }
 
+function nativeReceipt(check, title, esc, time) {
+  return `<details class="details"><summary>${title}</summary>
+    <p class="micro">${esc(time(check.at))} · 自动恢复 ${esc(check.automatic_restarts)} 次</p>
+    ${templateFollowupCheckEvidence({...check, stage: "test"}, esc)}
+  </details>`;
+}
+
+function nativeActions(event) {
+  return {
+    review: event.active && event.state === "open" && !event.native_review,
+    followup: event.active && event.native_review?.resolution === "verified"
+      && !event.native_followup && !event.followup_unavailable && !!event.followup_options?.length,
+  };
+}
+
+function nativeRecoveryEvent(event, run, {esc, time, btn, canEdit}) {
+  const evidence = event.evidence;
+  const review = event.native_review;
+  const followup = event.followup_unavailable ? null : event.native_followup;
+  const actions = nativeActions(event);
+  const payload = {run: run.key, event: event.id, revision: event.native_revision};
+  const coordinates = [["Git 基线", evidence.baselines], ["中断时固定的提交", evidence.commits]];
+  return `<article class="rail-item">
+    <p class="body-text">岗位中断事件 · ${esc(nativeStages[evidence.stage])} · 第 ${esc(evidence.round)} 轮</p>
+    <p class="micro">${esc(nativeReasons[evidence.reason])} · 自动恢复 ${esc(evidence.automatic_restarts)} 次 · ${esc(time(event.at))}</p>
+    <details class="details"><summary>查看中断证据</summary>
+      <p class="micro mono">交付轨迹 ${esc(evidence.trace)}</p>
+      ${coordinates.flatMap(([label, refs]) => Object.entries(refs ?? {}).map(([repo, commit]) =>
+        `<p class="micro mono">${label} · ${esc(repo)} · ${esc(commit)}</p>`)).join("")}
+    </details>
+    ${event.recovery ? nativeReceipt(event.recovery, event.recovery_current ? "同轮通过回执" : "历史恢复回执", esc, time)
+      : '<p class="micro">暂无同轮通过回执。</p>'}
+    ${review ? `<p class="micro">${review.resolution === "verified" ? "已核实恢复" : "已排除"} · ${esc(review.actor.name)} · ${esc(time(review.at))}</p>
+      <p class="body-text">${esc(review.reason)}</p>` : ""}
+    ${followup ? `<p class="micro"><a href="#delivery/${encodeURIComponent(followup.run)}">查看后续独立交付</a>
+      · ${esc(followup.recorded_by.name)}</p>
+      ${nativeReceipt(followup, event.followup_current ? "已登记的后续回执" : "历史后续回执", esc, time)}` : ""}
+    ${event.followup_unavailable ? '<p class="micro">后续回执已登记，当前权限仅可查看本次交付。</p>' : ""}
+    ${btn("复核岗位中断", "ui:review_native_recovery", payload, "small", canEdit && actions.review)}
+    ${btn("登记独立交付", "ui:record_native_recovery_followup", payload, "small", canEdit && actions.followup)}
+  </article>`;
+}
+
+export function nativeRecoveryDialog(followup, payload, {dialog, esc, run, time, canEdit}) {
+  if (!canEdit) return;
+  const event = run?.improvement?.children.filter(child => child.kind === "native_recovery_review").flatMap(child => child.events)
+    .find(item => item.id === payload.event && item.source === nativeRecoverySource);
+  if (!event || event.native_revision !== payload.revision) return;
+  const actions = nativeActions(event);
+  const target = {run: run.key, event: event.id, revision: event.native_revision};
+  if (followup) {
+    if (!actions.followup) return;
+    const options = event.followup_options.map(item => `<option value="${esc(item.trace)}" data-run="${esc(item.run)}">${esc(item.title)} · ${esc(item.requirement)} · 自动恢复 ${esc(item.automatic_restarts)} 次</option>`);
+    return dialog("登记后续独立交付", "record_native_recovery_followup",
+      `<label>同仓库、同套件和检查定义的通过回执<select name="trace" required><option value="">请选择交付</option>
+        ${options.join("")}</select></label>`, target, "登记回执");
+  }
+  if (!actions.review) return;
+  const recovery = event.recovery_current === true ? event.recovery : null;
+  return dialog("复核岗位中断", "review_native_recovery",
+    `${recovery ? nativeReceipt(recovery, "同轮通过回执", esc, time) : '<p class="micro">等待同轮通过回执后可确认恢复。</p>'}
+     <label>复核结果<select name="resolution" required><option value="">请选择</option>
+       ${recovery ? '<option value="verified">确认恢复</option>' : ""}<option value="dismiss">排除该事件</option>
+     </select></label>
+     <label>复核依据<textarea name="reason" maxlength="400" required></textarea></label>`, target, "保存复核");
+}
+
 function repairEvaluation(job, ui) {
   if (!job) return "";
   const {esc, table, project, repairLabels} = ui;
@@ -146,6 +216,7 @@ export function improvementCard(run, ui) {
     const canRecordOutcome = canEdit && run.status !== "superseded" && semantic?.state === "done" &&
       child.decisions.at(-1)?.resolution !== "dismiss" && !semantic.conversation_outcome && hasFailureEvidence;
     const events = child.events.map(event => {
+      if (event.source === nativeRecoverySource) return nativeRecoveryEvent(event, run, ui);
       const followup = event.source === "template_followup_failure";
       const source = run.knowledge_evolution?.pr_sources?.[event.id];
       const workflow = run.template_improvement?.sources?.[event.id];
@@ -200,7 +271,7 @@ export function improvementCard(run, ui) {
       ${decisions ? `<details class="details"><summary>处理记录</summary>${decisions}</details>` : ""}
       ${btn(conversation ? "复核会话反馈" : review ? analysis?.suggestion ? "复核分派建议" : "研判评论" : "标记已处理",
         review ? "ui:route_delivery_improvement" : "ui:resolve_delivery_improvement", payload, "small",
-        editable && (review || child.manual_resolution_available))}
+        child.kind !== "native_recovery_review" && editable && (review || child.manual_resolution_available))}
       ${btn("登记返工结果", "ui:record_conversation_outcome", payload, "small", canRecordOutcome)}
       ${btn("重新排队", "retry_pr_review_automation", payload, "small", editable && analysis?.status === "handover" && analysis.reason !== "ambiguous_edit")}
     </details>`;

@@ -1,6 +1,6 @@
 """Durable interruption handling for a single native delivery stage."""
 
-from . import delivery_trace
+from . import delivery_trace, recovery_improvements
 from .domain import activity, now
 
 
@@ -27,7 +27,9 @@ def interrupted(state, run, step, actor, reason):
                      ("岗位中断待负责人接管", "native_recovery_attention"))
     activity(state, title, f"{run['id']} · {step['role']} · {step['recovery']['automatic_restarts']}/{AUTOMATIC_LIMIT}",
              run["key"], actor=actor)
-    delivery_trace.operation(state, run, actor, action, stage=step["id"])
+    trace = delivery_trace.operation(state, run, actor, action, stage=step["id"])
+    if not retry:
+        recovery_improvements.note_interruption(state, run, step, trace)
     return retry
 
 

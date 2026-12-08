@@ -13,7 +13,7 @@ import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import monotonic
 
 from .checks import isolated_command
@@ -325,6 +325,14 @@ class TrackedDelivery:
         if is_current is not None and not is_current():
             raise PlatformError("需求版本或员工授权已变化，已停止执行仓库检查")
 
+    def _check_entry_sha256(self, binding, commit):
+        paths = {PurePosixPath(arg) for arg in binding.test_command if not arg.startswith("-")}
+        inputs = {path for path in paths if path.suffix == ".py"}
+        inputs.update(PurePosixPath(path) for path in binding.protected_paths)
+        entries = sorted(str(path) for path in inputs if path.parts and not path.is_absolute() and ".." not in path.parts)
+        tree = self._git(binding, "--literal-pathspecs", "ls-tree", "-z", commit, "--", *entries).stdout if entries else ""
+        return sha256(tree.encode()).hexdigest()
+
     def verify(self, workspace, run, *, lock_fds=(), is_current=None):
         bindings = []
         for task in run["tasks"]:
@@ -355,6 +363,8 @@ class TrackedDelivery:
                 "repo": task["repo"], "commit": commit, "returncode": code, "passed": code == 0,
                 "output": log, "input": "git_archive", "receipt_schema": GIT_ARCHIVE_RECEIPT_SCHEMA,
                 "suite": binding.suite, "at": now(), "elapsed_ms": elapsed_ms, "elapsed_source": "monotonic",
+                "check_command_sha256": sha256(json.dumps(binding.test_command, ensure_ascii=False).encode()).hexdigest(),
+                "check_entry_sha256": self._check_entry_sha256(binding, commit),
                 "output_sha256": sha256(output).hexdigest(), "output_bytes": len(output),
                 "output_lines": log.count("\n") + int(bool(log) and not log.endswith("\n")),
             })

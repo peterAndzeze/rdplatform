@@ -20,7 +20,7 @@ from .domain import (
 from .git_workspace import GitWorkspace, segment
 from . import access, deployments, development, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
-from . import native_recovery, requirement_design, requirement_intake
+from . import native_recovery, recovery_improvements, requirement_design, requirement_intake
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
@@ -36,7 +36,7 @@ EDITOR = {
     "approve_preproduction", "reject_preproduction", "request_test_approval", "approve_test_approval", "reject_test_approval",
     model_approvals.REQUEST,
     delivery_trace.FEEDBACK, delivery_friction.REVIEW,
-} | delivery_knowledge.EDITOR_ACTIONS | improvement_events.ACTIONS | template_improvements.EDITOR_ACTIONS | {
+} | delivery_knowledge.EDITOR_ACTIONS | improvement_events.ACTIONS | recovery_improvements.ACTIONS | template_improvements.EDITOR_ACTIONS | {
     pr_review_automation.RETRY, requirement_design.PREVIEW, requirement_design.REVIEW, requirement_design.SAVE}
 OWNER = {
     "preview_project", "create_project", "sync_git_repository", "promote_skill", "rollback_skill",
@@ -58,7 +58,7 @@ DELIVERY = {
 ENVIRONMENT_OPERATIONS = {
     "preview_case": ("test", "test"), "validate": ("test", "test"), "tracked_validate": ("test", "test"),
     delivery_trace.FEEDBACK: ("test", "read"), delivery_friction.REVIEW: ("test", "read"),
-    **dict.fromkeys(delivery_knowledge.ACTIONS | improvement_events.ACTIONS | template_improvements.ACTIONS
+    **dict.fromkeys(delivery_knowledge.ACTIONS | improvement_events.ACTIONS | recovery_improvements.ACTIONS | template_improvements.ACTIONS
                     | {pr_review_automation.RETRY}, ("test", "read")),
     "prepare_handoff": ("test", "read"), "accept_handoff": ("test", "read"),
     "explore": ("test", "read"), "run_skill": ("test", "read"),
@@ -311,7 +311,9 @@ class Platform:
                 if candidate := template_improvements.public(state, stored, visible_followups=visible_followups.get(project, ())):
                     run["template_improvement"] = candidate
                 if improvement := improvement_events.public(state, stored):
-                    run["improvement"] = template_improvements.present_recoveries(state, stored, improvement)
+                    board = template_improvements.present_recoveries(state, stored, improvement)
+                    run["improvement"] = recovery_improvements.present_board(
+                        state, stored, board, actor, visible_followups.get(project, ()))
                 if turns := conversation_turns.public(state, stored, self.conversation_sources):
                     run["conversation_turns"] = turns
             if run.get("commit_group") and access.allowed(state, actor, project, environment="test"):
@@ -526,6 +528,9 @@ class Platform:
                 elif action == pr_review_automation.RETRY:
                     run = self.tracked.find(state, payload.get("run"))
                     result = pr_review_automation.retry(state, run, payload)
+                elif action in recovery_improvements.ACTIONS:
+                    run = self.tracked.find(state, payload.get("run"), current=False)
+                    result = recovery_improvements.apply(state, run, actor, action, payload)
                 elif action in improvement_events.ACTIONS:
                     run = self.tracked.find(state, payload.get("run"), current=False)
                     conversation_events.reconcile(state, run, self.conversation_sources)
