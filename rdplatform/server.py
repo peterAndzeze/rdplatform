@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
-from . import conversation_events, improvement_events, knowledge, maintenance
+from . import conversation_events, improvement_events, knowledge, maintenance, workflow
 from .domain import Actor, PlatformError
 from .git_workspace import segment
 from .platform import Platform
@@ -292,6 +292,8 @@ def main():
     parser = argparse.ArgumentParser(description="AI 研发平台本地工作台")
     parser.add_argument("--port", type=int, default=8789)
     parser.add_argument("--data-dir", type=Path, default=Path(".data"))
+    parser.add_argument("--dispatch-workers", type=int, choices=range(1, workflow.MAX_DISPATCH_WORKERS + 1), default=2,
+                        help="原生岗位执行槽数量，默认 2")
     parser.add_argument("--no-demo-login", action="store_true")
     parser.add_argument("--scenario", action="store_true", help="运行门店订单验收案例并退出")
     parser.add_argument("--precheck-evaluation", action="store_true", help="安装本机单仓预检对照协议")
@@ -307,9 +309,9 @@ def main():
             from . import precheck_contract_runtime
 
             strategies.update(precheck_contract_runtime.builtin())
-        platform = Platform(args.data_dir, precheck_strategies=strategies)
+        platform = Platform(args.data_dir, precheck_strategies=strategies, dispatch_workers=args.dispatch_workers)
     else:
-        platform = Platform(args.data_dir)
+        platform = Platform(args.data_dir, dispatch_workers=args.dispatch_workers)
     if args.scenario:
         data = platform.start_scenario(DEMO)
         run, skill = data["runs"]["req-042-v2"], data["evolution"]

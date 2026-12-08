@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from subprocess import SubprocessError
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import time
 from uuid import uuid4
 
@@ -19,6 +19,7 @@ from .models import is_local
 
 LOGGER = logging.getLogger(__name__)
 LEASE_SECONDS = 15
+MAX_DISPATCH_WORKERS = 4
 CI_RECHECK_SECONDS = 5
 CI_FAILURE_RECHECK_SECONDS = 30
 STAGES = (
@@ -317,27 +318,48 @@ class StageJob:
 
 
 class Dispatcher:
-    def __init__(self, store, tracked, development, test_deployments=None):
+    def __init__(self, store, tracked, development, test_deployments=None, *, workers=1):
         self.store = store
         self.tracked = tracked
         self.development = development
         self.test_deployments = test_deployments
+        self.workers = self._worker_count(workers)
+        self._claim_lock = Lock()
+        self._running = {}
 
-    def advance(self):
+    @staticmethod
+    def _worker_count(workers):
+        if type(workers) is not int or not 1 <= workers <= MAX_DISPATCH_WORKERS:
+            raise ValueError(f"岗位执行槽须为 1 至 {MAX_DISPATCH_WORKERS} 的整数")
+        return workers
+
+    def _runtime_key(self, configuration):
+        model = self.development.models.get(configuration["model"]["id"], {})
+        if model.get("runtime") == "managed-qwen":
+            # The catalog has already canonicalized this private runtime directory.
+            return model.get("runtime_dir")
+
+    @staticmethod
+    def _exclusive_development(configuration):
+        # External sends and Git publication hold the SQLite write transaction during authorization.
+        return bool(configuration.get("remote_pr") or configuration["model"].get("provider") == "chat")
+
+    def advance(self, *, running=(), busy_runtimes=()):
         """Persist a state change before handing off execution to a worker."""
         with self.store.transaction() as db:
             for workspace in self.store.workspaces(db):
                 state = self.store.load(db, workspace)
                 for run in state["runs"].values():
-                    if run["status"] == "superseded" or not run.get("workflow"):
+                    if (run["status"] == "superseded" or not run.get("workflow")
+                            or (workspace, run["key"]) in running):
                         continue
-                    changed, job = self._advance_run(db, state, run)
+                    changed, job = self._advance_run(db, state, run, busy_runtimes, bool(running))
                     if changed:
                         self.store.save(db, workspace, state)
                         return changed, job
         return False, None
 
-    def _advance_run(self, db, state, run):
+    def _advance_run(self, db, state, run, busy_runtimes, has_running):
         flow = run["workflow"]
         repair = _active_repair(flow)
         if flow["status"] == "active" and not remote_authorized(db, state, run):
@@ -407,6 +429,12 @@ class Dispatcher:
             return False, None
         if _assignment_authorized(state, run, step, step.get("lease")) and step["lease"]["until"] > time():
             return False, None
+        if step["id"] == "development" and (configuration := flow.get("development")):
+            if has_running and self._exclusive_development(configuration):
+                return False, None
+            # Keep another developer from waiting in the same Qwen runtime's response timeout.
+            if busy_runtimes and not step.get("publication") and self._runtime_key(configuration) in busy_runtimes:
+                return False, None
         step.pop("lease", None)
         reassigned = False
         if not _stage_allowed(state, run, step, step.get("assignee")):
@@ -996,38 +1024,65 @@ class Dispatcher:
         return outcome
 
     def tick(self):
-        changed, job = self.advance()
-        if job is not None:
-            stopped = Event()
-            observations = []
-
-            def heartbeat():
-                while not stopped.wait(LEASE_SECONDS / 3):
-                    if not self._renew(job):
-                        return
-
-            keeper = Thread(target=heartbeat, daemon=True)
-            keeper.start()
-            try:
-                with self.tracked.validation_slot(job.workspace, job.run) as slot:
-                    if slot is not None:
-                        outcome = self._execute_job(job, slot, ci_observations=observations)
-                        if self._save_publication(job, outcome):
-                            if job.stage == "development":
-                                outcome = self._remote_publication(job, outcome)
-                            self.finish(job, outcome, ci_observations=observations)
-            except remote_pr.CIPending as pending:
-                self._wait_for_ci(job, pending, observations)
-            except PlatformError as error:
-                self.finish(job, error=str(error), ci_observations=observations)
-            except (OSError, SubprocessError, ValueError):
-                self.finish(job, error="岗位执行失败，请核对模型、Git 和本地检查环境", ci_observations=observations)
-            finally:
-                stopped.set()
-                keeper.join()
+        with self._claim_lock:
+            # Keep a run reserved until its file lock closes, including after its lease is completed.
+            if any(exclusive for _, exclusive in self._running.values()):
+                return False
+            busy = {runtime for runtime, _ in self._running.values() if runtime is not None}
+            changed, job = self.advance(running=self._running, busy_runtimes=busy)
+            if job is None:
+                return changed
+            key = job.workspace, job.run
+            configuration = job.snapshot.get("development")
+            runtime = self._runtime_key(configuration) if configuration and not job.snapshot.get("publication") else None
+            self._running[key] = runtime, bool(configuration and self._exclusive_development(configuration))
+        try:
+            self._run_job(job)
+        finally:
+            with self._claim_lock:
+                del self._running[key]
         return changed
 
-    def serve(self, stopped):
+    def _run_job(self, job):
+        stopped = Event()
+        observations = []
+
+        def heartbeat():
+            while not stopped.wait(LEASE_SECONDS / 3):
+                if not self._renew(job):
+                    return
+
+        keeper = Thread(target=heartbeat, daemon=True)
+        keeper.start()
+        try:
+            with self.tracked.validation_slot(job.workspace, job.run) as slot:
+                if slot is not None:
+                    outcome = self._execute_job(job, slot, ci_observations=observations)
+                    if self._save_publication(job, outcome):
+                        if job.stage == "development":
+                            outcome = self._remote_publication(job, outcome)
+                        self.finish(job, outcome, ci_observations=observations)
+        except remote_pr.CIPending as pending:
+            self._wait_for_ci(job, pending, observations)
+        except PlatformError as error:
+            self.finish(job, error=str(error), ci_observations=observations)
+        except (OSError, SubprocessError, ValueError):
+            self.finish(job, error="岗位执行失败，请核对模型、Git 和本地检查环境", ci_observations=observations)
+        finally:
+            stopped.set()
+            keeper.join()
+
+    def serve(self, stopped, *, workers=None):
+        count = self.workers if workers is None else self._worker_count(workers)
+        additional = [Thread(target=self._serve_worker, args=(stopped,), daemon=True,
+                             name=f"native-dispatch-{index}") for index in range(2, count + 1)]
+        for worker in additional:
+            worker.start()
+        self._serve_worker(stopped)
+        for worker in additional:
+            worker.join()
+
+    def _serve_worker(self, stopped):
         while not stopped.is_set():
             try:
                 worked = self.tick()

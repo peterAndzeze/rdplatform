@@ -1073,13 +1073,29 @@ async function loadKnowledge(filters = knowledgeFilters) {
   }
 }
 
+function employeeDispatch(deliveries) {
+  const {workers, local_model_slots: modelSlots} = data.native_dispatch ?? {};
+  if (![workers, modelSlots].every((number) => Number.isSafeInteger(number) && number > 0)) return "";
+  const rows = deliveries.flatMap((run) => {
+    if (run.workflow.status !== "active") return [];
+    const step = run.workflow.stages.find((stage) => stage.status !== "completed");
+    if (!step) return [];
+    const title = data.requirements[run.requirement]?.title ?? run.requirement;
+    return [[`<a href="#delivery/${encodeURIComponent(run.key)}">${esc(title)}</a> · v${esc(run.version)}`,
+      esc(step.role), step.status === "queued" ? "等待派发" : badge("flow_" + step.status)]];
+  });
+  return card("岗位派发", `<div class="stack"><p>岗位并发上限 <strong>${workers}</strong> · 本机 Qwen 每实例开发任务上限 <strong>${modelSlots}</strong></p>
+    ${rows.length ? table(["需求版本", "当前岗位", "状态"], rows) : empty("当前可见范围内暂无进行中的岗位交付。")}</div>`);
+}
+
 function employees() {
   const deliveries = Object.values(data.runs).filter((run) => run.workflow);
   const roles = ["产品", "业务系统开发", "研发", "测试"];
   const configured = roles.every((role) => data.agents.some((person) => person.role === role));
   const configure = btn("配置默认岗位", "configure_employees", {}, "primary", isOwner() && !configured);
   return heading("AI 员工", entry("employees")[2], configure + link("查看能力中心", "capability")) +
-    (data.agents.length ? `<div class="grid-two">${data.agents.map((person) => {
+    `<div class="stack">${employeeDispatch(deliveries)}
+    ${data.agents.length ? `<div class="grid-two">${data.agents.map((person) => {
       const tasks = deliveries.flatMap((run) => run.workflow.stages.filter((step) =>
         step.assignee?.name === person.name && step.assignee.role === person.role).map((step) =>
         `<li><a href="#delivery/${encodeURIComponent(run.key)}">${esc(data.requirements[run.requirement].title)}</a>
@@ -1089,7 +1105,7 @@ function employees() {
         <div class="rail-item"><h3>岗位任务</h3>
           ${tasks.length ? `<ul>${tasks.join("")}</ul>` : "<p>暂无接单记录。</p>"}</div>
         <div class="rail-item"><h3>自主探索</h3><p>按命名空间策略使用交付证据和探索预算。</p></div>`, badge(person.role));
-    }).join("")}</div>` : card("员工目录", empty("当前命名空间暂无 AI 员工。")));
+    }).join("")}</div>` : card("员工目录", empty("当前命名空间暂无 AI 员工。"))}</div>`;
 }
 
 function releaseSkillEvaluation(evaluation) {
@@ -2389,7 +2405,7 @@ app.addEventListener("change", (event) => {
   }
 });
 function visibleWorkflowRuns(workspace) {
-  if (currentPage() === "employees") return Object.values(workspace.runs).filter((run) => run.workflow);
+  if (currentPage() === "employees") return [workspace.native_dispatch, ...Object.values(workspace.runs).filter((run) => run.workflow)];
   if (currentPage() === "capability") {
     const project = selectedCapabilityProject(workspace);
     return [workspace.projects, project?.id, workspace.release_skills?.[project?.id], workspace.repair_skills?.[project?.id],

@@ -174,7 +174,7 @@ def document_source(payload):
 
 class Platform:
     def __init__(self, data_dir, tracked_repos=None, development_proposal=development.propose,
-                 integration_bindings=None, *, precheck_proposal=None, precheck_strategies=None):
+                 integration_bindings=None, *, precheck_proposal=None, precheck_strategies=None, dispatch_workers=1):
         base = Path(data_dir).resolve()
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.store = Store(base / "platform.sqlite3")
@@ -208,7 +208,8 @@ class Platform:
         self.preproduction = promotions.PreproductionDeployments(
             self.store, self.tracked, base / "preproduction-environments", self.test_deployments,
             deployments.configured_smoke("AI_RD_PREPRODUCTION_SMOKE_SCRIPT"))
-        self.dispatch = workflow.Dispatcher(self.store, self.tracked, self.development, self.test_deployments)
+        self.dispatch = workflow.Dispatcher(self.store, self.tracked, self.development, self.test_deployments,
+                                            workers=dispatch_workers)
         self.release_evolution = release_skills.EvolutionWorker(self.store)
         self.repair_exploration = repair_exploration.Worker(self)
         self.precheck_exploration = precheck_exploration.Worker(self)
@@ -232,6 +233,7 @@ class Platform:
                      "model_approval_eligible": maintenance.independently_configured(db, actor.workspace, actor.identity)},
                      "maintenance": membership, "access": access.public(state, actor), "projects": projects,
                      "requirements": requirements, "runs": {}, "auto_promote": state["auto_promote"] if owner else False}
+        workspace["native_dispatch"] = {"workers": self.dispatch.workers, "local_model_slots": 1}
         template_views = {key: access.template_view(projects, templates.view(state, key)) for key in projects}
         workspace["project_templates"] = template_views
         workspace["template"] = next(iter(template_views.values()), templates.view(seed(actor.workspace), ""))
