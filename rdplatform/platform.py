@@ -324,8 +324,10 @@ class Platform:
                     board = template_improvements.present_recoveries(state, stored, improvement)
                     run["improvement"] = recovery_improvements.present_board(
                         state, stored, board, actor, visible_followups.get(project, ()))
-                if turns := conversation_turns.public(state, stored, self.conversation_sources):
+                turns, turn_summary = conversation_turns.public(state, stored, self.conversation_sources)
+                if turns:
                     run["conversation_turns"] = turns
+                    run["conversation_turn_summary"] = turn_summary
             if run.get("commit_group") and access.allowed(state, actor, project, environment="test"):
                 run["test_deployment_eligible"] = deployments.release_eligible(stored)
                 if access.allowed(state, actor, project, environment="preproduction"):

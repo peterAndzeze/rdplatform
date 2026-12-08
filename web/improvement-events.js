@@ -204,6 +204,18 @@ function ciAttemptArchive(archive, esc, time) {
     ${count < archive.total ? `<p class="micro">显示最近 ${esc(count)} 条。</p>` : ""}${rows}</details>`;
 }
 
+function conversationReviewSummary(board, esc) {
+  const review = board?.conversation_review;
+  if (!review) return "";
+  const adoption = review.reviewed > 0
+    ? `人工采纳 ${esc(review.adopted)} / ${esc(review.reviewed)} · 采纳率 ${esc(
+      (100 * review.adopted / review.reviewed).toLocaleString("zh-CN", {maximumFractionDigits: 1}))}% · 驳回 ${esc(review.dismissed)}`
+    : "尚无复核结果";
+  return `<p class="micro">会话语义候选 · 待复核 ${esc(review.pending)} · ${adoption}
+    ${board.conversation_outcomes ? ` · 已验证返工 ${esc(board.conversation_outcomes.measured)}` : ""}
+    ${review.withdrawn ? ` · 已撤销 ${esc(review.withdrawn)}` : ""}</p>`;
+}
+
 export function improvementCard(run, ui) {
   const board = run.improvement;
   if (!board) return "";
@@ -276,11 +288,7 @@ export function improvementCard(run, ui) {
     </details>`;
   }).join("");
   const summary = `${board.status === "completed" ? "已汇总" : "进行中"} · 待处理 ${board.summary.open} · 已处理 ${board.summary.done} · 已撤销 ${board.summary.withdrawn}`;
-  const review = board.conversation_review;
-  const reviewCounts = review ? `<p class="micro">会话语义候选 · 待复核 ${esc(review.pending)}
-    · ${review.reviewed ? `人工采纳 ${esc(review.adopted)} / ${esc(review.reviewed)} · 驳回 ${esc(review.dismissed)}` : "尚无复核结果"}
-    ${board.conversation_outcomes ? ` · 已验证返工 ${esc(board.conversation_outcomes.measured)}` : ""}
-    ${review.withdrawn ? ` · 已撤销 ${esc(review.withdrawn)}` : ""}</p>` : "";
+  const reviewCounts = run.conversation_turn_summary ? "" : conversationReviewSummary(board, esc);
   return card("事件驱动改进", reviewCounts + children + ciAttemptArchive(board.ci_attempts, esc, time) +
     (board.truncated ? '<p class="micro">优先显示待处理，本页显示前 60 个子任务。</p>' : ""), "", summary);
 }
@@ -355,7 +363,17 @@ export function conversationSourcesCard(project, data, ui) {
 export function conversationTurnsCard(run, {esc, card, table}) {
   const rows = run.conversation_turns;
   if (!rows?.length) return "";
-  return card("授权会话轮次", table(["来源和回执", "片段", "状态"], rows.map(row => [
+  const summary = run.conversation_turn_summary;
+  const summaryMarkup = summary ? `<p class="micro">共 ${esc(summary.total)} 轮
+    ${summary.total > rows.length ? ` · 显示最近 ${esc(rows.length)} 轮` : ""}
+    · 已完成研判 ${esc(Object.values(summary.classified).reduce((total, count) => total + count, 0))}
+    · 普通或证据不足 ${esc(summary.classified.neutral)} · 判为催办 ${esc(summary.classified.progress)}
+    · 补充上下文 ${esc(summary.classified.context)} · 纠正 ${esc(summary.classified.correction)}</p>
+    <p class="micro">收集片段 ${esc(summary.collecting)} · 待研判 ${esc(summary.awaiting_analysis)}
+    · 研判中 ${esc(summary.running)} · 待重试 ${esc(summary.retry)}
+    · 仅结构化轮次 ${esc(summary.structured)} · 已撤回或失效 ${esc(summary.inactive)}</p>
+    ${conversationReviewSummary(run.improvement, esc)}` : "";
+  return card("授权会话轮次", summaryMarkup + table(["来源和回执", "片段", "状态"], rows.map(row => [
     `<strong>${esc(row.source)}</strong><small class="mono">${esc(row.id)}</small>`,
     row.expected == null ? "—" : `${esc(row.received)} / ${esc(row.expected)}`,
     `${esc(turnStatuses[row.status])}${feedbackTypes[row.signal] ? ` · ${esc(feedbackTypes[row.signal])}` : ""}

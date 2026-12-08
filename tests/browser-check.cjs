@@ -38,6 +38,35 @@ async function main() {
     const nav = (name) => page.getByRole("navigation").getByRole("link", {name, exact: true});
     const check = (text) => page.getByText(text, {exact: true}).first().waitFor();
     await page.goto(url);
+    const [pendingConversation, reviewedConversation] = await page.evaluate(async () => {
+      const {conversationTurnsCard} = await import("/improvement-events.js");
+      const run = {
+        conversation_turns: Array.from({length: 30}, (_, id) => ({source: "fixture", id, status: "evidence_only"})),
+        conversation_turn_summary: {
+          total: 38, classified: {neutral: 30, correction: 2, context: 1, progress: 3},
+          collecting: 1, awaiting_analysis: 0, running: 0, retry: 1, structured: 0, inactive: 0,
+        },
+        improvement: {conversation_outcomes: {measured: 0}},
+      };
+      const ui = {esc: String, card: (_title, body) => body, table: () => ""};
+      return [0, 2].map(reviewed => {
+        run.improvement.conversation_review = {
+          pending: 2 - reviewed, reviewed, adopted: reviewed ? 1 : 0, dismissed: reviewed ? 1 : 0, withdrawn: 0,
+        };
+        const container = document.createElement("div");
+        container.innerHTML = conversationTurnsCard(run, ui);
+        return container.textContent;
+      });
+    });
+    assert.match(pendingConversation, /共 38 轮/);
+    assert.match(pendingConversation, /显示最近 30 轮/);
+    assert.match(pendingConversation, /已完成研判 36/);
+    assert.match(pendingConversation, /判为催办 3/);
+    assert.match(pendingConversation, /待重试 1/);
+    assert.match(pendingConversation, /尚无复核结果/);
+    assert.doesNotMatch(pendingConversation, /采纳率|NaN/);
+    assert.match(reviewedConversation, /采纳率 50%/);
+    assert.match(reviewedConversation, /已验证返工 0/);
     for (const name of ["启动 v1 交付", "添加过期券规则", "确认 v2", "启动 v2 交付",
       "运行模型 A", "切换模型 B", "运行 6 项验收", "演练部分部署", "恢复营销部署"]) {
       await button(name).click();

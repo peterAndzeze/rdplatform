@@ -1,6 +1,7 @@
 """Reconstruct authorized conversation turns from receipt-only fragments."""
 
 import re
+from time import time
 from uuid import NAMESPACE_URL, uuid5
 
 from . import conversation_events, delivery_friction, delivery_trace, improvement_events
@@ -199,25 +200,50 @@ def receive(state, config, name, payload):
 
 
 def public(state, run, config):
+    """Project bounded detail rows and counts across the delivery's conversation ledger."""
     project = state["requirements"][run["requirement"]]["project"]
     board = improvement_events._board(state, run)
     events = (board or {}).get("events", {})
     result = []
+    classified = dict.fromkeys((signal for signal in SIGNALS if signal != "unclassified"), 0)
+    summary = {"classified": classified, "collecting": 0, "awaiting_analysis": 0, "running": 0,
+               "retry": 0, "structured": 0, "inactive": 0}
+    checked_at = time()
     for source, inbox in _inbox(state, project).items():
         grant = conversation_events._grants(state, project).get(source, {})
         enabled = conversation_events._enabled(grant, conversation_events._scope(state, project, config, source))
+        semantic_enabled = grant.get("semantic_enabled")
         for key, row in inbox.items():
             if row["run"] != run["key"]:
                 continue
             event = events.get(row.get("event"))
             active = enabled and grant["revision"] == row["grant_revision"] and (not event or event["active"])
             analysis = row.get("semantic_analysis")
-            if analysis and (not grant.get("semantic_enabled") or grant["semantic_revision"] != analysis["revision"]):
+            if analysis and (not semantic_enabled or grant["semantic_revision"] != analysis["revision"]):
                 active = False
             if run["status"] == "superseded" and row["status"] in {"collecting", "awaiting_repeat", "awaiting_semantics"}:
                 active = False
             status = "withdrawn" if not active else "reviewed" if event and event["state"] == "done" else row["status"]
+            analysis_status = (analysis or {}).get("status")
+            if active and analysis_status == "discarded":
+                status = "stale"
+            category = ((analysis or {}).get("suggestion") or {}).get("category")
+            if status in {"withdrawn", "stale"}:
+                summary["inactive"] += 1
+            elif analysis_status == "finished" and category in classified:
+                classified[category] += 1
+            elif analysis_status == "running":
+                summary["running" if analysis.get("until", 0) > checked_at else "retry"] += 1
+            elif analysis_status == "retry":
+                summary["retry"] += 1
+            elif status == "collecting":
+                summary["collecting"] += 1
+            elif status == "awaiting_semantics" and semantic_enabled:
+                summary["awaiting_analysis"] += 1
+            else:
+                summary["structured"] += 1
             result.append({"id": key, "source": source, "at": row["at"], "status": status, "signal": row.get("signal"),
                            "semantic": analysis.get("suggestion") if active and analysis else None,
                            "received": len(row.get("parts", ())), "expected": row.get("count"), "event": row.get("event")})
-    return sorted(result, key=lambda item: item["at"], reverse=True)[:30]
+    summary["total"] = len(result)
+    return sorted(result, key=lambda item: item["at"], reverse=True)[:30], summary
