@@ -4,8 +4,9 @@ import hmac
 import json
 import os
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from hashlib import sha256
+from heapq import merge
 from time import time
 
 from . import access, remote_pr, repair_skills
@@ -26,6 +27,8 @@ CI_ATTEMPT_KEY = ("repo", "group", "workflow_id", "id", "run_attempt")
 CI_ATTEMPT_FIELDS = (*CI_ATTEMPT_KEY, "pull", "head", "branch", "conclusion")
 CI_NOTICE_FIELDS = ("repo", "workflow_id", "id", "run_attempt", "head", "branch", "conclusion")
 VISIBLE_CI_ATTEMPTS = 30
+VISIBLE_CONVERSATION_OUTCOME_OPTIONS = 20
+CONVERSATION_PAIR_SCOPE_ERROR = "返工须引用同阶段和仓库范围、提交发生变化的失败与通过回执"
 KINDS = {
     "review": {"label": "评审评论待研判", "role": "研发"},
     "conversation_review": {"label": "会话反馈待复核", "role": "研发"},
@@ -468,9 +471,11 @@ def public(state, run):
             links.setdefault(target, []).append({key: proof[key] for key in ("conversation_source", "conversation_kind", "message", "category")})
     children = [_present(board, child, evaluations, links) for child in board["children"].values()]
     counts = Counter(row["status"] for row in children)
+    visible_children = sorted(children, key=lambda row: row["status"] != "open")[:60]
+    _project_conversation_outcome_options(state, run, board, visible_children)
     result = {"id": "IMP-" + run["key"], "status": "in_progress" if counts["open"] else "completed",
               "summary": {key: counts[key] for key in ("open", "done", "withdrawn")},
-              "children": sorted(children, key=lambda row: row["status"] != "open")[:60],
+              "children": visible_children,
               "truncated": len(children) > 60}
     if attempts := board.get("ci_attempts"):
         result["ci_attempts"] = {"total": len(attempts),
@@ -505,33 +510,167 @@ def _conversation_failure_references(board, intake):
     return references
 
 
+def _conversation_pair_key(failed, passed):
+    return failed["stage"], frozenset(failed["commits"].items()), frozenset(passed["commits"].items())
+
+
 def _failure_diagnoses(board, receipt):
     return [event for event in board["events"].values()
             if event["source"] == "local_validation" and event["evidence"].get("trace") == receipt["id"]]
 
 
-def _conversation_failure_suites(board, receipt, diagnoses):
-    if suites := receipt.get("suites"):
+def _conversation_board_evidence(board):
+    diagnoses, linked = defaultdict(list), set()
+    for event in board["events"].values():
+        if event["source"] == "local_validation":
+            diagnoses[event["evidence"].get("trace")].append(event)
+        if outcome := event.get("conversation_outcome"):
+            linked.add(_conversation_pair_key(outcome["failed"], outcome["passed"]))
+    return diagnoses, linked
+
+
+def _conversation_recorded_suites(receipt):
+    suites = receipt.get("suites")
+    if isinstance(suites, dict) and all(isinstance(key, str) and isinstance(value, str) for key, value in suites.items()):
         return suites
+    return {}
+
+
+def _conversation_failure_suites(board, receipt, diagnoses):
+    if "suites" in receipt:
+        return _conversation_recorded_suites(receipt)
     suites = {}
     for event in diagnoses:
         proof = event["evidence"]
-        if proof.get("suite"):
+        if suite := proof.get("suite"):
+            if not isinstance(suite, str):
+                return {}
             repo = board["children"][event["child"]]["repo"]
-            suites["repo:" + repo if repo else "integration"] = proof["suite"]
+            suites["repo:" + repo if repo else "integration"] = suite
     return suites
 
 
-def _record_conversation_outcome(state, run, board, child, actor, revision, reason, payload):
-    failed_id = text(payload, "failed", 80)
-    passed_id = text(payload, "passed", 80)
-    intake = next(iter(_active_events(board, child)), None)
+def _conversation_outcome_intake(state, run, child, intake):
     decision = child["decisions"][-1] if child["decisions"] else {}
     requirement = state["requirements"][run["requirement"]]
     if (run.get("kind") != "tracked" or run["status"] == "superseded" or requirement["active"] != run["version"]
             or child["kind"] != "conversation_review" or not intake or intake["source"] != "conversation_feedback"
             or not intake["evidence"].get("turn_semantics") or intake["state"] != "done"
             or decision.get("resolution") not in ("knowledge", "diagnosis", "workflow") or not decision.get("actor")):
+        return None, None
+    return intake, decision
+
+
+def _conversation_check(receipt, repos, *, passed):
+    commits = receipt.get("commits", {})
+    return (receipt["kind"] == "check" and receipt.get("passed") is passed
+            and receipt.get("stage") in ("review", "test") and isinstance(commits, dict) and bool(commits)
+            and commits.keys() <= repos and all(isinstance(commit, str) and GIT_OBJECT_ID.fullmatch(commit)
+                                                for commit in commits.values()))
+
+
+def _conversation_check_scope(receipt):
+    return receipt["stage"], frozenset(receipt["commits"])
+
+
+def _conversation_failure_details(board, intake, receipt, diagnoses):
+    proof = intake["evidence"]
+    anchor = proof.get("diagnosis_anchor", proof["reference"])
+    targeted = next((event for event in diagnoses if event["id"] == anchor), None)
+    failed_repos = {board["children"][event["child"]]["repo"] for event in ([targeted] if targeted else diagnoses)}
+    failed_repos.intersection_update(receipt["commits"])
+    return _conversation_failure_suites(board, receipt, diagnoses), failed_repos
+
+
+def _conversation_pair_error(failed, passed, details, decision, positions, linked):
+    failed_commits, passed_commits = failed["commits"], passed["commits"]
+    if failed_commits == passed_commits or _conversation_check_scope(failed) != _conversation_check_scope(passed):
+        return CONVERSATION_PAIR_SCOPE_ERROR
+    failed_suites, failed_repos = details
+    if failed_repos and not any(failed_commits[repo] != passed_commits[repo] for repo in failed_repos):
+        return "通过回执须包含失败诊断对应仓库的变更提交"
+    if not failed_suites or not failed_suites.items() <= _conversation_recorded_suites(passed).items():
+        return "通过回执须覆盖失败检查使用的测试套件"
+    passed_order = positions[passed["id"]]
+    if "outcome_after" in decision:
+        last_receipt = decision["outcome_after"]
+        after_route = last_receipt is None or positions.get(last_receipt, passed_order) < passed_order
+    else:
+        after_route = passed["at"] > decision["at"]
+    if positions[failed["id"]] >= passed_order or not after_route:
+        return "通过回执须发生在失败检查及人工分派之后"
+    if _conversation_pair_key(failed, passed) in linked:
+        return "此交付的同一组返工提交已关联到另一条候选"
+    return None
+
+
+def _project_conversation_outcome_options(state, run, board, children):
+    intakes = []
+    for child in children:
+        if child["kind"] == "conversation_review":
+            active = next((event for event in child["events"] if event["active"]), None)
+            intake, decision = _conversation_outcome_intake(state, run, child, active)
+            if intake is not None and not intake.get("conversation_outcome"):
+                intakes.append((child, intake, decision))
+    if not intakes:
+        return
+
+    repos = set(access.repositories(run))
+    receipts = state.get("delivery_interactions", {}).get(run["key"], {})
+    diagnoses, linked = _conversation_board_evidence(board)
+    positions, passes = {}, defaultdict(list)
+    for index, (identifier, receipt) in enumerate(receipts.items()):
+        positions[identifier] = index
+        if _conversation_check(receipt, repos, passed=True):
+            scope = _conversation_check_scope(receipt)
+            passes[scope].append((scope, receipt))
+
+    def order(receipt):
+        return positions[receipt["id"]]
+
+    def option(receipt):
+        return {"id": receipt["id"], "commits": dict(receipt["commits"])}
+
+    for child, intake, decision in intakes:
+        failures = defaultdict(list)
+        for identifier in _conversation_failure_references(board, intake):
+            if (failed := receipts.get(identifier)) and _conversation_check(failed, repos, passed=False):
+                details = _conversation_failure_details(board, intake, failed, diagnoses[identifier])
+                if details[0]:
+                    failures[_conversation_check_scope(failed)].append((failed, details))
+        for scope in failures.values():
+            scope.sort(key=lambda item: order(item[0]), reverse=True)
+        earliest_failure = min((order(scope[-1][0]) for scope in failures.values()), default=len(receipts))
+        if last_receipt := decision.get("outcome_after"):
+            earliest_pass = max(earliest_failure, positions.get(last_receipt, len(receipts)))
+        else:
+            earliest_pass = earliest_failure
+        shown_failed, shown_passed = {}, []
+        for scope, passed in merge(*(reversed(passes[key]) for key in failures),
+                                   key=lambda pair: order(pair[1]), reverse=True):
+            if order(passed) <= earliest_pass:
+                break
+            matched = False
+            for failed, details in failures[scope]:
+                identifier = failed["id"]
+                if len(shown_failed) == VISIBLE_CONVERSATION_OUTCOME_OPTIONS and identifier not in shown_failed:
+                    continue
+                if _conversation_pair_error(failed, passed, details, decision, positions, linked) is None:
+                    shown_failed[identifier] = failed
+                    matched = True
+            if matched:
+                shown_passed.append(option(passed))
+                if len(shown_passed) == VISIBLE_CONVERSATION_OUTCOME_OPTIONS:
+                    break
+        failed_options = [option(row) for row in sorted(shown_failed.values(), key=order, reverse=True)]
+        child["conversation_outcome_options"] = {"failed": failed_options, "passed": shown_passed}
+
+
+def _record_conversation_outcome(state, run, board, child, actor, revision, reason, payload):
+    failed_id = text(payload, "failed", 80)
+    passed_id = text(payload, "passed", 80)
+    intake, decision = _conversation_outcome_intake(state, run, child, next(iter(_active_events(board, child)), None))
+    if intake is None:
         raise PlatformError("当前交付的模型语义候选须经人工分派后才能登记返工结果", 409)
 
     recorder = {"id": actor.identity, "name": actor.name}
@@ -550,45 +689,17 @@ def _record_conversation_outcome(state, run, board, child, actor, revision, reas
     if failed_id not in _conversation_failure_references(board, intake):
         raise PlatformError("失败回执须来自该会话候选固定的证据", 409)
     repos = set(access.repositories(run))
-    failed_commits, passed_commits = failed.get("commits", {}), passed.get("commits", {})
-    if (failed["kind"] != "check" or passed["kind"] != "check" or failed.get("passed") is not False
-            or passed.get("passed") is not True or failed.get("stage") not in ("review", "test")
-            or failed["stage"] != passed.get("stage") or not failed_commits
-            or failed_commits.keys() != passed_commits.keys() or not failed_commits.keys() <= repos
-            or failed_commits == passed_commits or any(not isinstance(commit, str) or not GIT_OBJECT_ID.fullmatch(commit)
-                for commit in (*failed_commits.values(), *passed_commits.values()))):
-        raise PlatformError("返工须引用同阶段和仓库范围、提交发生变化的失败与通过回执", 409)
-    diagnoses = _failure_diagnoses(board, failed)
-    proof = intake["evidence"]
-    anchor = proof.get("diagnosis_anchor", proof["reference"])
-    targeted = next((event for event in diagnoses if event["id"] == anchor), None)
-    failed_repos = {board["children"][event["child"]]["repo"] for event in ([targeted] if targeted else diagnoses)}
-    failed_repos.intersection_update(failed_commits)
-    if failed_repos and not any(failed_commits[repo] != passed_commits[repo] for repo in failed_repos):
-        raise PlatformError("通过回执须包含失败诊断对应仓库的变更提交", 409)
-    failed_suites = _conversation_failure_suites(board, failed, diagnoses)
-    passed_suites = passed.get("suites", {})
-    if not failed_suites or not failed_suites.items() <= passed_suites.items():
-        raise PlatformError("通过回执须覆盖失败检查使用的测试套件", 409)
-
-    timeline = list(receipts)
-    passed_order = timeline.index(passed_id)
-    if "outcome_after" in decision:
-        last_receipt = decision["outcome_after"]
-        after_route = last_receipt is None or (last_receipt in receipts and timeline.index(last_receipt) < passed_order)
-    else:
-        after_route = passed["at"] > decision["at"]
-    if timeline.index(failed_id) >= passed_order or not after_route:
-        raise PlatformError("通过回执须发生在失败检查及人工分派之后", 409)
-    for event in board["events"].values():
-        if (outcome := event.get("conversation_outcome")) and (
-                outcome["failed"]["stage"], outcome["failed"]["commits"], outcome["passed"]["commits"]
-        ) == (failed["stage"], failed_commits, passed_commits):
-            raise PlatformError("此交付的同一组返工提交已关联到另一条候选", 409)
+    if not (_conversation_check(failed, repos, passed=False) and _conversation_check(passed, repos, passed=True)):
+        raise PlatformError(CONVERSATION_PAIR_SCOPE_ERROR, 409)
+    diagnoses, linked = _conversation_board_evidence(board)
+    details = _conversation_failure_details(board, intake, failed, diagnoses[failed_id])
+    positions = {identifier: index for index, identifier in enumerate(receipts)}
+    if error := _conversation_pair_error(failed, passed, details, decision, positions, linked):
+        raise PlatformError(error, 409)
 
     fields = ("id", "stage", "group", "commits", "at")
-    outcome = {"failed": {key: failed[key] for key in fields} | {"suites": failed_suites},
-               "passed": {key: passed[key] for key in fields} | {"suites": passed_suites},
+    outcome = {"failed": {key: failed[key] for key in fields} | {"suites": details[0]},
+               "passed": {key: passed[key] for key in fields} | {"suites": passed["suites"]},
                "recorded_by": recorder, "reason": reason, "revision": revision, "at": now()}
     intake["conversation_outcome"] = outcome
     child["revision"] += 1

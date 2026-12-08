@@ -212,12 +212,7 @@ export function improvementCard(run, ui) {
     const conversation = child.kind === "conversation_review";
     const review = child.kind === "review" || conversation;
     const payload = {run: run.key, child: child.id, revision: child.revision};
-    const semantic = conversation ? child.events.find(event => event.active && event.evidence.turn_semantics) : null;
-    const origins = semantic ? [semantic.evidence, ...(semantic.evidence.turn_receipts ?? [])] : [];
-    const hasFailureEvidence = origins.some(row => row.reference_source === "local_validation" || row.diagnosis_anchor ||
-      row.reference_source === "check" && !run.trace?.events.some(event => event.id === row.reference && event.passed === true));
-    const canRecordOutcome = canEdit && run.status !== "superseded" && semantic?.state === "done" &&
-      child.decisions.at(-1)?.resolution !== "dismiss" && !semantic.conversation_outcome && hasFailureEvidence;
+    const canRecordOutcome = canEdit && conversation && Boolean(child.conversation_outcome_options);
     const events = child.events.map(event => {
       if (event.source === nativeRecoverySource) return nativeRecoveryEvent(event, run, ui);
       const followup = event.source === "template_followup_failure";
@@ -310,28 +305,12 @@ export function templateFollowupReviewDialog(payload, {dialog, esc, run, time, c
 
 export function conversationOutcomeDialog(payload, {dialog, esc, run}) {
   const child = run?.improvement?.children.find(item => item.id === payload.child);
-  const proof = child?.events.find(event => event.active && event.evidence.turn_semantics)?.evidence;
-  if (!proof) return;
-  const events = run.improvement.children.flatMap(item => item.events);
-  const related = new Set([proof, ...(proof.turn_receipts ?? [])].flatMap(row => [row.reference, row.diagnosis_anchor])
-    .filter(Boolean));
-  for (const event of events) {
-    if (related.has(event.id) && event.evidence.trace) related.add(event.evidence.trace);
-  }
-  const checks = (run.trace?.events ?? []).filter(event => event.kind === "check");
-  const failed = checks.filter(event => event.passed === false && related.has(event.id));
-  const decision = child.decisions.at(-1);
-  const timeline = run.trace?.events ?? [];
-  const watermark = timeline.findIndex(event => event.id === decision?.outcome_after);
-  const passed = checks.filter(event => event.passed === true &&
-    (watermark >= 0 ? timeline.indexOf(event) < watermark : event.at > decision?.at) &&
-    failed.some(receipt => receipt.stage === event.stage &&
-      Object.entries(receipt.commits).some(([repo, commit]) => event.commits[repo] !== commit) &&
-      Object.entries(receipt.suites ?? {}).every(([key, suite]) => event.suites?.[key] === suite)));
+  if (!child?.conversation_outcome_options) return;
+  const {failed, passed} = child.conversation_outcome_options;
   const options = rows => rows.map(row => `<option value="${esc(row.id)}">${esc(Object.values(row.commits)
     .map(commit => commit.slice(0, 12)).join(" · "))}</option>`).join("");
   return dialog("登记返工结果", "record_conversation_outcome",
-    `<p>选择该候选关联的失败检查，以及人工分派后登记的同阶段、新提交通过回执。</p>
+    `<p>选择该候选关联的失败回执，以及人工分派后同阶段、新提交的通过回执。也可直接输入回执编号。</p>
     <label>失败检查回执<input name="failed" list="conversation-failed" maxlength="80" required
       value="${failed.length === 1 ? esc(failed[0].id) : ""}"></label>
     <datalist id="conversation-failed">${options(failed)}</datalist>

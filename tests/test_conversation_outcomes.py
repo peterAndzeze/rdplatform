@@ -57,6 +57,65 @@ class ConversationOutcomeTests(unittest.TestCase):
                                          "failed": failed or self.failed, "passed": passed,
                                          "reason": "Fixture record linking check evidence"})
 
+    def outcome_options(self, event=None):
+        child = self.child(event)
+        public = improvement_events.public(self.state, self.run)
+        return next(row for row in public["children"] if row["id"] == child["id"]).get("conversation_outcome_options")
+
+    def test_projection_finds_the_fixed_pair_behind_101_newer_trace_records(self):
+        self.route()
+        passed = self.check(True, "b")
+        for _ in range(101):
+            delivery_trace.operation(self.state, self.run, self.actor, "fixture-followup")
+
+        trace = delivery_trace.public(self.state, self.run)
+        self.assertTrue(trace["truncated"])
+        self.assertEqual(len(trace["events"]), 100)
+        self.assertTrue({self.failed, passed}.isdisjoint(row["id"] for row in trace["events"]))
+        self.assertEqual(self.outcome_options(), {
+            "failed": [{"id": self.failed, "commits": {"repo": "a" * 40}}],
+            "passed": [{"id": passed, "commits": {"repo": "b" * 40}}],
+        })
+        self.assertEqual(self.record(passed=passed)["passed"]["id"], passed)
+
+    def test_projection_uses_only_the_linked_failure_and_eligible_passes(self):
+        self.check(False, "c")
+        self.check(True, "b")
+        self.route()
+        self.check(True, "a")
+        self.check(True, "d", stage="review")
+        self.check(True, "e", repo="outside")
+        self.check(True, "f", suite="unrelated-check")
+        self.check(True, "c", run={**self.run, "key": "other-run"})
+        self.assertEqual(self.outcome_options(), {"failed": [], "passed": []})
+
+        passed = self.check(True, "d")
+        self.assertEqual(self.outcome_options(), {
+            "failed": [{"id": self.failed, "commits": {"repo": "a" * 40}}],
+            "passed": [{"id": passed, "commits": {"repo": "d" * 40}}],
+        })
+
+    def test_projection_omits_unassigned_and_recorded_intakes_and_hides_used_pairs(self):
+        other = self.intake("second", self.failed)
+        self.assertIsNone(self.outcome_options())
+        self.route()
+        self.route(other)
+        passed = self.check(True, "b")
+        self.assertEqual(self.outcome_options(), {
+            "failed": [{"id": self.failed, "commits": {"repo": "a" * 40}}],
+            "passed": [{"id": passed, "commits": {"repo": "b" * 40}}],
+        })
+        self.record(passed=passed)
+        self.assertIsNone(self.outcome_options())
+        self.assertEqual(self.outcome_options(other), {"failed": [], "passed": []})
+
+    def test_projection_bounds_the_passes_to_recent_eligible_receipts(self):
+        self.route()
+        passed = [self.check(True, "b") for _ in range(25)]
+        options = self.outcome_options()
+        self.assertIsNotNone(options)
+        self.assertEqual([row["id"] for row in options["passed"]], passed[-20:][::-1])
+
     def test_staff_routed_semantic_outcome_is_measured_and_idempotent(self):
         self.route()
         revision = self.child()["revision"]
@@ -89,7 +148,35 @@ class ConversationOutcomeTests(unittest.TestCase):
         with self.assertRaises(PlatformError):
             self.record(passed=self.check(True, "b", suite="unrelated-check"))
         passed = self.check(True, "c")
+        self.assertEqual([row["id"] for row in self.outcome_options()["passed"]], [passed])
         self.assertEqual(self.record(passed=passed)["passed"]["id"], passed)
+
+    def test_missing_or_malformed_passing_suites_do_not_surface_a_pair(self):
+        self.route()
+        passed = self.check(True, "b")
+        receipt = delivery_trace.evidence(self.state, self.run)[passed]
+        receipt.pop("suites")
+        self.assertEqual(self.outcome_options(), {"failed": [], "passed": []})
+        for suites in (None, "fixture-repository-test", ["fixture-repository-test"],
+                       {"repo:repo": "fixture-repository-test", "invalid": 1}):
+            with self.subTest(suites=suites):
+                receipt["suites"] = suites
+                self.assertEqual(self.outcome_options(), {"failed": [], "passed": []})
+                with self.assertRaisesRegex(PlatformError, "通过回执须覆盖失败检查使用的测试套件") as error:
+                    self.record(passed=passed)
+                self.assertEqual(error.exception.status, 409)
+
+    def test_explicit_malformed_failed_suites_cannot_use_the_legacy_fallback(self):
+        self.route()
+        passed = self.check(True, "b")
+        receipt = delivery_trace.evidence(self.state, self.run)[self.failed]
+        for suites in (None, [], True, {"repo:repo": False}, {7: "fixture-repository-test"}):
+            with self.subTest(suites=suites):
+                receipt["suites"] = suites
+                self.assertEqual(self.outcome_options(), {"failed": [], "passed": []})
+                with self.assertRaisesRegex(PlatformError, "通过回执须覆盖失败检查使用的测试套件") as error:
+                    self.record(passed=passed)
+                self.assertEqual(error.exception.status, 409)
 
     def test_unrelated_failure_cross_delivery_pass_and_stale_child_are_rejected(self):
         unrelated = self.check(False, "c")
