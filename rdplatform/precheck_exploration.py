@@ -4,7 +4,7 @@ import logging
 from copy import deepcopy
 from subprocess import SubprocessError
 
-from . import access, precheck_evaluation, precheck_skills
+from . import access, precheck_compatibility, precheck_evaluation, precheck_skills
 from .domain import Actor, PlatformError, activity, entity, now
 
 
@@ -137,7 +137,9 @@ def freeze(platform, db, state, actor, run_key, *, candidate=None):
     _, _, binding, _ = precheck_experiment.check_source(platform, db, actor, source)
     precheck_contract_runtime.require_frozen_scope(platform, binding, source["checkpoint"], source["active"]["strategy"],
                                                  candidate, state=state)
-    return {**source, "binding_sha256": precheck_experiment.binding_fingerprint(binding)}
+    compatibility = precheck_compatibility.plan(platform.tracked, binding, source["checkpoint"])
+    return {**source, "binding_sha256": precheck_experiment.binding_fingerprint(binding),
+            **({"compatibility_sha256": compatibility["sha256"]} if compatibility else {})}
 
 
 class Worker:
@@ -188,6 +190,12 @@ class Worker:
                         or result["arms"]["control"]["protocol_sha256"] != source["active"]["protocol_sha256"]
                         or result["arms"]["candidate"]["protocol_sha256"] != job["protocol"]):
                     raise PlatformError("评测回执不属于冻结输入和制品", 409)
+                if result["eligible"]:
+                    compatibility = precheck_compatibility.validated(source, report.get("compatibility"),
+                                                                    result["arms"]["candidate"]["verification"])
+                    if compatibility is not None:
+                        result["compatibility"] = compatibility
+                        result["eligible"] = precheck_compatibility.passed(compatibility)
                 reports.append(report)
                 results.append({"run": source["checkpoint"]["run"], **result})
             with self.store.transaction() as db:

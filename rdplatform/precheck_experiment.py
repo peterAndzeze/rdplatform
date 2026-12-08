@@ -10,8 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
 from time import monotonic_ns
 
-from . import (access, delivery_trace, development, maintenance, model_transport, precheck_contract_runtime, precheck_evaluation,
-               precheck_skills, repair_evaluation, workflow)
+from . import (access, delivery_trace, development, maintenance, model_transport, precheck_compatibility,
+               precheck_contract_runtime, precheck_evaluation, precheck_skills, repair_evaluation, workflow)
 from .domain import PlatformError, seed
 from .git_workspace import GitWorkspace, segment
 from .store import Store
@@ -34,6 +34,8 @@ def binding_fingerprint(binding):
         stat = path.stat()
         identities.append([str(path), stat.st_dev, stat.st_ino])
     payload = [identities, binding.test_command, binding.suite, binding.protected_paths]
+    if binding.precheck_compatibility:
+        payload.append(binding.precheck_compatibility)
     return sha256(json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -58,8 +60,7 @@ def check_source(platform, db, actor, source, authorize=None):
     if authorize is not None and authorize(db, state) is False:
         raise PlatformError("预检对照任务已失去运行授权", 403)
     actor = precheck_skills._owner(db, state, actor, point["project"])
-    native = {key: value for key, value in source.items() if key != "binding_sha256"}
-    precheck_skills._require_source(db, state, native, platform.development.precheck_manifest)
+    precheck_skills._require_source(db, state, source, platform.development.precheck_manifest)
     run = state["runs"][point["run"]]
     task = run["tasks"][0]
     feedback = _failed_stage(run)["precheck_failure"]
@@ -68,8 +69,12 @@ def check_source(platform, db, actor, source, authorize=None):
         raise PlatformError("预检对照只使用已绑定的本地 Git 仓库", 409)
     binding = platform.development._check_scope(actor.workspace, point["repo"], point["paths"])
     platform.tracked.require_source(binding, task)
-    if "binding_sha256" in source and binding_fingerprint(binding) != source["binding_sha256"]:
-        raise PlatformError("预检对照的本地仓库绑定已变化", 409)
+    if "binding_sha256" in source:
+        if binding_fingerprint(binding) != source["binding_sha256"]:
+            raise PlatformError("预检对照的本地仓库绑定已变化", 409)
+        compatibility = precheck_compatibility.plan(platform.tracked, binding, point)
+        if source.get("compatibility_sha256") != (compatibility or {}).get("sha256"):
+            raise PlatformError("预检对照的历史兼容检查已变化", 409)
     model = platform.models.get(point["model"]["id"])
     if (development._check_command_digest(binding.test_command) != point["command_sha256"] or binding.suite != feedback["suite"]
             or not model or actor.workspace not in model["workspaces"] or development.model_descriptor(model) != point["model"]):
@@ -342,13 +347,20 @@ def run_pair(platform, actor, source, strategy, *, authorize=None, arm_order=("c
 
     state, actor, binding, model = current()
     precheck_contract_runtime.require_frozen_scope(platform, binding, point, control["strategy"], strategy, state=state)
+    compatibility = precheck_compatibility.plan(platform.tracked, binding, point)
+    if source.get("compatibility_sha256") != (compatibility or {}).get("sha256"):
+        raise PlatformError("预检对照缺少固定的历史兼容检查", 409)
     scratch = Path(gettempdir()).resolve()
     if any(scratch.is_relative_to(path.resolve()) for path in (binding.path, platform.store.path.parent)):
         raise PlatformError("预检对照目录必须独立于原仓库和数据", 409)
     with TemporaryDirectory(prefix="rd-precheck-comparison-", dir=scratch) as target:
-        arms = {arm: _run_arm(state, actor, point, binding, model, adapters[arm], protocols[arm], Path(target) / arm,
+        root = Path(target)
+        arms = {arm: _run_arm(state, actor, point, binding, model, adapters[arm], protocols[arm], root / arm,
                               current, send, lock_fds) for arm in order}
+        report = {"checkpoint": point, "arms": arms, "order": list(order)}
+        comparison = precheck_evaluation.compare(report)
+        if compatibility and comparison["eligible"]:
+            report["compatibility"] = precheck_compatibility.run(binding, root / "candidate" / "repo", point,
+                comparison["arms"]["candidate"]["verification"], compatibility, current, lock_fds)
     current()
-    report = {"checkpoint": point, "arms": arms, "order": list(order)}
-    precheck_evaluation.compare(report)
     return report

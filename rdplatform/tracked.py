@@ -40,6 +40,7 @@ class RepoBinding:
     suite: str = "本地验收"
     protected_paths: tuple[str, ...] = ()
     remote: remote_git.Remote | None = None
+    precheck_compatibility: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

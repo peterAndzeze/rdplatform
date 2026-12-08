@@ -1323,6 +1323,20 @@ const precheckStrategies = {entrypoint: "按入口定位修复", "structured-v2"
 const precheckHistoryActions = {recorded: "登记待审批版本", approved: "批准并启用", rolled_back: "回退"};
 const precheckVersionLabel = (version) => version === "baseline" ? "基线" : version;
 
+function precheckCompatibilityEvidence(compatibility) {
+  if (!compatibility) return "";
+  const phases = [["基线", compatibility.base], ["候选", compatibility.candidate]];
+  const failed = phases.filter(([, result]) => result.returncode !== 0).map(([phase]) => phase);
+  const summary = failed.length ? `历史兼容性检查失败 · ${failed.join("、")}` : "历史兼容性检查通过";
+  return `<details class="details"><summary>${esc(summary)}</summary>
+    <p class="micro">计划 SHA-256 · <span class="mono">${esc(compatibility.plan_sha256)}</span></p>
+    <p class="micro">检查点摘要 · <span class="mono">${esc(compatibility.checkpoint_digest)}</span></p>
+    ${phases.map(([phase, result]) => `<div class="rail-item"><p>${esc(phase)} · 退出码 ${esc(result.returncode)}</p>
+      <p class="micro">固定提交 · <span class="mono">${esc(result.commit)}</span></p>
+      <p class="micro">输出 SHA-256 · <span class="mono">${esc(result.output_sha256)}</span></p></div>`).join("")}
+  </details>`;
+}
+
 function precheckSkillVersion(project, ledger, version, open) {
   const {active, generation, versions} = ledger;
   const {id, status, previous, available} = version;
@@ -1341,7 +1355,7 @@ function precheckSkillVersion(project, ledger, version, open) {
     const reason = precheckComparisonReasons[row.reason] ?? repairComparisonVerdicts[row.verdict] ?? "结果未确认";
     const run = data.runs?.[row.run];
     return `<div class="rail-item"><p>${index === 0 ? "主评测" : "独立复测"} · ${esc(reason)}</p>
-      ${run ? `<a href="#delivery/${encodeURIComponent(row.run)}">查看交付 · ${esc(run.requirement ?? row.run)}</a>` : '<p class="micro">来源交付不可用</p>'}</div>`;
+      ${run ? `<a href="#delivery/${encodeURIComponent(row.run)}">查看交付 · ${esc(run.requirement ?? row.run)}</a>` : '<p class="micro">来源交付不可用</p>'}${precheckCompatibilityEvidence(row.compatibility)}</div>`;
   }).join("");
   return `<details class="details"${open ? " open" : ""}>
     <summary>${esc(id)} · ${esc(precheckStrategies[version.strategy] ?? version.strategy)} ·
@@ -1411,7 +1425,7 @@ function precheckEvaluationCard(project) {
         name === "control" ? "生效方案" : "候选", esc(outcomes[arm.outcome] ?? arm.outcome),
         esc(firstPrecheck[arm.first_proposal_precheck] ?? "—"), esc(arm.calls), esc(arm.reworks),
         arm.elapsed_ms != null ? esc((arm.elapsed_ms / 1000).toFixed(3)) : "—",
-      ]))}`).join("")}
+      ]))}${precheckCompatibilityEvidence(result.compatibility)}`).join("")}
     ${version ? `<p>${esc(version.id)} · ${esc(repairSkillStates[version.status] ?? version.status)}</p>` : ""}
     ${canRetry ? btn("重新评测", "request_precheck_evaluation", {project, strategy: job.strategy,
       primary: job.cases[0].run, independent: job.cases[1].run, retry_of: job.id}, "small") : ""}</div>`;

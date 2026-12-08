@@ -167,6 +167,37 @@ class PrecheckExperimentTests(unittest.TestCase):
         self.assertEqual(GitWorkspace.git(self.repo, "for-each-ref").stdout, refs)
         self.assertNotEqual(GitWorkspace.git(self.repo, "cat-file", "-t", candidate["commit"], check=False).returncode, 0)
 
+    def test_independent_compatibility_checks_exact_base_and_candidate_git_archives(self):
+        from rdplatform import precheck_compatibility
+
+        key = (self.actor.workspace, "local")
+        binding = replace(self.repos[key], precheck_compatibility=(sys.executable, "check.py"))
+        observed = []
+
+        def check(tracked, bound, target, locks, **options):
+            if bound.test_command[1:3] == ("-B", "-c"):
+                self.assertTrue(options.get("isolated"))
+                self.assertEqual(bound.test_command[3], (target / "check.py").read_text())
+                observed.append((target / "app.py").read_text())
+                return int(observed[-1] == "print('new')\n"), "compatibility output\n", 1
+            return self.check_snapshot(tracked, bound, target, locks, **options)
+
+        before = GitWorkspace.git(self.repo, "for-each-ref").stdout
+        with patch.dict(self.repos, {key: binding}), \
+             patch.object(TrackedDelivery, "check_snapshot", new=check):
+            plan = precheck_compatibility.plan(self.platform.tracked, binding, self.source["checkpoint"])
+            source = {**self.source, "binding_sha256": precheck_experiment.binding_fingerprint(binding),
+                      "compatibility_sha256": plan["sha256"]}
+            report = precheck_experiment.run_pair(self.platform, self.actor, source, "candidate")
+
+        self.assertEqual(observed, ["print('old')\n", "print('new')\n"])
+        self.assertEqual(report["compatibility"]["base"]["returncode"], 0)
+        self.assertEqual(report["compatibility"]["candidate"]["returncode"], 1)
+        self.assertEqual(report["compatibility"]["candidate"]["commit"], report["arms"]["candidate"]["verification"]["commit"])
+        self.assertTrue(precheck_evaluation.compare(report)["eligible"])
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(GitWorkspace.git(self.repo, "for-each-ref").stdout, before)
+
     def test_adapter_protected_preview_failure_binds_its_actual_terminal_request_and_commit(self):
         self.preview_failure = True
 

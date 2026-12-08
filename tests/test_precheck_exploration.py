@@ -1,12 +1,17 @@
 """Exercise the server-owned evaluation queue with explicit fixture reports."""
 
+import sys
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from rdplatform import maintenance, model_transport, precheck_exploration, precheck_profiles
 from rdplatform.domain import Actor, PlatformError
 from rdplatform.git_workspace import GitWorkspace
 from tests import test_precheck_platform as fixtures
+
+
+COMPATIBILITY_PLAN = "b" * 64
 
 
 class PrecheckExplorationTests(unittest.TestCase):
@@ -46,6 +51,32 @@ class PrecheckExplorationTests(unittest.TestCase):
             authorize(db, self.platform.store.load(db, actor.workspace))
         self.orders.append(arm_order)
         return self.fixture.comparison_fixture(source)
+
+    def compatible_worker(self, *, failing_run=None):
+        self.compatibility_plan = self.enterContext(patch("rdplatform.precheck_compatibility.plan", return_value={
+            "command": (sys.executable, "-B", "-c", "pass"),
+            "sha256": COMPATIBILITY_PLAN,
+        }))
+        job = self.request()
+
+        def report(actor, source, strategy, **options):
+            result = self.supplied_report(actor, source, strategy, **options)
+            point = source["checkpoint"]
+            self.assertEqual(source["compatibility_sha256"], COMPATIBILITY_PLAN)
+            result["compatibility"] = {
+                "plan_sha256": COMPATIBILITY_PLAN,
+                "checkpoint_digest": point["digest"],
+                "base": {"commit": point["base"], "returncode": 0, "output_sha256": "c" * 64},
+                "candidate": {"commit": result["arms"]["candidate"]["verification"]["commit"],
+                              "returncode": int(point["run"] == failing_run), "output_sha256": "d" * 64},
+            }
+            return result
+
+        self.orders = []
+        with patch.object(precheck_exploration.Worker, "_run_pair", side_effect=report) as native:
+            self.assertTrue(self.platform.precheck_exploration.tick())
+        self.assertEqual(native.call_count, 2)
+        return self.public()[job["id"]]
 
     def test_owner_previews_exact_event_and_pair_without_changing_state_or_refs(self):
         before = self.state()
@@ -174,6 +205,59 @@ class PrecheckExplorationTests(unittest.TestCase):
         self.assertNotIn("sources", final)
         self.assertNotIn("authority", str(final))
         self.assertFalse(self.platform.precheck_exploration.tick())
+        self.assertNotIn("compatibility", final["results"][0])
+        self.assertEqual(self.fixture.apply("approve_precheck_skill", project=self.fixture.project,
+                                           version="v1", generation=0)["version"], "v1")
+
+    def test_compatibility_failure_preserves_improvement_without_a_pending_version(self):
+        job = self.compatible_worker(failing_run=self.independent)
+        self.assertEqual((job["status"], job["pending_version"]), ("completed", None))
+        first, second = job["results"]
+        for case in (first, second):
+            self.assertEqual(case["verdict"], "improved")
+            self.assertEqual(case["reason"], "candidate_only_delivered")
+            self.assertEqual(case["arms"]["candidate"]["outcome"], "delivered")
+            self.assertEqual(case["compatibility"]["plan_sha256"], COMPATIBILITY_PLAN)
+        self.assertEqual([case["compatibility"]["candidate"]["returncode"] for case in (first, second)], [0, 1])
+        self.assertEqual([case["eligible"] for case in (first, second)], [True, False])
+        self.assertFalse(self.platform.view(self.actor)["precheck_skills"])
+        self.assertEqual(self.state()["delivery_improvements"][self.primary]["events"][self.event]["state"], "open")
+
+    def test_compatible_pending_version_persists_proof_and_can_be_approved(self):
+        job = self.compatible_worker()
+        self.assertEqual((job["status"], job["pending_version"]), ("completed", "v1"))
+        ledger = self.state()["precheck_skills"][self.fixture.project]
+        rows = ledger["versions"]["v1"]["evidence"]
+        self.assertEqual([row["report"]["compatibility"] for row in rows],
+                         [case["compatibility"] for case in job["results"]])
+        with patch.object(model_transport, "chat") as model:
+            approval = self.fixture.apply("approve_precheck_skill", project=self.fixture.project, version="v1", generation=0)
+        model.assert_not_called()
+        self.assertEqual((approval["version"], approval["generation"]), ("v1", 1))
+
+    def test_approval_rejects_changed_compatibility_evidence(self):
+        job = self.compatible_worker()
+        self.assertEqual(job["pending_version"], "v1")
+        with self.platform.store.transaction() as db:
+            state = self.platform.store.load(db, self.actor.workspace)
+            row = state["precheck_skills"][self.fixture.project]["versions"]["v1"]["evidence"][0]
+            row["report"]["compatibility"]["candidate"]["output_sha256"] = "e" * 64
+            self.platform.store.save(db, self.actor.workspace, state)
+        before = self.state()
+        with self.assertRaises(PlatformError) as denied:
+            self.fixture.apply("approve_precheck_skill", project=self.fixture.project, version="v1", generation=0)
+        self.assertEqual(denied.exception.status, 409)
+        self.assertEqual(self.state(), before)
+
+    def test_approval_rejects_a_changed_compatibility_plan_on_same_repository(self):
+        job = self.compatible_worker()
+        self.assertEqual(job["pending_version"], "v1")
+        self.compatibility_plan.return_value = {**self.compatibility_plan.return_value, "sha256": "e" * 64}
+        before = self.state()
+        with self.assertRaises(PlatformError) as denied:
+            self.fixture.apply("approve_precheck_skill", project=self.fixture.project, version="v1", generation=0)
+        self.assertEqual(denied.exception.status, 409)
+        self.assertEqual(self.state(), before)
 
     def test_non_improvement_is_archived_without_a_version(self):
         preview = self.preview()
@@ -274,17 +358,17 @@ class PrecheckExplorationTests(unittest.TestCase):
         self.assertTrue(all(source["authority"]["id"] == replacement.identity for source in saved))
 
     def test_approval_rejects_current_alias_with_different_protected_configuration(self):
-        from dataclasses import replace
-
-        version = self.fixture.record_fixture()
+        version = self.compatible_worker()["pending_version"]
+        self.assertEqual(version, "v1")
         args = {"project": self.fixture.project, "version": version, "generation": 0}
         key = (self.actor.workspace, "local")
         binding = self.platform.tracked.repos[key]
         self.platform.tracked.repos[key] = replace(binding, suite="changed check")
 
-        with self.assertRaises(PlatformError):
+        with self.assertRaises(PlatformError) as denied:
             self.fixture.apply("approve_precheck_skill", **args)
 
+        self.assertEqual(denied.exception.status, 409)
         self.assertEqual(self.platform.view(self.actor)["precheck_skills"][self.fixture.project]["active"], "baseline")
 
     def test_runtime_without_a_bounded_installed_pair_cannot_enqueue(self):

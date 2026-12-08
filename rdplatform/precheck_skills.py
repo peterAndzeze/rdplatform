@@ -10,7 +10,7 @@ import re
 from copy import deepcopy
 from hashlib import sha256
 
-from . import access, delivery_trace, improvement_events, maintenance, precheck_evaluation
+from . import access, delivery_trace, improvement_events, maintenance, precheck_compatibility, precheck_evaluation
 from .domain import PlatformError, activity, entity, now
 
 
@@ -146,7 +146,7 @@ def _require_source(db, state, source, manifest):
         raise PlatformError("预检对照的原发起人项目授权已变化", 403)
     run = entity(state["runs"], checkpoint["run"], "真实交付")
     live = _capture(state, run, manifest, checkpoint["max_output_tokens"])
-    if live != {key: value for key, value in source.items() if key not in {"authority", "binding_sha256"}}:
+    if live != {key: value for key, value in source.items() if key not in {"authority", "binding_sha256", "compatibility_sha256"}}:
         raise PlatformError("预检对照的原失败输入或生效协议已变化", 409)
 
 
@@ -160,7 +160,15 @@ def _normalize_report(source, report, protocol):
     recorded = {name: {"checkpoint_digest": source["checkpoint"]["digest"],
                        **{key: arm[key] for key in REPORT_FIELDS if key in arm}}
                 for name, arm in arms.items()}
-    return {"report": {"checkpoint": source["checkpoint"], "arms": recorded}, "id": comparison["report_sha256"],
+    normalized = {"checkpoint": source["checkpoint"], "arms": recorded}
+    identity = comparison["report_sha256"]
+    compatibility = precheck_compatibility.validated(source, report.get("compatibility"), arms["candidate"]["verification"])
+    if compatibility is not None:
+        if not precheck_compatibility.passed(compatibility):
+            raise PlatformError("历史兼容检查未通过，无法登记或批准候选", 409)
+        normalized["compatibility"] = compatibility
+        identity = _digest([identity, compatibility])
+    return {"report": normalized, "id": identity,
             "verdict": comparison["verdict"], "reason": comparison["reason"]}
 
 
@@ -213,7 +221,9 @@ def record_candidate(db, state, actor, manifest, strategy, primary_source, prima
     })
     version = f"v{len(ledger['versions']) + 1}"
     comparisons = [{"id": item["id"], "run": item["source"]["checkpoint"]["run"], "event": item["source"]["event"],
-                    "verdict": item["verdict"], "reason": item["reason"]} for item in evidence]
+                    "verdict": item["verdict"], "reason": item["reason"],
+                    **({"compatibility": item["report"]["compatibility"]} if "compatibility" in item["report"] else {})}
+                   for item in evidence]
     row = {"id": version, "status": "review", "strategy": strategy, "protocol_sha256": _protocol(manifest, strategy),
            "previous": dict(active), "comparison_sha256": identity, "comparisons": comparisons, "created_at": now(),
            "evidence": deepcopy(evidence)}
