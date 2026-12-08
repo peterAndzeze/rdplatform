@@ -473,7 +473,8 @@ function workflowRecoveryNote(recovery) {
   const states = {recovering: "自动恢复中", attention: "待负责人接管", manual: "负责人已重新排队",
     completed: "恢复后已完成", stopped: "恢复已停止"};
   if (!Object.hasOwn(states, recovery.state)) return "";
-  const reasons = {lease_expired: "租约到期", executor_interrupted: "执行器中断"};
+  const reasons = {lease_expired: "租约到期", executor_interrupted: "执行器中断",
+    executor_stalled: "执行客户端长时间无进展"};
   const reason = Object.hasOwn(reasons, recovery.reason) ? reasons[recovery.reason] : "";
   const attempts = Number.isSafeInteger(recovery.automatic_restarts) && Number.isSafeInteger(recovery.limit)
     ? `自动恢复 ${recovery.automatic_restarts}/${recovery.limit} 次` : "";
@@ -1120,11 +1121,18 @@ async function loadKnowledge(filters = knowledgeFilters) {
 }
 
 function employeeDispatch(deliveries) {
-  const {workers, local_model_slots: modelSlots, mode, clients, queue} = data.native_dispatch ?? {};
+  const {workers, local_model_slots: modelSlots, mode, clients, queue, watchdog} = data.native_dispatch ?? {};
   if (![workers, modelSlots].every((number) => Number.isSafeInteger(number) && number > 0)) return "";
   const clientStatus = mode === "process" && Number.isSafeInteger(clients?.online) && Number.isSafeInteger(clients?.configured)
     && clients.configured > 0 && clients.online >= 0 && clients.online <= clients.configured
     ? `<p>本机执行客户端 <strong>${clients.online}</strong> / ${clients.configured} 在线${clients.online < clients.configured ? " · 有客户端离线" : ""}</p>` : "";
+  const {idle_seconds: idle, job_seconds: job, stalls, last_stall_at: lastStall} = watchdog ?? {};
+  const lastStallLabel = typeof lastStall === "string" && Number.isFinite(Date.parse(lastStall))
+    ? ` · 最近一次 · ${esc(time(lastStall))}` : "";
+  const watchdogStatus = mode === "process" && [idle, job].every((number) => Number.isSafeInteger(number) && number > 0)
+    && Number.isSafeInteger(stalls) && stalls >= 0
+    ? `<p class="micro">本机服务监测 · 无进展上限 ${idle} 秒 · 单次任务上限 ${job} 秒
+      · 本次服务启动后超时处置 <strong>${stalls}</strong> 次${lastStallLabel}</p>` : "";
   const queueStatus = Number.isSafeInteger(queue?.waiting) && Number.isSafeInteger(queue?.delayed)
     && Number.isSafeInteger(queue?.delay_seconds) && queue.delayed >= 0 && queue.waiting >= queue.delayed && queue.delay_seconds > 0
     ? `<p>等待派发 <strong>${queue.waiting}</strong> 项${queue.delayed
@@ -1139,7 +1147,7 @@ function employeeDispatch(deliveries) {
       esc(step.role), status + workflowExecutorNote(step.executor) + workflowRecoveryNote(step.recovery) + workflowHandoverButton(run, step)]];
   });
   return card("岗位派发", `<div class="stack"><p>岗位并发上限 <strong>${workers}</strong> · 本机 Qwen 每实例开发任务上限 <strong>${modelSlots}</strong></p>
-    ${clientStatus}${queueStatus}
+    ${clientStatus}${watchdogStatus}${queueStatus}
     ${rows.length ? table(["需求版本", "当前岗位", "状态"], rows) : empty("当前可见范围内暂无进行中或需要处理的岗位交付。")}</div>`);
 }
 

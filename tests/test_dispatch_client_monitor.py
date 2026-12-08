@@ -2,6 +2,8 @@ import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
+from sqlite3 import connect
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -141,3 +143,34 @@ class DispatchClientMonitorTests(unittest.TestCase):
         stage = self.platform.view(self.viewer)["runs"][run]["workflow"]["stages"][-1]
         self.assertNotIn("executor", stage)
         self.assertNotIn("lease", stage)
+
+    def test_lease_poll_does_not_wait_on_exclusive_database_lock(self):
+        store = self.platform.store
+        holder = connect(store.path)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN EXCLUSIVE")
+        try:
+            job = workflow.StageJob(self.owner.workspace, "blocked", 1, "lease", 0, {}, "test")
+            started = monotonic()
+            self.assertFalse(self.platform.dispatch._client_lease_expired(job))
+            self.assertLess(monotonic() - started, 1)
+        finally:
+            holder.rollback()
+
+    def test_retired_expired_lease_can_record_interruption_but_cannot_write_test_result(self):
+        run = self.new_run("租约失效后的同范围恢复")
+        employee = next(row for row in self.action("configure_employees") if row["role"] == "测试")
+        self.action("set_access_grant", project=self.project, kind="employee", subject=access.employee_id(employee),
+                    repos=["orders"], environments={"test": ["test"]})
+        self.set_pending_stage(run, "queued", index=3)
+        executor = {"id": "dispatch-1", "transport": "process"}
+        _, job = self.platform.dispatch.advance(executor=executor)
+        self.clock += workflow.LEASE_SECONDS + 1
+
+        self.assertTrue(self.platform.dispatch._client_lease_expired(job))
+        self.assertFalse(self.platform.dispatch.finish(job, []))
+        self.platform.dispatch._record_interruption(job, reason="executor_stalled")
+        step = self.platform.view(self.viewer)["runs"][run]["workflow"]["stages"][-1]
+        self.assertEqual(step["recovery"]["reason"], "executor_stalled")
+        self.assertEqual(step["recovery"]["automatic_restarts"], 1)
+        self.assertFalse(self.platform.dispatch.finish(job, []))

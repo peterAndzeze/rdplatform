@@ -38,6 +38,11 @@ class TestExecutor:
                 threading.Event().wait(8)
             return
         marker.write_text(f"{os.getpid()} {job.lease}")
+        if job.stage == "report-progress":
+            from rdplatform.dispatch_clients import report_progress
+            for _ in range(10):
+                report_progress()
+                threading.Event().wait(0.04)
         if job.stage == "wait":
             threading.Event().wait(8)
 
@@ -54,6 +59,35 @@ client = Client("local-worker-test", [sys.executable, "-c", sys.argv[3], "local-
 client.start()
 client.run(StageJob("fixture", "req-fixture-v1", 1, "lease", 0, {"marker": sys.argv[2]}, "lock"))
 """
+WATCHDOG_SCRIPT = """
+import json, os, sys, time
+from pathlib import Path
+
+name = sys.argv[1]
+
+def send(message):
+    print(json.dumps(message), flush=True)
+
+send({"op": "ready", "client": name, "pid": os.getpid(), "nonce": os.environ["AI_RD_DISPATCH_CLIENT_NONCE"]})
+if name in {"no-input", "partial-input"}:
+    if name == "partial-input":
+        sys.stdin.buffer.read(1)
+        Path(sys.argv[3]).write_text("received")
+    time.sleep(8)
+    raise SystemExit(0)
+
+for line in sys.stdin:
+    job = json.loads(line)["job"]
+    lease, stage = job["lease"], job["stage"]
+    Path(job["snapshot"]["marker"]).write_text(str(os.getpid()))
+    if stage == "hang":
+        time.sleep(8)
+    if stage in {"continuous", "wrong-lease"}:
+        for _ in range(100):
+            send({"op": "progress", "lease": "unrelated" if stage == "wrong-lease" else lease})
+            time.sleep(0.04)
+    send({"op": "done", "lease": lease})
+"""
 
 
 class DispatchClientProtocolTests(unittest.TestCase):
@@ -62,8 +96,9 @@ class DispatchClientProtocolTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
 
-    def client(self, name):
-        client = dispatch_clients.Client(name, [sys.executable, "-c", WORKER_SCRIPT, name, ROOT])
+    def client(self, name, *, script=WORKER_SCRIPT, script_args=(), **options):
+        command = [sys.executable, "-c", script, name, ROOT, *script_args]
+        client = dispatch_clients.Client(name, command, **options)
         self.addCleanup(client.close)
         client.start()
         return client
@@ -129,6 +164,87 @@ class DispatchClientProtocolTests(unittest.TestCase):
             with self.assertRaises(dispatch_clients.ClientInterrupted):
                 client.start()
         self.assertLess(time.monotonic() - started, 5)
+        self.assertFalse(client.online)
+
+    def test_online_child_that_stops_progress_is_retired_and_replaced(self):
+        client = self.client("watchdog", script=WATCHDOG_SCRIPT, idle_timeout=0.25, job_timeout=2)
+        first = client.pid
+        with self.assertRaises(dispatch_clients.ClientStalled) as error:
+            client.run(self.job("stall", "hang"))
+        self.assertEqual(error.exception.reason, "progress_timeout")
+        self.assertEqual((self.directory / "stall").read_text(), str(first))
+        self.assertFalse(client.online)
+
+        client.start()
+        self.assertNotEqual(client.pid, first)
+        client.run(self.job("resumed"))
+        self.assertEqual((self.directory / "resumed").read_text(), str(client.pid))
+
+    def test_matching_progress_extends_idle_within_the_hard_job_deadline(self):
+        client = self.client("watchdog", idle_timeout=0.25, job_timeout=2)
+        first = client.pid
+        client.run(self.job("healthy", "report-progress"))
+        self.assertEqual(client.pid, first)
+        self.assertEqual((self.directory / "healthy").read_text(), f"{first} healthy")
+
+    def test_continuous_progress_cannot_extend_the_hard_job_deadline(self):
+        client = self.client("watchdog", script=WATCHDOG_SCRIPT, idle_timeout=0.25, job_timeout=0.7)
+        with self.assertRaises(dispatch_clients.ClientStalled) as error:
+            client.run(self.job("runaway", "continuous"))
+        self.assertEqual(error.exception.reason, "job_timeout")
+        self.assertFalse(client.online)
+
+    def test_progress_with_an_unrelated_lease_cannot_keep_the_client_alive(self):
+        client = self.client("watchdog", script=WATCHDOG_SCRIPT, idle_timeout=0.25, job_timeout=2)
+        started = time.monotonic()
+        with self.assertRaises(dispatch_clients.ClientInterrupted):
+            client.run(self.job("wrong-progress", "wrong-lease"))
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertFalse(client.online)
+
+    def test_loss_of_durable_lease_retires_the_current_client(self):
+        client = self.client("watchdog", script=WATCHDOG_SCRIPT, idle_timeout=3, job_timeout=5)
+        first = client.pid
+        marker = self.directory / "leased"
+        with self.assertRaises(dispatch_clients.ClientStalled) as error:
+            client.run(self.job("leased", "hang"), lease_expired=marker.exists)
+        self.assertEqual(error.exception.reason, "lease_timeout")
+        self.assertEqual(marker.read_text(), str(first))
+        self.assertFalse(client.online)
+
+    def test_watchdog_also_bounds_writing_a_job_when_the_child_does_not_read(self):
+        client = self.client("no-input", script=WATCHDOG_SCRIPT, idle_timeout=0.25, job_timeout=0.7)
+        large_job = StageJob("fixture", "req-fixture-v1", 1, "large", 0, {"source": "x" * (1 << 20)}, "test")
+        started = time.monotonic()
+        with self.assertRaises(dispatch_clients.ClientStalled) as error:
+            client.run(large_job)
+        self.assertEqual(error.exception.reason, "send_timeout")
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertFalse(client.online)
+
+    def test_close_interrupts_a_blocked_job_write(self):
+        marker = self.directory / "started-reading"
+        client = self.client("partial-input", script=WATCHDOG_SCRIPT, script_args=(str(marker),))
+        large_job = StageJob("fixture", "req-fixture-v1", 1, "large", 0, {"source": "x" * (1 << 20)}, "test")
+        interrupted = Event()
+
+        def run():
+            try:
+                client.run(large_job)
+            except dispatch_clients.ClientInterrupted:
+                interrupted.set()
+
+        waiter = Thread(target=run, daemon=True)
+        waiter.start()
+        self.wait_for_marker(marker)
+        self.assertTrue(waiter.is_alive())
+
+        started = time.monotonic()
+        client.close()
+        self.assertTrue(interrupted.wait(3))
+        waiter.join(timeout=3)
+        self.assertFalse(waiter.is_alive())
+        self.assertLess(time.monotonic() - started, 3)
         self.assertFalse(client.online)
 
     @unittest.skipUnless(os.name == "posix", "requires a POSIX advisory file lock")

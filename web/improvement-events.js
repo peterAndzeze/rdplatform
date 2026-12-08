@@ -24,7 +24,8 @@ const turnStatuses = {collecting: "收集片段", evidence_only: "已重建", aw
   awaiting_semantics: "等待本机研判", candidate: "已生成复核任务", reviewed: "已复核", withdrawn: "已撤回", stale: "证据已换版"};
 const nativeRecoverySource = "native_role_interruption";
 const nativeStages = {development: "业务系统开发", review: "研发", test: "测试"};
-const nativeReasons = {lease_expired: "执行租约到期", executor_interrupted: "执行器意外中断"};
+const nativeReasons = {lease_expired: "执行租约到期", executor_interrupted: "执行器意外中断",
+  executor_stalled: "执行客户端长时间无进展"};
 const analysisStatuses = {queued: "等待研判", running: "研判中", retry_wait: "等待重试", handover: "需人工接管",
   suggested: "建议待确认", manual: "已人工处理"};
 const failureLabels = {lease_expired: "上次执行中断", model_unavailable: "本机模型暂不可用",

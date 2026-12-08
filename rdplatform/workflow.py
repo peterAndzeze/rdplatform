@@ -1,6 +1,7 @@
 """Project-scoped dispatch for the local Git delivery workflow."""
 
 import logging
+from sqlite3 import OperationalError
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -16,7 +17,7 @@ from . import (
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
 from .development import model_descriptor
-from .dispatch_clients import ClientInterrupted
+from .dispatch_clients import ClientInterrupted, ClientStalled, report_progress
 from .domain import Actor, DEFAULT_EMPLOYEES, PlatformError, activity, now
 from .models import is_local
 
@@ -389,6 +390,13 @@ class Dispatcher:
         if self.clients:
             result.update(mode="process", clients={"configured": len(self.clients),
                                                     "online": sum(client.online for client in self.clients)})
+            watchdogs = [values for client in self.clients if (values := getattr(client, "watchdog", None))]
+            if watchdogs:
+                result["watchdog"] = {"idle_seconds": min(row["idle_seconds"] for row in watchdogs),
+                                      "job_seconds": min(row["job_seconds"] for row in watchdogs),
+                                      "stalls": sum(row["stalls"] for row in watchdogs),
+                                      "last_stall_at": max((row["last_stall_at"] for row in watchdogs if row["last_stall_at"]),
+                                                           default=None)}
         return result
 
     def close_clients(self):
@@ -648,7 +656,7 @@ class Dispatcher:
         return next(step for step in run["workflow"]["stages"] if step["id"] == job.stage)
 
     @staticmethod
-    def _leased_run(state, job):
+    def _leased_run(state, job, *, allow_expired=False):
         if not state:
             return None
         run = state["runs"].get(job.run)
@@ -659,13 +667,13 @@ class Dispatcher:
         lease = stage.get("lease")
         if (workflow["status"] != "active" or workflow["round"] != job.round
                 or run.get("evidence_revision", 0) != job.evidence_revision
-                or not lease or lease["token"] != job.lease or lease["until"] <= time()
+                or not lease or lease["token"] != job.lease or (not allow_expired and lease["until"] <= time())
                 or not _assignment_authorized(state, run, stage, lease)):
             return None
         return run
 
-    def _leased_execution(self, db, state, job):
-        run = self._leased_run(state, job)
+    def _leased_execution(self, db, state, job, *, allow_expired=False):
+        run = self._leased_run(state, job, allow_expired=allow_expired)
         if run is None or not remote_authorized(db, state, run):
             return None
         if (repair := _active_repair(run["workflow"])) and not _repair_authorized(db, state, run, repair):
@@ -712,12 +720,29 @@ class Dispatcher:
         self._block(state, run, step, detail, employee)
         return False
 
-    def _record_interruption(self, job):
+    def _record_interruption(self, job, *, reason="executor_interrupted"):
         with self.store.transaction() as db:
             state = self.store.load(db, job.workspace)
-            if run := self._leased_execution(db, state, job):
-                self._recover_interruption(db, state, run, self._job_step(run, job), "executor_interrupted")
+            # A retired process may have stopped renewing, but the original token and grants still gate recovery.
+            if run := self._leased_execution(db, state, job, allow_expired=reason == "executor_stalled"):
+                self._recover_interruption(db, state, run, self._job_step(run, job), reason)
                 self.store.save(db, job.workspace, state)
+
+    def _client_lease_expired(self, job):
+        try:
+            with self.store.transaction(write=False) as db:
+                db.execute("PRAGMA busy_timeout=0")
+                state = self.store.load(db, job.workspace)
+                run = (state or {}).get("runs", {}).get(job.run, {})
+                flow = run.get("workflow") or {}
+                if flow.get("status") != "active" or flow.get("round") != job.round:
+                    return False
+                lease = self._job_step(run, job).get("lease")
+                # A completed job may clear its lease before sending its final pipe acknowledgement.
+                return bool(lease and lease["token"] == job.lease and lease["until"] <= time())
+        except OperationalError:
+            LOGGER.debug("客户端租约巡检暂不可用", exc_info=True)
+            return False
 
     def _defer_locked_job(self, job):
         with self.store.transaction() as db:
@@ -1055,6 +1080,7 @@ class Dispatcher:
                 raise PlatformError("需求版本、员工或发起人授权已变化，已停止远程交付", 403)
             self._job_step(run, job)["lease"]["until"] = time() + LEASE_SECONDS
             self.store.save(db, job.workspace, state)
+        report_progress()
 
     @contextmanager
     def _remote_write(self, job, action, target):
@@ -1127,7 +1153,10 @@ class Dispatcher:
 
     def _execute_job(self, job, slot, *, ci_observations=None):
         def is_current():
-            return self._renew(job)
+            current = self._renew(job)
+            if current:
+                report_progress()
+            return current
 
         if not is_current():
             raise PlatformError("需求版本或员工授权已变化，已停止执行岗位任务")
@@ -1184,7 +1213,10 @@ class Dispatcher:
             if client is None:
                 self._run_job(job)
             else:
-                client.run(job)
+                client.run(job, lease_expired=lambda: self._client_lease_expired(job))
+        except ClientStalled as error:
+            LOGGER.warning("本机执行客户端长时间无进展，已回收 · %s · %s", client.identifier, error.reason)
+            self._record_interruption(job, reason="executor_stalled")
         except ClientInterrupted:
             if client is None:
                 raise
@@ -1212,12 +1244,15 @@ class Dispatcher:
                     self._defer_locked_job(job)
                 else:
                     outcome = self._execute_job(job, slot, ci_observations=observations)
+                    report_progress()
                     if self._save_publication(job, outcome):
                         if job.stage == "development":
                             outcome = self._remote_publication(job, outcome)
                         self.finish(job, outcome, ci_observations=observations)
         except remote_pr.CIPending as pending:
             self._wait_for_ci(job, pending, observations)
+        except ClientInterrupted:
+            raise
         except PlatformError as error:
             self.finish(job, error=str(error), ci_observations=observations)
         except (OSError, SubprocessError, ValueError):

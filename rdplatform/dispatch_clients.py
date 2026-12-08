@@ -2,32 +2,64 @@
 
 import json
 import logging
+import math
 import os
 import secrets
+import selectors
 import stat
 import subprocess
 import sys
+from contextvars import ContextVar
 from dataclasses import asdict
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread
+from time import monotonic
+
+from .domain import now
 
 
 LOGGER = logging.getLogger(__name__)
 STARTUP_TIMEOUT = 15
 SHUTDOWN_TIMEOUT = 1
+IDLE_TIMEOUT = 300
+JOB_TIMEOUT = 3600
+LEASE_POLL_SECONDS = 2
+PIPE_POLL_SECONDS = 0.25
 PARENT_CHECK_INTERVAL = 0.2
 REPLY_LIMIT = 4096
 _PARENT = "AI_RD_DISPATCH_PARENT_PID"
 _IDENTIFIER = "AI_RD_DISPATCH_CLIENT_ID"
 _NONCE = "AI_RD_DISPATCH_CLIENT_NONCE"
+_PROGRESS = ContextVar("native_dispatch_progress", default=None)
 
 
 class ClientInterrupted(Exception):
     """The managed process did not return a reply for its leased job."""
 
 
+class ClientStalled(ClientInterrupted):
+    """The exact executing process exceeded a watchdog boundary."""
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
+def report_progress():
+    # Heartbeat threads never send progress. Only the executing thread can report a work boundary.
+    if sender := _PROGRESS.get():
+        try:
+            sender()
+        except (OSError, ValueError) as error:
+            raise ClientInterrupted("无法发送岗位进展") from error
+
+
+def _packet(message):
+    return memoryview(json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n")
+
+
 def _write(stream, message):
-    data = memoryview(json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n")
+    data = _packet(message)
     while data:
         count = stream.write(data)
         if not count:
@@ -70,15 +102,22 @@ def _stop(process):
 class Client:
     """One supervised local process. Only the parent grants its jobs."""
 
-    def __init__(self, name, command):
+    def __init__(self, name, command, *, idle_timeout=IDLE_TIMEOUT, job_timeout=JOB_TIMEOUT):
+        if any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+               for value in (idle_timeout, job_timeout)):
+            raise ValueError("客户端看门狗时限必须为正数")
         self.identifier = name
         self.command = tuple(command)
+        self.idle_timeout = idle_timeout
+        self.job_timeout = job_timeout
         self._lifecycle = Lock()
         self._exchange = Lock()
         self._process = None
         self._replies = None
         self._ready = False
         self._closed = False
+        self._stalls = 0
+        self._last_stall_at = None
 
     def _online(self):
         return bool(self._ready and self._process and self._process.poll() is None)
@@ -92,6 +131,12 @@ class Client:
     def pid(self):
         with self._lifecycle:
             return self._process.pid if self._online() else None
+
+    @property
+    def watchdog(self):
+        with self._lifecycle:
+            return {"idle_seconds": self.idle_timeout, "job_seconds": self.job_timeout,
+                    "stalls": self._stalls, "last_stall_at": self._last_stall_at}
 
     def _detach(self):
         process = self._process
@@ -144,20 +189,121 @@ class Client:
                 self._retire(process)
                 raise
 
-    def run(self, job):
+    def _send_job(self, process, job, deadline):
+        message = {"op": "run", "job": asdict(job)}
+        if os.name != "posix":
+            self._send_blocking_pipe(process, message, deadline)
+            return
+        data = _packet(message)
+        with self._lifecycle:
+            if self._process is not process:
+                raise ClientInterrupted("本机执行客户端已关闭")
+            fd = process.stdin.fileno()
+            os.set_blocking(fd, False)
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_WRITE)
+            while data:
+                with self._lifecycle:
+                    if self._process is not process:
+                        raise ClientInterrupted("本机执行客户端已关闭")
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise ClientStalled("send_timeout")
+                if not selector.select(min(remaining, PIPE_POLL_SECONDS)):
+                    continue
+                with self._lifecycle:
+                    if self._process is not process:
+                        raise ClientInterrupted("本机执行客户端已关闭")
+                    try:
+                        count = os.write(fd, data)
+                    except BlockingIOError:
+                        continue
+                if not count:
+                    raise OSError("无法写入执行客户端管道")
+                data = data[count:]
+
+    def _send_blocking_pipe(self, process, message, deadline):
+        # Platforms without selectable anonymous pipes still have a bounded supervisor wait.
+        results = SimpleQueue()
+
+        def send():
+            try:
+                _write(process.stdin, message)
+            except (OSError, ValueError) as error:
+                results.put(error)
+            else:
+                results.put(None)
+
+        Thread(target=send, daemon=True).start()
+        while True:
+            with self._lifecycle:
+                if self._process is not process:
+                    raise ClientInterrupted("本机执行客户端已关闭")
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise ClientStalled("send_timeout")
+            try:
+                error = results.get(timeout=min(remaining, PIPE_POLL_SECONDS))
+            except Empty:
+                continue
+            if error is not None:
+                raise error
+            return
+
+    def _wait_for_job(self, replies, job, hard_deadline, lease_expired):
+        done = {"op": "done", "lease": job.lease}
+        progress = {"op": "progress", "lease": job.lease}
+        idle_deadline = monotonic() + self.idle_timeout
+        next_lease_check = monotonic() + LEASE_POLL_SECONDS
+        while True:
+            current = monotonic()
+            if current >= hard_deadline:
+                raise ClientStalled("job_timeout")
+            if current >= idle_deadline:
+                raise ClientStalled("progress_timeout")
+            if lease_expired is not None and current >= next_lease_check:
+                if lease_expired():
+                    raise ClientStalled("lease_timeout")
+                next_lease_check = monotonic() + LEASE_POLL_SECONDS
+                continue
+            deadline = min(hard_deadline, idle_deadline)
+            if lease_expired is not None:
+                deadline = min(deadline, next_lease_check)
+            try:
+                reply = replies.get(timeout=max(0, deadline - monotonic()))
+            except Empty:
+                continue
+            if reply == done:
+                return
+            if reply != progress:
+                raise ClientInterrupted("执行客户端中断，未返回本轮租约的回执")
+            idle_deadline = monotonic() + self.idle_timeout
+
+    def run(self, job, *, lease_expired=None):
         with self._exchange:
             with self._lifecycle:
                 if not self._online():
                     raise ClientInterrupted("本机执行客户端尚未就绪")
                 process, replies = self._process, self._replies
             try:
-                _write(process.stdin, {"op": "run", "job": asdict(job)})
-                if replies.get() != {"op": "done", "lease": job.lease}:
-                    raise ClientInterrupted("执行客户端中断，未返回本轮租约的回执")
+                started = monotonic()
+                hard_deadline = started + self.job_timeout
+                self._send_job(process, job, min(hard_deadline, started + self.idle_timeout))
+                self._wait_for_job(replies, job, hard_deadline, lease_expired)
             except (OSError, ValueError) as error:
                 self._retire(process)
                 raise ClientInterrupted("本机执行客户端通信中断") from error
+            except ClientStalled:
+                with self._lifecycle:
+                    if self._process is process:
+                        self._stalls += 1
+                        self._last_stall_at = now()
+                self._retire(process)
+                raise
             except ClientInterrupted:
+                self._retire(process)
+                raise
+            except Exception:
                 self._retire(process)
                 raise
 
@@ -213,9 +359,13 @@ def serve_child(dispatcher, name):
                 if not isinstance(message, dict) or set(message) != {"op", "job"} or message["op"] != "run":
                     return 1
                 job = StageJob(**message["job"])
-                dispatcher._run_job(job)
+                progress = _PROGRESS.set(lambda: _write(outgoing, {"op": "progress", "lease": job.lease}))
+                try:
+                    dispatcher._run_job(job)
+                finally:
+                    _PROGRESS.reset(progress)
                 _write(outgoing, {"op": "done", "lease": job.lease})
-    except (OSError, TypeError, ValueError):
+    except (ClientInterrupted, OSError, TypeError, ValueError):
         LOGGER.error("本机执行客户端通信中断")
         return 1
     finally:
