@@ -1323,6 +1323,24 @@ const precheckStrategies = {entrypoint: "按入口定位修复", "structured-v2"
 const precheckHistoryActions = {recorded: "登记待审批版本", approved: "批准并启用", rolled_back: "回退"};
 const precheckVersionLabel = (version) => version === "baseline" ? "基线" : version;
 
+function precheckComparisonInputs(cases, inputs, jobId) {
+  if (!inputs?.length) return "";
+  const byRun = new Map(inputs.map(input => [input.run, input]));
+  const rows = cases.map((row, index) => {
+    const input = byRun.get(row.run);
+    if (!input) return "";
+    const evidence = [["基线提交", input.base], ["草稿提交", input.draft],
+      ["失败输出 SHA-256", input.failure_sha256], ["检查命令 SHA-256", input.command_sha256],
+      ["历史兼容计划 SHA-256", input.compatibility_sha256]];
+    return `<div class="rail-item"><h3>${index === 0 ? "主评测" : "独立复测"} · ${esc(row.requirement)} v${esc(row.version)}</h3>
+      ${evidence.filter(([, value]) => value).map(([label, value]) =>
+        `<p class="micro">${label} · <span class="mono">${esc(value)}</span></p>`).join("")}
+      <p>每组最多 ${esc(input.max_calls)} 次模型调用 · 每次最多输出 ${esc(input.max_output_tokens)} 个 token</p></div>`;
+  }).join("");
+  return rows ? `<details class="details"${jobId ? ` data-precheck-evaluation="${esc(jobId)}"` : ""}>
+    <summary>冻结对照输入</summary>${rows}</details>` : "";
+}
+
 function precheckCompatibilityEvidence(compatibility) {
   if (!compatibility) return "";
   const phases = [["基线", compatibility.base], ["候选", compatibility.candidate]];
@@ -1426,6 +1444,7 @@ function precheckEvaluationCard(project) {
         esc(firstPrecheck[arm.first_proposal_precheck] ?? "—"), esc(arm.calls), esc(arm.reworks),
         arm.elapsed_ms != null ? esc((arm.elapsed_ms / 1000).toFixed(3)) : "—",
       ]))}${precheckCompatibilityEvidence(result.compatibility)}`).join("")}
+    ${precheckComparisonInputs(job.cases, job.comparison_inputs, job.id)}
     ${version ? `<p>${esc(version.id)} · ${esc(repairSkillStates[version.status] ?? version.status)}</p>` : ""}
     ${canRetry ? btn("重新评测", "request_precheck_evaluation", {project, strategy: job.strategy,
       primary: job.cases[0].run, independent: job.cases[1].run, retry_of: job.id}, "small") : ""}</div>`;
@@ -1467,7 +1486,7 @@ function confirmPrecheckEvent(payload, result) {
     esc(row.repo), `<span class="mono" title="${esc(row.draft)}">${esc(row.draft.slice(0, 12))}</span>`,
   ]);
   dialog("确认安排预检对照", "request_precheck_evaluation",
-    table(["输入", "需求版本", "仓库", "固定草稿"], rows),
+    table(["输入", "需求版本", "仓库", "固定草稿"], rows) + precheckComparisonInputs(result.cases, result.comparison_inputs),
     {...payload, preview: result.proof}, "确认排队");
 }
 
@@ -1666,8 +1685,8 @@ function settings() {
 
 function render() {
   if (!data) return;
-  const detailRows = "[data-improvement-child], [data-template-change]";
-  const detailId = element => element.dataset.improvementChild ?? element.dataset.templateChange;
+  const detailRows = "[data-improvement-child], [data-template-change], [data-precheck-evaluation]";
+  const detailId = element => element.dataset.improvementChild ?? element.dataset.templateChange ?? element.dataset.precheckEvaluation;
   const expanded = new Set([...app.querySelectorAll(detailRows)].filter(element => element.open).map(detailId));
   const page = currentPage();
   const view = {home: dashboard, requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings}[page];

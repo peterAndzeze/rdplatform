@@ -17,10 +17,14 @@ DISPLAY = ("id", "project", "strategy", "status", "cases", "created_at", "starte
            "results", "pending_version", "retry_of", "event")
 FORWARD = ("control", "candidate")
 SELECTION = {"project", "primary", "independent", "strategy"}
+COMPARISON_INPUTS = ("run", "base", "draft", "failure_sha256", "command_sha256", "max_calls", "max_output_tokens")
 
 
 def _public_job(job):
-    return {key: deepcopy(job[key]) for key in DISPLAY if key in job}
+    result = {key: deepcopy(job[key]) for key in DISPLAY if key in job}
+    if job.get("sources"):
+        result["comparison_inputs"] = _comparison_inputs(job["sources"])
+    return result
 
 
 def public(state, actor, project):
@@ -72,6 +76,12 @@ def _cases(sources):
             for source in sources]
 
 
+def _comparison_inputs(sources):
+    return [{**{key: source["checkpoint"][key] for key in COMPARISON_INPUTS},
+             **({"compatibility_sha256": source["compatibility_sha256"]} if "compatibility_sha256" in source else {})}
+            for source in sources]
+
+
 def _preview_proof(strategy, protocol, sources):
     return precheck_skills._digest([PREVIEW, strategy, protocol, sources])
 
@@ -84,7 +94,7 @@ def preview(platform, db, state, actor, payload):
     _validate_payload(payload, SELECTION | {"event"})
     sources, protocol = _selection(platform, db, state, actor, payload)
     return {"status": "ready", "proof": _preview_proof(payload["strategy"], protocol, sources),
-            "cases": _cases(sources), "event": sources[0]["event"]}
+            "cases": _cases(sources), "event": sources[0]["event"], "comparison_inputs": _comparison_inputs(sources)}
 
 
 def request(platform, db, state, actor, payload):

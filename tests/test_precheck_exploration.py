@@ -90,11 +90,57 @@ class PrecheckExplorationTests(unittest.TestCase):
         self.assertEqual(preview["event"], self.event)
         self.assertRegex(preview["proof"], r"^[a-f0-9]{64}$")
         self.assertEqual([case["run"] for case in preview["cases"]], [self.primary, self.independent])
-        self.assertEqual(set(preview), {"status", "event", "proof", "cases"})
+        self.assertEqual(set(preview), {"status", "event", "proof", "cases", "comparison_inputs"})
         model.assert_not_called()
         save.assert_not_called()
         self.assertEqual(self.state(), before)
         self.assertEqual(GitWorkspace.git(repo, "for-each-ref").stdout, refs)
+
+    def test_public_comparison_inputs_use_frozen_sources_for_preview_queue_and_history(self):
+        for compatibility in (None, COMPATIBILITY_PLAN):
+            with self.subTest(compatibility=compatibility):
+                pair = ({} if compatibility is None else {
+                    "primary": self.fixture.failed_run(self.fixture.project, "Validate the third receipt")[0],
+                    "independent": self.fixture.failed_run(self.fixture.project, "Validate the fourth receipt")[0],
+                })
+                event = self.event_for(pair.get("primary", self.primary))
+                plan = None if compatibility is None else {
+                    "command": (sys.executable, "-B", "-c", "pass"), "sha256": compatibility,
+                }
+                with patch("rdplatform.precheck_compatibility.plan", return_value=plan):
+                    preview = self.preview(**pair, event=event)
+                    queued = self.request(**pair, event=event, preview=preview["proof"])
+
+                project, job_id = self.fixture.project, queued["id"]
+                with self.platform.store.transaction() as db:
+                    state = self.platform.store.load(db, self.actor.workspace)
+                    job = state["precheck_evaluations"][project][job_id]
+                    self.assertNotIn("comparison_inputs", job)
+                    for case in job["cases"]:
+                        self.assertEqual(set(case), {"run", "requirement", "version", "repo", "draft", "failure_sha256"})
+                    job["status"] = "completed"
+                    self.platform.store.save(db, self.actor.workspace, state)
+
+                expected = []
+                for source in job["sources"]:
+                    point = source["checkpoint"]
+                    row = {key: point[key] for key in ("run", "base", "draft", "failure_sha256", "command_sha256")}
+                    self.assertEqual((point["max_calls"], point["max_output_tokens"]), (2, 1100))
+                    row.update(max_calls=2, max_output_tokens=1100)
+                    if compatibility is not None:
+                        self.assertEqual(source["compatibility_sha256"], compatibility)
+                        row["compatibility_sha256"] = compatibility
+                    expected.append(row)
+
+                self.assertEqual([row["run"] for row in expected], [pair.get("primary", self.primary),
+                                                                    pair.get("independent", self.independent)])
+                history = self.public()[job_id]
+                self.assertEqual(history["status"], "completed")
+                for result in (preview, queued, history):
+                    self.assertNotIn("sources", result)
+                    self.assertEqual(result["comparison_inputs"], expected)
+                reader_view = self.platform.view(self.fixture.reader)
+                self.assertNotIn(project, reader_view.get("precheck_evaluations", {}))
 
     def test_preview_rejects_wrong_event_incompatible_pair_and_unauthorized_owner(self):
         cross_project, _ = self.fixture.failed_run(self.fixture.other_project, "A distinct project")
