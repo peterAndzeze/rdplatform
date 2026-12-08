@@ -21,19 +21,29 @@ USER_BLOCKER = re.compile(
     r"\b(?:stuck|blocked|unfinished|interrupted|still pending|not (?:finished|resolved|working))\b",
     re.IGNORECASE,
 )
+NEGATED_BLOCKER = re.compile(
+    r"(?:没有|没|并无|无|未曾|未|不曾|不再|不存在)(?:再|持续)?(?:发生|出现|遇到|发现)?(?:任何)?\s*"
+    r"(?:卡(?:住|在|着)|阻塞|中断|搁置|失败|漏(?:写|填|检))"
+    r"|\b(?:not|never)\s+(?:been\s+)?(?:stuck|blocked|interrupted|failed)\b"
+    r"|\bno\s+(?:open\s+)?(?:blockers?|interruptions?|failures?)\b",
+    re.IGNORECASE,
+)
 STATUS_QUESTION = re.compile(
-    r"(?:跑完|跑通|完成|结束|恢复|通过|解决)(?:了)?(?:没有|没\b|了吗|吗|了没)"
-    r"|(?:是否|有没有)(?:已经|顺利)?(?:跑完|跑通|完成|结束|恢复|通过|解决)"
+    r"(?:跑完|跑通|完成|做完|处理完|结束|恢复|通过|解决)(?:了)?(?:没有|没\b|了吗|吗|了没)"
+    r"|(?:是否|有没有)(?:已经|顺利)?(?:跑完|跑通|完成|做完|处理完|结束|恢复|通过|解决)"
     r"|(?:处理到|进行到|跑到)(?:了)?哪(?:里|儿|一步)"
     r"|(?:什么时候|何时|还能)(?:能)?(?:修好|恢复|跑完|解决|通过)"
-    r"|(?:什么时候|何时)(?:能|才能)?(?:把|将)[^，,。！？!?]{1,28}(?:修好|恢复|跑完|解决|通过)"
+    r"|(?:什么时候|何时)(?:能|才能)?(?:把|将)[^，,。！？!?]{1,28}(?:修好|恢复|跑完|做完|处理完|完成|解决|通过)"
     r"|(?:怎么|为什么|为何|为啥)(?:还|仍|至今)?(?:没(?:有|能)?|未)(?:跑完|跑通|完成|恢复|通过|修好|解决)"
     r"|\b(?:has|have|did)\b.{0,28}\b(?:finished|completed|resumed|passed)\b",
     re.IGNORECASE,
 )
 FOLLOWUP_QUESTION = re.compile(
-    r"^\s*(?:(?:那)?(?:现在|这次|这项|这个|刚才|它|目前|怎么|为什么|为何|为啥)"
+    r"^\s*(?:(?:今天(?:上午|下午)?|今日|今早|现在|目前|此刻)\s*)?"
+    r"(?:(?:那)?(?:现在|这次|这项|这轮|这个|刚才|它|目前|怎么|为什么|为何|为啥)"
+    r"|那(?:项|轮|次|个)|(?:原来的|原先的|之前的)"
     r"|(?:什么时候|何时)(?:能|才能)?(?:把|将)"
+    r"|(?:能不能|能否|能|可以)(?:把|将)"
     r"|(?:请|麻烦)?(?:接着|继续)(?:把|处理|修复|完成|跟进|解决)?(?:这个|这项|这轮|这次|原|上轮|刚才|它))"
 )
 REPAIR_REQUEST = re.compile(
@@ -50,6 +60,19 @@ DECLINED_ACTION = re.compile(
     r"|\b(?:no need to|do not|don't)\s+(?:(?:now|continue)\s+)?(?:resume|rerun|fix)\b",
     re.IGNORECASE,
 )
+REMAINING_RESUME = re.compile(
+    r"^\s*(?:(?:请|麻烦|帮我)\s*)?(?:接着|继续)(?:完成|处理|推进|执行|做完|做)?\s*"
+    r"(?:未完[\u3400-\u9fff]{0,2}的|(?:剩余|剩下|余下|尚未完成|未完成|未完)的?"
+    r"(?:(?:全部|所有|各项|这轮|这项)的?)?)(?:工作|任务|交付|事项|验收)"
+    r"(?:吧|即可|就好|就行)?\s*[。！？!?；;]?\s*$"
+)
+PRIOR_RESULT_DEFECT = re.compile(
+    r"(?:上(?:一)?(?:轮|次)|这(?:轮|次)|本(?:轮|次)|刚才|此前|先前|已知|新增(?:样本|用例))"
+    r"[^，,。！？!?；;]{0,24}(?:漏掉|漏判|遗漏|误判|漏检|未识别|没有识别)"
+)
+CONDITIONAL_OR_DEFERRED = re.compile(
+    r"如果|假如|假设|倘若|将来|未来|(?:等|待)(?:到)?(?:明天|以后|下次|下周)|延后|稍后|暂缓"
+)
 QUOTED = re.compile(r'「[^」]*」|『[^』]*』|“[^”]*”|"[^"\n]*"|`[^`]*`')
 MARKDOWN_QUOTE = re.compile(
     r"^[ \t]*>[^\n]*|^[ \t]*(?P<fence>```|~~~)[^\n]*(?:\n[\s\S]*?(?:^[ \t]*(?P=fence)[ \t]*$|\Z))?",
@@ -57,13 +80,37 @@ MARKDOWN_QUOTE = re.compile(
 )
 EXAMPLE = re.compile(r"(?:示例|例句|用例|举例|例如|引用)(?:如下)?\s*[：:]|^\s*(?:假如|假设|设想|如果(?:下回|下次|以后))")
 REAL_WORK = re.compile(r"(?:实际情况|实际问题|实际工作|实际上|当前实际|真实(?:问题|情况)|回到当前)[：:]?")
+HYPOTHETICAL = re.compile(
+    r"如果|假如|假设|倘若|若(?=卡|阻塞|失败|中断|没|未|明天|下周|后续)|\b(?:if|assuming)\b",
+    re.IGNORECASE,
+)
 NEW_WORK = re.compile(r"新(?:的)?(?:任务|需求|工作|项目)|下一(?:项|个|轮|条)|另(?:一|个)(?:项)?(?:任务|需求)")
 RESOLVED = re.compile(r"(?:已经|现已|已)(?:恢复|通过|解决|跑通|完成|修复|修好|结束)|(?:恢复|通过|跑通)了")
 WORK_OBJECT = re.compile(r"联调|测试|检查|回归|验收|交付|构建|提交|回执|部署|流水线")
 WORK_REFERENCE = re.compile(
-    r"这(?:次|轮|项|个(?:失败|问题|阻塞))|原(?:需求|检查|失败|基线|步骤|任务|联调|测试|验收)"
+    r"这(?:次|轮|项|个(?:失败|问题|阻塞))|那(?:项|轮|次)(?:工作|任务|回归|检查|联调|测试|验收)?"
+    r"|(?:原(?:(?:来|先)的?)?|之前的)(?:需求|检查|失败|基线|步骤|任务|联调|测试|验收|回归)"
     r"|同(?:一|组)|固定(?:检查|提交|基线)|(?:之前|先前)让你|^\s*(?:接着|继续)(?:开发工作|工作)\s*$"
 )
+HANDOFF_REFERENCE = re.compile(
+    r"(?:同一|同组|原(?:来|先|本|有|定|计划)的?|原(?=检查|联调|任务|验收|测试|部署|流程|回执)"
+    r"|之前的|刚才的|此前的|(?:这|那|前|上)(?:一)?(?:次|轮|项|组|批|条|件)|它)"
+)
+HANDOFF_OBJECT = re.compile(
+    r"联调|测试|检查|回归|验收|交付|构建|提交|回执|部署|流水线|复核|验证|对照|核对|校验|迁移|取样"
+)
+HANDOFF_HALT = re.compile(r"搁(?:在|下)|停在|退出|掉线|断开|挂起|暂停|超时|没接上|没有结果|没有记录|没有结论|缺少回执|没收尾")
+HANDOFF_ACTION = re.compile(
+    r"(?:请|麻烦|帮忙|能不能|能否|能|可以|接着|继续)\s*[^，,。！？!?；;]{0,28}"
+    r"(?:续跑|续做|接回|接上|接续|补上|补齐|补完|收尾|重跑|复跑|修复|恢复|跑完|做完|走完|核对完|处理完)"
+)
+HANDOFF_STATUS = re.compile(
+    r"到哪(?:儿|里|一步|个阶段)|到什么阶段|到什么进度|(?:还有|还要)多久"
+    r"|(?:什么时候|何时)[^，,。！？!?；;]{0,24}(?:出结果|给结论|收尾|接上|做完|走完|复核完)"
+    r"|(?:有|给出|出|拿到)(?:结果|结论|回执)(?:了)?(?:没|没有|吗|？|\?)"
+)
+HANDOFF_DEFERRED = re.compile(r"(?:明天|后天|下周|下次|改天|回头|到时候)(?:再|才|以后)|等(?:有空|通知)|以后再")
+HANDOFF_READ_ONLY = re.compile(r"只(?:是|需|要)?(?:记|看|汇报|同步|列出|留档)|仅(?:用于)?(?:记录|同步|归档|查看)")
 DIRECT_STATUS = re.compile(
     r"^\s*(?:那)?(?:现在|刚才|目前)?\s*(?:是否|还|已经)?\s*(?:跑完|完成|恢复|通过|跑通)"
     r"|^\s*(?:怎么|为什么|为何|为啥)(?:还|仍|至今)?(?:没(?:有|能)?|未)(?:跑完|跑通|完成|恢复|通过|修好|解决)"
@@ -149,11 +196,15 @@ def _progress_segment(model, evidence, eligible, authorize):
         "并要求继续处理或询问是否完成，选择能证明该事项受阻的片段编号。两种信息允许在不同片段。"
         "「昨天的检查一直卡着，什么时候修好？」应该选择指出检查卡住的片段。"
         "「任务还没走完你就停了，请接着将这次交付跑完」也应该选择指出停下的片段。"
-        "既有检查失败、要求按原范围修好并复跑，或者修复当前回执遗漏再完成原验收，都属于催续。"
+        "既有检查失败、要求按原范围修好并复跑，或者修复已有结果的具体遗漏或误判，都属于催续。"
+        "交接后要求接回原验收、补齐未交回执或追问同一任务结果也属于催续。选择能证明同一事项的受阻或催办片段。"
+        "两部分必须指向同一事项。前面提到原任务失败、后面仅分派或问起另一个任务时返回 0。"
+        "有一条绑定的未结事项时，明确要求继续完成剩余工作也属于催续，例如「请继续处理未完成的工作」。"
         "用户同时给出修复方法时，仍可选择明确指向原未结事项的片段。"
         "单纯确认、致谢、请开始新工作、安排后续、询问剩余计划、引用他人或举例，返回编号 0。"
         "「收到，感谢你提供当前状态」「先保留这份样例，明天开始」「继续吧，下一步接入一个来源」都返回 0。"
-        "只把 AI 回复作为背景。用户没有明确提及已经开始且受阻的工作时，即使存在未结回执，也返回 0。"
+        "只把 AI 回复和未结回执作为背景。用户必须明确指向既有事项并要求现在继续或追问实际进展。"
+        "只有回执受阻，用户只是问剩余清单、给新安排、引用、延期或明确不用处理时，都返回 0。"
         "只返回 segment。"
     )
     answer = _local_result(model, "conversation_progress_confirmation", schema, instruction, evidence, authorize, timeout=12)
@@ -183,11 +234,20 @@ def _current_work_clauses(user, spans):
             else:
                 clause = prefix
             example = actual is None
+        if condition := HYPOTHETICAL.search(clause):
+            if actual := REAL_WORK.search(clause, condition.end()):
+                offset += actual.start()
+                clause = clause[actual.start():]
+            else:
+                clause = clause[:condition.start()]
         if actual_new := NEW_WORK.search(clause):
             clause = clause[:actual_new.start()]
         if resolved := RESOLVED.search(clause):
-            offset += resolved.end()
-            clause = clause[resolved.end():]
+            questioned = any(status.start() < resolved.end() and resolved.start() < status.end()
+                             for status in STATUS_QUESTION.finditer(clause))
+            if not questioned:
+                offset += resolved.end()
+                clause = clause[resolved.end():]
         offset += len(clause) - len(clause.lstrip())
         clauses.append((offset, clause.strip()))
     return clauses
@@ -198,13 +258,25 @@ def _work_link(failure, action):
                 or set(WORK_OBJECT.findall(failure)) & set(WORK_OBJECT.findall(action)))
 
 
+def _explicit_followup(part):
+    if DECLINED_ACTION.search(part) or CONDITIONAL_OR_DEFERRED.search(part):
+        return False
+    if REMAINING_RESUME.fullmatch(part):
+        return True
+    repair = REPAIR_REQUEST.search(part)
+    return bool(repair and PRIOR_RESULT_DEFECT.search(part, repair.end()))
+
+
 def _paired_work(clauses):
     blocks = [re.split(r"[,，]", line) for line in clauses]
     actions = [[part for part in row if not DECLINED_ACTION.search(part)
                 and (STATUS_QUESTION.search(part) or REPAIR_REQUEST.search(part))] for row in blocks]
     eligible = []
     for index, clause in enumerate(clauses):
-        failure = [part for part in blocks[index] if USER_BLOCKER.search(part)]
+        if not CONDITIONAL_OR_DEFERRED.search(clause) and any(_explicit_followup(part) for part in blocks[index]):
+            eligible.append(index + 1)
+            continue
+        failure = [part for part in blocks[index] if USER_BLOCKER.search(NEGATED_BLOCKER.sub(" ", part))]
         if not failure:
             continue
         here = any(item in failure or _work_link(clause, item) for item in actions[index])
@@ -216,6 +288,32 @@ def _paired_work(clauses):
         if here or after or before:
             eligible.append(index + 1)
     return eligible
+
+
+def _handoff_followups(clauses):
+    """Offer evidence for an explicitly referred-to existing task to Qwen."""
+    eligible = []
+    for index, clause in enumerate(clauses):
+        if CONDITIONAL_OR_DEFERRED.search(clause) or HANDOFF_DEFERRED.search(clause) or NEGATED_BLOCKER.search(clause):
+            continue
+        prior = clauses[index - 1] if index else ""
+        actual_prior_halt = USER_BLOCKER.search(NEGATED_BLOCKER.sub(" ", prior)) or HANDOFF_HALT.search(prior)
+        if not actual_prior_halt and NEGATED_BLOCKER.search(prior):
+            continue
+        for part in re.split(r"[,，]", clause):
+            if DECLINED_ACTION.search(part) or NEGATED_BLOCKER.search(part) or HANDOFF_READ_ONLY.search(part):
+                continue
+            scoped = HANDOFF_OBJECT.search(part)
+            request = HANDOFF_ACTION.search(part)
+            status = STATUS_QUESTION.search(part) or HANDOFF_STATUS.search(part)
+            if not (HANDOFF_REFERENCE.search(part) or actual_prior_halt and status and FOLLOWUP_QUESTION.match(part)):
+                continue
+            if (request and scoped) or ((request or status) and actual_prior_halt and (scoped or HANDOFF_OBJECT.search(prior))):
+                if actual_prior_halt:
+                    eligible.append(index)
+                eligible.append(index + 1)
+                break
+    return sorted(set(eligible))
 
 
 def _suggest(model, excerpts, blocked, authorize, *, progress_allowed=True):
@@ -250,7 +348,7 @@ def _suggest(model, excerpts, blocked, authorize, *, progress_allowed=True):
     progress_check = None
     retained = _current_work_clauses(excerpts["user"], spans)
     clauses = [clause for _, clause in retained]
-    eligible = _paired_work(clauses) if blocked and progress_allowed else []
+    eligible = (_paired_work(clauses) or _handoff_followups(clauses)) if blocked and progress_allowed else []
     if eligible and category in {"progress", "neutral", "context"}:
         intent_evidence = {**evidence, "user_segments": [
             {"number": index, "text": line} for index, line in enumerate(clauses, 1) if line.strip()]}

@@ -192,6 +192,90 @@ class ConversationSourceTests(unittest.TestCase):
                 self.assertEqual(result["category"], category)
                 self.assertEqual(chat.call_count, calls)
 
+    def test_grounded_followup_can_name_remaining_work_or_repair_an_existing_omission(self):
+        rows = (
+            ("请继续处理未完成的工作。", True, True, "progress", 2),
+            ("继续剩余全部任务。", True, True, "progress", 2),
+            ("请接着推进剩余的这项工作。", True, True, "progress", 2),
+            ("请先修复此前验收遗漏的一项。下一项安排明天。", True, True, "progress", 2),
+            ("请修复这轮检查的漏判，再登记本轮回执。", True, True, "progress", 2),
+            ("现有任务还有多少没做？先列规划。", True, True, "neutral", 1),
+            ("收到，继续。", True, True, "neutral", 1),
+            ("不用继续处理未完成的工作。", True, True, "neutral", 1),
+            ("明天再继续剩余的工作。", True, True, "neutral", 1),
+            ("请继续剩余全部任务，但先等到明天。", True, True, "neutral", 1),
+            ("引用示例：「请继续未完工的工作。」", True, True, "neutral", 1),
+            ("假如下次已有检查出现误判，就请修复那些误判。", True, True, "neutral", 1),
+            ("请修复新的验收分类项目的漏判。", True, True, "neutral", 1),
+            ("如果上轮验收出现漏判，请修复这轮结果。", True, True, "neutral", 1),
+            ("请接着做未完成的工作。", False, True, "neutral", 1),
+            ("请修复这轮验收的漏判。", True, False, "neutral", 1),
+        )
+        for user, blocked, unique, expected, calls in rows:
+            with self.subTest(user=user), patch("rdplatform.model_transport.chat", side_effect=[
+                self.model_result({"category": "progress", "segment": 1}),
+                self.model_result({"segment": 1}),
+            ]) as chat:
+                result = conversation_semantics._suggest(
+                    {"provider": "local", "model": "Qwen"}, {"user": user, "assistant": "同一验收仍有待处理事项。"},
+                    blocked, nullcontext, progress_allowed=unique,
+                )
+                self.assertEqual(result["category"], expected)
+                self.assertEqual(chat.call_count, calls)
+                if expected == "progress":
+                    self.assertEqual(result["evidence_offset"], 0)
+
+    def test_same_work_followup_keeps_current_time_leads_and_explicit_references(self):
+        rows = (
+            ("上周回归在启动环节卡住了。那轮回归已经完成了吗？", "progress", 2),
+            ("前一轮接口联调没通过。今早请接着把原联调跑完。", "progress", 2),
+            ("昨日的接收确认中断了。现在原来的验收处理到哪一步了？", "progress", 2),
+            ("原固定测试一直卡住了。今天能把同一组测试接上并跑完吗？", "progress", 2),
+            ("上次发布核验没走完。何时能把这轮核对做完？", "progress", 2),
+            ("之前的发布核验还没完成。那项验收是否已经完成？", "progress", 2),
+            ("之前的联调已通过。今早请安排下一轮产品演示。", "neutral", 1),
+            ("上轮联调没通过。今天能把下一项需求的样例整理完吗？", "neutral", 1),
+            ("原测试卡住了。明天再接着把原测试跑完可以吗？", "neutral", 1),
+            ("上轮核验没通过。现在原来的验收记录发给谁？", "neutral", 1),
+            ("只是引用例句：上轮检查卡着。今早请接着把原检查跑完。", "neutral", 1),
+        )
+        for user, expected, calls in rows:
+            with self.subTest(user=user), patch("rdplatform.model_transport.chat", side_effect=[
+                self.model_result({"category": "progress", "segment": 1}),
+                self.model_result({"segment": 1}),
+            ]) as chat:
+                result = conversation_semantics._suggest(
+                    {"provider": "local", "model": "Qwen"}, {"user": user, "assistant": "原验收仍待处理。"},
+                    True, nullcontext,
+                )
+                self.assertEqual(result["category"], expected)
+                self.assertEqual(chat.call_count, calls)
+
+    def test_handoff_followup_can_anchor_an_existing_task_without_retry_keywords(self):
+        cases = (
+            ("才交接完。麻烦把前一批接收校验补上，出结果告知我。", "progress", 2, 2),
+            ("验收昨晚搁在最后一步。对前一轮核对现在有结论了吗？", "progress", 2, 2),
+            ("原计划的部署运行中途退出了。有人能把那一轮补完吗？", "progress", 2, 2),
+            ("前一批没有记录。那一组复核还要多久能给结论？", "progress", 2, 2),
+            ("旁边的部署卡住了。麻烦把新一批材料补齐。", "neutral", 0, 1),
+            ("只是做归档，请记录前一轮校验的进展。", "neutral", 0, 1),
+            ("那一轮已经通过了，今天开新项目。", "neutral", 0, 1),
+            ("假如前一批校验退出了，你能把那一轮补完吗？", "neutral", 0, 1),
+            ("昨天的复核已暂停。先不用把那一轮补完，明天再说。", "neutral", 0, 1),
+            ("今天只是确认原计划排期。", "neutral", 0, 1),
+        )
+        for user, expected, evidence, calls in cases:
+            with self.subTest(user=user), patch("rdplatform.model_transport.chat", side_effect=[
+                self.model_result({"category": "neutral", "segment": 0}),
+                self.model_result({"segment": evidence}),
+            ]) as chat:
+                result = conversation_semantics._suggest(
+                    {"provider": "local", "model": "Qwen"}, {"user": user, "assistant": "此交付仍有一条固定未结回执。"},
+                    True, nullcontext,
+                )
+                self.assertEqual(result["category"], expected)
+                self.assertEqual(chat.call_count, calls)
+
     def test_confirmed_citation_starts_after_excluded_example_in_same_sentence(self):
         user = "例如：演练失败，实际情况：本轮联调没有通过，请修复原联调。"
         actual = user.index("实际情况")
@@ -204,3 +288,50 @@ class ConversationSourceTests(unittest.TestCase):
             )
         self.assertEqual((result["category"], result["evidence_offset"], result["evidence_length"]),
                          ("progress", actual, len(user) - actual))
+
+    def test_explicitly_negated_blockers_do_not_open_the_confirmation_gate(self):
+        cases = (
+            ("仓库测试没有失败，请复跑原测试作为固定每日例行采样。", False),
+            ("目前无阻塞，请重跑原检查。", False),
+            ("QA was never blocked and please rerun the check.", False),
+            ("这轮仓库测试没有通过，请重跑原测试。", True),
+            ("这轮固定联调还没跑完。请继续这轮联调。", True),
+            ("验收未出现阻塞，但这轮检查仍没通过，请继续重跑原检查。", True),
+        )
+        for user, expected in cases:
+            with self.subTest(user=user), patch("rdplatform.model_transport.chat", side_effect=[
+                self.model_result({"category": "progress", "segment": 1}), self.model_result({"segment": 1}),
+            ]) as chat:
+                result = conversation_semantics._suggest(
+                    {"provider": "local", "model": "Qwen"}, {"user": user, "assistant": "已登记检查状态。"},
+                    True, nullcontext,
+                )
+                self.assertEqual(result["category"], "progress" if expected else "neutral")
+                self.assertEqual(chat.call_count, 2 if expected else 1)
+
+    def test_subordinate_hypotheticals_preserve_earlier_actual_work(self):
+        cases = (
+            ("下周的库存联调如果卡住就请重跑库存联调。", False, None),
+            ("如果明天的验收卡住，请继续这轮验收。", False, None),
+            ("原验收仍没通过。库存复查如果卡住，请继续这轮验收。", False, None),
+            ("If QA is still blocked please rerun QA.", False, None),
+            ("这轮库存联调失败了，如果日后对账也卡住只登记。请继续这轮库存联调。", True, "这轮库存联调失败了，"),
+            ("这轮库存联调没通过，请重跑原联调，如果后续的回归卡住只登记。", True, "这轮库存联调没通过，请重跑原联调，"),
+            ("这轮库存联调没通过，请重跑原联调，明天之前把回执登记。", True,
+             "这轮库存联调没通过，请重跑原联调，明天之前把回执登记。"),
+            ("库存联调如果失败先留档，当前实际：这轮支付验收没通过，请重跑原验收。", True,
+             "当前实际：这轮支付验收没通过，请重跑原验收。"),
+        )
+        for user, expected, excerpt in cases:
+            with self.subTest(user=user), patch("rdplatform.model_transport.chat", side_effect=[
+                self.model_result({"category": "progress", "segment": 1}), self.model_result({"segment": 1}),
+            ]) as chat:
+                result = conversation_semantics._suggest(
+                    {"provider": "local", "model": "Qwen"}, {"user": user, "assistant": "已登记检查状态。"},
+                    True, nullcontext,
+                )
+                self.assertEqual(result["category"], "progress" if expected else "neutral")
+                self.assertEqual(chat.call_count, 2 if expected else 1)
+                if expected:
+                    offset = result["evidence_offset"]
+                    self.assertEqual(user[offset:offset + result["evidence_length"]], excerpt)
