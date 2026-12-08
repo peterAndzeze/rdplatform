@@ -94,6 +94,7 @@ const repairArmLabels = {v1: "当前 v1", diagnostic: "诊断修复", expected: 
 const repairSkillStates = {review: "待审批", active: "已启用", rolled_back: "已回退", inactive: "已停用", obsolete: "已失效"};
 const templateNodeLabels = {
   integration_review: "联调检查", requirements_review: "需求核对", test_deploy_policy: "测试部署",
+  recovery_handoff: "岗位接管指引",
 };
 const templateModeLabels = {following: "跟随最新", pinned: "固定版本"};
 const testDeployPolicyLabels = {
@@ -479,12 +480,19 @@ function workflowRecoveryNote(recovery) {
   const updated = recovery.at ? time(recovery.at) : "";
   const invalidated = recovery.invalidated === true;
   const status = invalidated ? "原候选授权已失效" : states[recovery.state];
+  const guidance = recovery.guidance;
   return `<p class="micro">${esc([status, reason, attempts, updated].filter(Boolean).join(" · "))}</p>
-    ${invalidated ? '<p class="micro">请在确认新需求版本后重新授权交付。</p>' : ""}`;
+    ${invalidated ? '<p class="micro">请在确认新需求版本后重新授权交付。</p>' : ""}
+    ${guidance ? `<div class="rail-item"><p class="micro">冻结接管指引 · <span class="mono">${esc(guidance.change)}</span></p>
+      <p class="body-text">${esc(guidance.text)}</p>
+      ${guidance.acknowledged_by ? `<p class="micro">已确认 · ${esc(guidance.acknowledged_by.name)}
+        ${guidance.acknowledged_at ? ` · ${esc(time(guidance.acknowledged_at))}` : ""}</p>` : ""}</div>` : ""}`;
 }
 
 function workflowHandoverButton(run, step) {
-  return btn("按原范围接管", "retry_workflow", {run: run.key}, "small",
+  const digest = step?.recovery?.guidance?.template_sha256;
+  const payload = digest ? {run: run.key, guidance_sha256: digest} : {run: run.key};
+  return btn(digest ? "确认指引并接管" : "按原范围接管", "retry_workflow", payload, "small",
     awaitingWorkflowHandover(step) && isOwner() && run.workflow.status === "blocked" &&
     run.status !== "superseded" && !run.workflow.remote_authorization_expired);
 }
@@ -908,7 +916,8 @@ function preproductionCard(run) {
 const traceCategories = {correction: "纠正", context: "补充上下文", progress: "请求推进"};
 const traceOperations = {start_workflow: "启动岗位接力", retry_workflow: "请求重试",
   retry_precheck_feedback: "按预检回执修复", switch_model: "模型接棒",
-  native_recovery_queued: "自动恢复已排队", native_recovery_attention: "等待负责人接管", native_recovery_manual: "负责人接管"};
+  native_recovery_queued: "自动恢复已排队", native_recovery_attention: "等待负责人接管", native_recovery_manual: "负责人接管",
+  native_recovery_guidance_acknowledged: "已确认冻结接管指引"};
 const traceStages = {development: "开发", review: "研发联调", test: "测试验收"};
 const traceOutcomes = {recorded: "已有回执", rejected: "补丁未采用", truncated: "响应截断", check_failed: "仓库预检未通过"};
 const frictionStatuses = {pending: "待复核", confirmed: "已确认", excluded: "已排除"};
@@ -1647,7 +1656,8 @@ function projectTemplateCard() {
   const referenceArgs = {project: template.project, version: template.version, project_revision: template.project_revision};
   const nodeArgs = {...referenceArgs, node: node.id};
   const governed = !!node.override?.improvement;
-  const canEditNode = !!activeProject && (node.id === "test_deploy_policy" || governed ? isOwner() : canEdit());
+  const approvalOnly = node.approval_only === true || node.id === "recovery_handoff";
+  const canEditNode = !approvalOnly && !!activeProject && (node.id === "test_deploy_policy" || governed ? isOwner() : canEdit());
   const nodeValue = (value) => esc(node.options?.find((option) => option.value === value)?.label ?? value);
   const reference = `<div class="rail-item"><div class="actions">
     ${badge(templateModeLabels[template.mode ?? "following"])}
@@ -1667,10 +1677,11 @@ function projectTemplateCard() {
       <p class="body-text">${nodeValue(node.effective)}</p>
       ${node.override ? `<p class="micro body-text">覆盖基准 · v${esc(node.override.base_version)}
         ${node.override.base_value != null ? `· ${nodeValue(node.override.base_value)}` : ""}</p>` : ""}
-      ${node.conflict ? '<p class="micro">继承值已变化，项目覆盖仍然生效。</p>' : ""}</div>
+      ${node.conflict ? '<p class="micro">继承值已变化，项目覆盖仍然生效。</p>' : ""}
+      ${approvalOnly ? '<p class="micro">接管指引由已复核的岗位中断事件提出，审批后用于新交付。</p>' : ""}</div>
     <div class="actions lead">
       ${btn("编辑项目覆盖", "ui:template_override", nodeArgs, "small", canEditNode)}
-      ${btn("更新全局节点", "ui:publish_template", nodeArgs, "small", isOwner() && !!activeProject)}
+      ${btn("更新全局节点", "ui:publish_template", nodeArgs, "small", !approvalOnly && isOwner() && !!activeProject)}
       ${btn("采用全局值", "resolve_template", {choice: "global", ...nodeArgs}, "small", canEditNode && !!node.override)}
       ${btn("保留项目值", "resolve_template", {choice: "project", ...nodeArgs}, "small", canEditNode && !!node.conflict && !governed)}</div>
     <details class="details"><summary>全局版本记录</summary>${versions.map((item) =>
@@ -2087,6 +2098,7 @@ async function action(name, payload, button) {
     const intakeStatus = {create: "需求草稿已创建", revise: "需求修订已创建", reuse: "已打开现有需求"};
     notify(name === "model_probe" ? `连接成功 · ${result.response}` :
       name === "apply_requirement_intake" ? intakeStatus[result.mode] ?? "操作已保存" :
+      name === "retry_workflow" && payload.guidance_sha256 ? "已确认冻结指引并重新排队" :
       obsolete ? "提交组已变化，请重新申请测试发布" : success[name] ?? "操作已保存", obsolete);
   } catch (error) {
     if (result?.access_token) {
@@ -2304,6 +2316,7 @@ app.addEventListener("click", async (event) => {
   if (name === "ui:template_override" || name === "ui:publish_template") {
     const verb = name.slice(3);
     const node = projectTemplateNodes(projectTemplate(payload.project))[payload.node];
+    if (!node || node.approval_only === true || node.id === "recovery_handoff") return;
     const override = verb === "template_override";
     const fieldLabel = node.id === "integration_review" ? "联调检查要求" : node.label;
     const value = override ? node.effective : node.latest ?? node.inherited;

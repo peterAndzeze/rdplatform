@@ -204,7 +204,10 @@ def finish_template_source(state, run, identifier, change):
     linked = event.setdefault("template_changes", [])
     if change not in linked:
         linked.append(change)
-        _resolve_event(board, event, {"template_change": change})
+        if event["source"] == NATIVE_ROLE_INTERRUPTION:
+            board["children"][event["child"]]["revision"] += 1
+        else:
+            _resolve_event(board, event, {"template_change": change})
 
 
 def reopen_knowledge_recheck(state, item):

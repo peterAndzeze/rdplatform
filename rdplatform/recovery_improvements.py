@@ -151,6 +151,35 @@ def _followup_proof(state, run, event, other):
     return {**proof, "automatic_restarts": _stage_restarts(other, event["evidence"]["stage"])}
 
 
+def template_source(state, run, identifier):
+    board = improvement_events._board(state, run)
+    event = (board or {}).get("events", {}).get(identifier)
+    if (not event or event["source"] != SOURCE or not event["active"] or event["state"] != "done"
+            or (event.get("native_review") or {}).get("resolution") != "verified"):
+        return None
+    original = event.get("recovery")
+    followup = event.get("native_followup")
+    other = state["runs"].get(followup["run"]) if followup else None
+    if not (original and other and (current := _followup_proof(state, run, event, other))
+            and all(followup[key] == value for key, value in current.items())):
+        return None
+    interruption = event["evidence"]
+    traces = delivery_trace.evidence(state, run)
+    origin = traces.get(interruption["trace"], {})
+    verified = traces.get(original["trace"], {})
+    if (origin.get("action") != "native_recovery_attention" or origin.get("stage") != interruption["stage"]
+            or origin.get("round") != original["round"] or verified.get("stage") != "test"
+            or verified.get("passed") is not True or verified.get("round") != original["round"]
+            or verified.get("commits") != original["commits"]):
+        return None
+    return {"kind": "native_recovery", "revision": event["native_revision"],
+            "evidence": [interruption["trace"], original["trace"], followup["trace"]],
+            "native_recovery": {"stage": interruption["stage"], "repositories": sorted(original["commits"]),
+                                "requirement": run["requirement"], "reviewed_by": event["native_review"]["actor"],
+                                "original": {"run": run["key"], "requirement": run["requirement"], "trace": original["trace"]},
+                                "followup": {"run": other["key"], "requirement": other["requirement"], "trace": followup["trace"]}}}
+
+
 def _visible(state, actor, run):
     return access.allowed(state, actor, access.project_for_run(state, run), repos=access.repositories(run), environment="test")
 

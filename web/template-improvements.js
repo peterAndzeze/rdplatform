@@ -1,10 +1,19 @@
 const statuses = {submitted: "待审", approved: "已批准", rejected: "已驳回", rolled_back: "已回退"};
-const screens = {eligible: "已配置联调的新交付", ineligible: "缺少联调配置", legacy: "旧版启动入口", explicit_manual: "明确选择手动"};
+const screens = {eligible: "已配置联调的新交付", ineligible: "缺少联调配置", legacy: "旧版启动入口", explicit_manual: "明确选择手动",
+  guidance: "岗位接管指引", stage: "适用岗位"};
 const rowValue = (spec, value) => spec?.options?.find(option => option.value === value)?.label ?? value;
 const title = (item, board) => `${board.nodes[item.node].label} · ${rowValue(board.nodes[item.node], item.value)}`;
 
 const handoffNodes = new Set(["requirements_review", "integration_review"]);
 const checkStages = {review: "联调检查", test: "测试验收"};
+const recoveryNode = "recovery_handoff";
+const recoveryStages = {development: "业务系统开发", review: "研发", test: "测试"};
+
+export function availableRecoveryTemplateSource(board, event) {
+  const source = board?.sources?.[event];
+  if (source?.kind === "native_recovery" && !board.candidates.some(item =>
+    item.source.event === event && (item.status === "submitted" || item.active))) return source;
+}
 
 function fixedCheckEvidence(receipt, esc) {
   return `${receipt.group ? `<p class="micro mono">提交组 ${esc(receipt.group)}</p>` : ""}
@@ -89,6 +98,28 @@ export function conversationReworkEvidence(proof, esc, time = value => value) {
     </details></div>`;
 }
 
+function recoverySourceEvidence(proof, esc) {
+  if (!proof) return "";
+  const refs = [["原交付的恢复回执", proof.original], ["独立交付的通过回执", proof.followup]];
+  return `<div class="rail-item"><p class="micro">适用岗位 · ${esc(recoveryStages[proof.stage] ?? proof.stage)}</p>
+    ${proof.reviewed_by ? `<p class="micro">原事件复核 · ${esc(proof.reviewed_by.name)}</p>` : ""}
+    ${refs.filter(([,receipt]) => receipt?.trace).map(([label, receipt]) =>
+      `<p class="micro mono">${receipt.run ? `<a href="#delivery/${encodeURIComponent(receipt.run)}">${label}</a>` : label}
+        · ${esc(receipt.trace)}</p>`).join("")}</div>`;
+}
+
+function recoveryUsage(usage, esc) {
+  if (!usage) return "";
+  const examples = (usage.examples ?? []).map(row => `<p class="micro body-text">
+    <a href="#delivery/${encodeURIComponent(row.run)}">${esc(row.run)}</a> · ${esc(recoveryStages[row.stage] ?? row.stage)}
+    ${row.acknowledged_by ? ` · ${esc(row.acknowledged_by.name)}` : ""}
+    ${row.at ? ` · <time datetime="${esc(row.at)}">${esc(row.at)}</time>` : ""}
+    ${row.trace ? ` · <span class="mono">${esc(row.trace)}</span>` : ""}</p>`).join("");
+  return `<div class="rail-item"><h3>接管指引引用</h3>
+    <p class="micro">可见交付 · 已冻结 ${esc(usage.frozen)} · 已展示 ${esc(usage.guided)} · 已确认 ${esc(usage.acknowledged)}</p>
+    ${examples ? `<details class="details"><summary>查看接管记录</summary>${examples}</details>` : ""}</div>`;
+}
+
 function comparison(proof, spec, esc) {
   const values = Object.keys(proof.after).filter(key => key !== "value");
   const label = value => typeof value === "boolean" ? (value ? "自动排队" : "不自动排队") : (value ?? "岗位默认提示");
@@ -111,13 +142,14 @@ export function templateImprovementCard(run, ui) {
     const payload = {run: run.key, change: item.id};
     const pr = item.source.pr;
     const rework = item.source.kind === "conversation_rework" ? item.source.conversation : null;
+    const recovery = item.source.kind === "native_recovery" ? item.source.native_recovery : null;
     const source = pr ? `${pr.repo} · PR #${pr.pull} · 评论 #${pr.comment} · 来源 v${item.source.revision}`
-      : rework ? `会话返工来源 v${item.source.revision}` : `摩擦复核 v${item.source.revision}`;
+      : rework ? `会话返工来源 v${item.source.revision}` : recovery ? `岗位中断复核 v${item.source.revision}` : `摩擦复核 v${item.source.revision}`;
     const active = item.active ? item.suspended ? " · 暂停使用" : " · 生效中" : "";
     const controls = [
       btn("独立核对", "ui:evaluate_template_improvement", payload, "small", item.usable && canEdit && item.author.id !== actor),
       btn("批准模板变更", "ui:approve_template_improvement", payload, "small",
-          item.usable && isOwner && item.evaluations.at(-1)?.passed),
+          item.usable && isOwner && (!recovery || item.author.id !== actor) && item.evaluations.at(-1)?.passed),
       btn("驳回模板候选", "ui:reject_template_improvement", payload, "small", isOwner && item.status === "submitted"),
       btn("回退模板变更", "ui:rollback_template_improvement", payload, "small", isOwner && item.can_rollback),
     ].join("");
@@ -129,6 +161,7 @@ export function templateImprovementCard(run, ui) {
       <p class="body-text">${esc(item.reason)}</p><p class="micro">${esc(source)}</p>
       ${pr ? `<p class="micro mono">${esc(pr.group)} · ${esc(pr.head)}</p>` : ""}
       ${conversationReworkEvidence(rework, esc)}
+      ${recoverySourceEvidence(recovery, esc)}
       ${!rework && handoffNodes.has(item.node) && item.failure_baseline ? `<details class="details"><summary>查看失败基线</summary>
         ${failureBaselineEvidence(item.failure_baseline, esc)}</details>` : ""}
       ${item.status === "submitted" && !item.usable ? '<p class="micro">模板或事件来源已变化，请依据当前记录重提。</p>' : ""}
@@ -137,6 +170,7 @@ export function templateImprovementCard(run, ui) {
       ${item.evaluations.length ? `<details class="details"><summary>独立核对记录</summary>
         ${item.evaluations.map(proof => comparison(proof, spec, esc)).join("")}</details>` : ""}
       ${templateFollowup(item.followup, esc)}
+      ${recoveryUsage(item.recovery_usage, esc)}
       <div class="actions">${controls}</div></div></details>`;
   }).join("");
   return card("事件驱动模板改进", entries || empty("从已确认的流程事件提交候选。"));
@@ -170,10 +204,15 @@ export function templateImprovementDialog(name, payload, run, ui) {
   const reason = '<label>处理依据<input name="reason" maxlength="400" required></label>';
   if (name === "propose_template_improvement") {
     const source = board.sources?.[payload.event];
+    if (!source) return;
     const rework = source?.kind === "conversation_rework";
-    const options = Object.entries(board.nodes).filter(([id]) => !rework || handoffNodes.has(id));
+    const recovery = source.kind === "native_recovery";
+    if (recovery && (!availableRecoveryTemplateSource(board, payload.event) || source.revision !== payload.revision)) return;
+    const options = Object.entries(board.nodes).filter(([id]) =>
+      recovery ? id === recoveryNode : id !== recoveryNode && (!rework || handoffNodes.has(id)));
     if (!options.length) return;
-    return dialog("提交模板改进候选", name, `${rework ? conversationReworkEvidence(source.conversation, esc) : ""}
+    return dialog(recovery ? "提交接管指引候选" : "提交模板改进候选", name,
+      `${rework ? conversationReworkEvidence(source.conversation, esc) : ""}${recoverySourceEvidence(source.native_recovery, esc)}
       <label>模板节点<select id="template-improvement-node" name="node" required>
       ${options.map(([id, spec]) => `<option value="${esc(id)}">${esc(spec.label)}</option>`).join("")}</select></label>
       <div data-template-improvement-value>${valueInput(options[0][1], "value", "候选值", esc)}</div>
@@ -182,8 +221,12 @@ export function templateImprovementDialog(name, payload, run, ui) {
   const item = board.candidates.find(row => row.id === payload.change);
   if (!item) return;
   if (name === "evaluate_template_improvement") {
-    const fixtures = board.targets.map(req => `<option value="${esc(req.id)}:${esc(req.version)}">${esc(req.title)} · v${esc(req.version)}</option>`).join("");
+    const recovery = item.source.native_recovery;
+    const fixtures = board.targets.filter(req => !recovery ||
+      ![run.requirement, recovery.requirement, recovery.followup?.requirement].includes(req.id))
+      .map(req => `<option value="${esc(req.id)}:${esc(req.version)}">${esc(req.title)} · v${esc(req.version)}</option>`).join("");
     return dialog("独立核对模板改进", name, `<p class="body-text">引用同项目另一条已确认需求，填写独立预期并预演模板设置。</p>
+      ${recovery && !fixtures ? '<p class="micro">等待同项目另一条尚未作为来源或对照的已确认需求。</p>' : ""}
       <label>独立需求<select name="fixture" required><option value="">请选择</option>${fixtures}</select></label>
       <label>支持独立预期的需求原文<input name="excerpt" maxlength="240" required></label>
       ${valueInput(board.nodes[item.node], "expected", "独立预期", esc)}${reason}`, payload, "执行核对");

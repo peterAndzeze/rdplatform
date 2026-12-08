@@ -54,7 +54,7 @@ def start(run, state, actor, development=None, *, test_deploy=False, template=No
                 "definition": definition, "stages": _stages(definition), "history": [], "code_revision": None,
                 "started_by": actor.identity, "started_at": now()}
     if template:
-        workflow["template"] = template
+        workflow["template"] = template_improvements.scoped_snapshot(template, access.repositories(run))
     if development:
         workflow["development"] = development
         if development.get("remote_pr"):
@@ -81,7 +81,7 @@ def _precheck_retry_available(flow, step):
 
 
 def retry(run, state, actor, development=None, *, checkpoint=None, use_precheck_feedback=False,
-          precheck_request=None, precheck_authority=None, precheck_skill=None):
+          precheck_request=None, precheck_authority=None, precheck_skill=None, guidance_sha256=None):
     workflow = run.get("workflow")
     if not workflow or workflow["status"] != "blocked":
         raise PlatformError("请在自动接力阻塞时重试")
@@ -96,8 +96,10 @@ def retry(run, state, actor, development=None, *, checkpoint=None, use_precheck_
         if development or checkpoint or use_precheck_feedback or precheck_request:
             raise PlatformError("接管须沿用本轮原授权和固定交付证据", 409)
         _retry_repair(workflow, step, development)
-        native_recovery.manual(state, run, step, actor)
+        native_recovery.manual(state, run, step, actor, guidance_sha256=guidance_sha256)
         return public(workflow)
+    if guidance_sha256 is not None:
+        raise PlatformError("当前岗位没有待确认的接管指引", 409)
     if use_precheck_feedback:
         if development or checkpoint or not precheck_authority or not _precheck_retry_available(workflow, step):
             raise PlatformError("预检回执重试须沿用当前单仓的本机 Qwen、固定基线和文件授权", 409)
@@ -942,6 +944,7 @@ class Dispatcher:
             self._block(state, run, step, reason, employee)
             failure = integration if repo_passed else None
             self._queue_repair(db, state, run, step, failure, employee, trace=trace["id"])
+        template_improvements.reconcile(state, access.project_for_run(state, run))
 
     def _queue_repair(self, db, state, run, step, failure, employee, *, source_stage=None, check=None,
                       trace=None, diagnosis=None):

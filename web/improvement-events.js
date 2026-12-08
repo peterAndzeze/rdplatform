@@ -1,4 +1,4 @@
-import {conversationReworkEvidence, templateFollowupCheckEvidence} from "./template-improvements.js";
+import {availableRecoveryTemplateSource, conversationReworkEvidence, templateFollowupCheckEvidence} from "./template-improvements.js";
 
 const statuses = {open: "待处理", done: "已处理", withdrawn: "已撤销"};
 const sources = {
@@ -121,6 +121,7 @@ function nativeRecoveryEvent(event, run, {esc, time, btn, canEdit}) {
   const followup = event.followup_unavailable ? null : event.native_followup;
   const actions = nativeActions(event);
   const payload = {run: run.key, event: event.id, revision: event.native_revision};
+  const template = event.active && availableRecoveryTemplateSource(run.template_improvement, event.id);
   const coordinates = [["Git 基线", evidence.baselines], ["中断时固定的提交", evidence.commits]];
   return `<article class="rail-item">
     <p class="body-text">岗位中断事件 · ${esc(nativeStages[evidence.stage])} · 第 ${esc(evidence.round)} 轮</p>
@@ -140,6 +141,8 @@ function nativeRecoveryEvent(event, run, {esc, time, btn, canEdit}) {
     ${event.followup_unavailable ? '<p class="micro">后续回执已登记，当前权限仅可查看本次交付。</p>' : ""}
     ${btn("复核岗位中断", "ui:review_native_recovery", payload, "small", canEdit && actions.review)}
     ${btn("登记独立交付", "ui:record_native_recovery_followup", payload, "small", canEdit && actions.followup)}
+    ${btn("提交接管指引候选", "ui:propose_template_improvement",
+      {...payload, revision: template?.revision}, "small", canEdit && !!template)}
   </article>`;
 }
 

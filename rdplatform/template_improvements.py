@@ -5,7 +5,7 @@ from hashlib import sha256
 from itertools import islice
 from uuid import uuid4
 
-from . import access, improvement_events, templates
+from . import access, delivery_trace, improvement_events, recovery_improvements, templates
 from .domain import Actor, PlatformError, now, text
 
 
@@ -19,6 +19,7 @@ EDITOR_ACTIONS = {PROPOSE, EVALUATE, REVIEW_FOLLOWUP}
 OWNER_ACTIONS = {APPROVE, REJECT, ROLLBACK}
 ACTIONS = EDITOR_ACTIONS | OWNER_ACTIONS
 POLICY = "test_deploy_policy"
+RECOVERY = templates.RECOVERY_HANDOFF
 STAGES = {"requirements_review": "product", "integration_review": "review"}
 
 
@@ -30,12 +31,16 @@ def _ledger(state, project):
     return state.get("template_improvements", {}).get(project, {})
 
 
+def _workflow_source(state, run, identifier):
+    return improvement_events.workflow_source(state, run, identifier) or recovery_improvements.template_source(state, run, identifier)
+
+
 def _supported(state, run, item):
     frozen = item["source"]
-    source = improvement_events.workflow_source(state, run, frozen["event"])
+    source = _workflow_source(state, run, frozen["event"])
     if not source or source["revision"] != frozen["revision"]:
         return False
-    if frozen["kind"] == "conversation_rework":
+    if frozen["kind"] in {"conversation_rework", "native_recovery"}:
         return frozen == {**source, "event": frozen["event"], "run": run["key"]}
     if baseline := item.get("failure_baseline"):
         return (frozen == {**source, "event": frozen["event"], "run": run["key"]}
@@ -57,10 +62,34 @@ def _suspended(state, project, identifier):
 def freeze(state, project):
     snapshot = templates.freeze(state, project)
     for key, node in snapshot["nodes"].items():
+        if key == RECOVERY and (item := _ledger(state, project).get(node.get("improvement"))):
+            scope = item["source"]["native_recovery"]
+            node.update(stage=scope["stage"], repositories=scope["repositories"])
         if node.get("improvement") and (node["conflict"] or _suspended(state, project, node["improvement"])):
             node.update(value="manual" if key == POLICY else templates.DEFAULTS[key], suspended=True)
     snapshot["sha256"] = templates.snapshot_sha256(snapshot)
     return snapshot
+
+
+def scoped_snapshot(snapshot, repositories):
+    node = snapshot["nodes"].get(RECOVERY)
+    if node and set(node.get("repositories", ())) != set(repositories):
+        nodes = {key: row for key, row in snapshot["nodes"].items() if key != RECOVERY}
+        snapshot = {**snapshot, "nodes": nodes}
+        snapshot["sha256"] = templates.snapshot_sha256(snapshot)
+    return snapshot
+
+
+def scoped_view(state, actor, view):
+    override = view["nodes"][RECOVERY]["override"] or {}
+    if override:
+        project = view["project"]
+        item = _ledger(state, project).get(override.get("improvement"))
+        source = (item or {}).get("source", {}).get("native_recovery")
+        if not source or not access.allowed(state, actor, project, repos=source["repositories"], environment="test"):
+            return {**view, "nodes": {key: node for key, node in view["nodes"].items() if key != RECOVERY},
+                    "project_history": [row for row in view["project_history"] if row.get("node") != RECOVERY]}
+    return view
 
 
 def _baseline(state, project, node):
@@ -135,12 +164,14 @@ def _baseline_source(state, run, source):
 
 def _proposal(state, run, actor, project, payload):
     event = text(payload, "event", 32)
-    source = improvement_events.workflow_source(state, run, event)
+    source = _workflow_source(state, run, event)
     if not source:
         raise PlatformError("流程改进事件不存在或超出当前有效范围", 404)
     if type(payload.get("revision")) is not int or payload["revision"] != source["revision"]:
         raise PlatformError("流程改进事件版本已变化，请刷新", 409)
     node = templates._node({"node": payload.get("node")})
+    if (node == RECOVERY) != (source["kind"] == "native_recovery"):
+        raise PlatformError("已复核的岗位中断仅用于岗位接管指引", 400)
     failure = payload.get("failure", "")
     if not isinstance(failure, str) or (failure and (node not in STAGES or source["kind"] != "pr_review")):
         raise PlatformError("固定失败回执仅可由 PR 岗位交接候选明确选用", 400)
@@ -178,6 +209,9 @@ def _proposal(state, run, actor, project, payload):
             return prior
         if source["kind"] == "conversation_rework" and prior["status"] == "submitted" and prior["source"] == proof:
             raise PlatformError("这组会话返工回执已有待审模板候选", 409)
+        if node == RECOVERY and prior["source"] == proof and (
+                prior["status"] == "submitted" or override.get("improvement") == prior["id"]):
+            raise PlatformError("这组岗位恢复证据已有待审或生效候选", 409)
     record = {**supplied, "id": "TC-" + uuid4().hex, "project": project, "run": run["key"], "status": "submitted",
               "evaluations": [], "at": now()}
     ledger[record["id"]] = record
@@ -193,7 +227,14 @@ def _fixture(state, run, project, identifier, version):
     return next((rev for rev in requirement["revisions"] if rev["number"] == version and rev["status"] == "confirmed"), None)
 
 
-def _scenario(snapshot, node):
+def _independent_fixture(state, run, item, identifier, version):
+    source = item["source"].get("native_recovery")
+    if source and identifier == source["followup"]["requirement"]:
+        return None
+    return _fixture(state, run, item["project"], identifier, version)
+
+
+def _scenario(snapshot, node, stage=None):
     if node == POLICY:
         return {
             "value": snapshot["nodes"][node]["value"],
@@ -202,6 +243,10 @@ def _scenario(snapshot, node):
             "legacy": templates.deployment_default(snapshot, None, eligible=True, versioned=False),
             "explicit_manual": templates.deployment_default(snapshot, False, eligible=True, versioned=True),
         }
+    if node == RECOVERY:
+        frozen = snapshot["nodes"].get(node, {})
+        guidance = templates.recovery_guidance(snapshot, stage)
+        return {"value": frozen.get("value", templates.DEFAULTS[node]), "handoff": guidance["text"] if guidance else None}
     step = STAGES[node]
     return {"value": snapshot["nodes"][node]["value"],
             "handoff": templates.handoff_guidance(snapshot, step, None)}
@@ -220,7 +265,7 @@ def _evaluate(state, run, actor, item, payload):
     _require_current(state, run, item)
     project, node = item["project"], item["node"]
     identifier, version = text(payload, "requirement", 64), payload.get("version")
-    fixture = _fixture(state, run, project, identifier, version)
+    fixture = _independent_fixture(state, run, item, identifier, version)
     if not fixture:
         raise PlatformError("请选择同项目另一条当前已确认的需求", 400)
     excerpt = text(payload, "excerpt", 240)
@@ -233,13 +278,14 @@ def _evaluate(state, run, actor, item, payload):
     preview_actor = Actor("模板预览", actor.workspace, "owner", actor.identity)
     templates.override(isolated, preview_actor, _override_args(item), improvement=item["id"])
     after = freeze(isolated, project)
-    baseline, candidate = _scenario(before, node), _scenario(after, node)
+    stage = item["source"].get("native_recovery", {}).get("stage")
+    baseline, candidate = _scenario(before, node, stage), _scenario(after, node, stage)
     independent = ({"value": expected, "eligible": expected == "automatic", "ineligible": False,
                     "legacy": False, "explicit_manual": False} if node == POLICY else
                    {"value": expected, "handoff": expected})
     unchanged = all(before["nodes"][key] == after["nodes"][key] for key in before["nodes"] if key != node)
     passed = candidate == independent and unchanged and (
-        baseline != candidate or before["nodes"][node].get("suspended"))
+        baseline != candidate or before["nodes"].get(node, {}).get("suspended"))
     details = {"requirement": identifier, "version": version, "source_sha256": sha256(fixture["source"].encode()).hexdigest(),
                "excerpt": excerpt, "by": _actor(actor), "reason": reason, "expected": independent,
                "before": baseline, "after": candidate, "untouched_nodes": unchanged, "passed": bool(passed)}
@@ -298,11 +344,13 @@ def _decide(state, run, actor, item, action, payload):
         return item
     if item["status"] != "submitted":
         raise PlatformError("该模板候选已结束", 409)
+    if node == RECOVERY and actor.identity == item["author"]["id"]:
+        raise PlatformError("提交人不能批准自己的岗位接管指引", 403)
     _require_current(state, run, item)
     review = item["evaluations"][-1] if item["evaluations"] else None
     if not review or not review["passed"]:
         raise PlatformError("生效前须通过最近一次独立核对", 409)
-    fixture = _fixture(state, run, project, review["requirement"], review["version"])
+    fixture = _independent_fixture(state, run, item, review["requirement"], review["version"])
     if not fixture or sha256(fixture["source"].encode()).hexdigest() != review["source_sha256"]:
         raise PlatformError("独立核对所用需求版本已变化", 409)
     after = templates.override(state, actor, _override_args(item), improvement=item["id"])
@@ -577,13 +625,33 @@ def followup(state, item, visible_runs):
             "checks": sorted(reversed(checks), key=lambda row: row["at"], reverse=True)[:20]}
 
 
+def recovery_usage(state, item, visible_runs):
+    summary = dict.fromkeys(("frozen", "guided", "acknowledged"), 0)
+    examples = []
+    stage = item["source"]["native_recovery"]["stage"]
+    for run in visible_runs:
+        if not (snapshot := _frozen_node(run, item)):
+            continue
+        summary["frozen"] += 1
+        records = [row for row in delivery_trace.evidence(state, run).values() if row["kind"] == "operation"
+                   and row.get("checkpoint") == snapshot["sha256"] and row.get("stage") == stage]
+        shown = next((row for row in reversed(records) if row["action"] == "native_recovery_attention"), None)
+        acknowledged = next((row for row in reversed(records) if row["action"] == "native_recovery_guidance_acknowledged"), None)
+        summary["guided"] += shown is not None
+        summary["acknowledged"] += acknowledged is not None
+        if row := acknowledged or shown:
+            examples.append({"run": run["key"], "stage": stage, "trace": row["id"], "at": row["at"],
+                             "acknowledged_by": acknowledged["actor"] if acknowledged else None})
+    return {**summary, "examples": sorted(examples, key=lambda row: row["at"], reverse=True)[:20]}
+
+
 def public(state, run, *, visible_followups=()):
     project = access.project_for_run(state, run)
     board = improvement_events._board(state, run)
     if not board:
         return None
     sources = {identifier: _baseline_source(state, run, source) for identifier in board["events"]
-               if (source := improvement_events.workflow_source(state, run, identifier))}
+               if (source := _workflow_source(state, run, identifier))}
     items = [item for item in _ledger(state, project).values() if item["run"] == run["key"]]
     if not sources and not items:
         return None
@@ -601,6 +669,8 @@ def public(state, run, *, visible_followups=()):
                            and current["nodes"][item["node"]]["inherited"] == item["before"]["node"]["inherited"]})
         if item.get("applied_revision") and item["node"] in STAGES:
             candidates[-1]["followup"] = followup(state, item, visible_followups)
+        if item.get("applied_revision") and item["node"] == RECOVERY:
+            candidates[-1]["recovery_usage"] = recovery_usage(state, item, visible_followups)
     targets = [{"id": req["id"], "title": req["title"], "version": req["active"]}
                for req in state["requirements"].values() if req["project"] == project and req["id"] != run["requirement"]
                and req["active"] is not None]

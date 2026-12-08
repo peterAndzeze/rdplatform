@@ -9,14 +9,17 @@ from .domain import PlatformError, activity, entity, now, text
 
 TEMPLATE = "G-03"
 INTEGRATION = "integration_review"
+RECOVERY_HANDOFF = "recovery_handoff"
 DEFAULTS = {
     "requirements_review": "核对已确认的需求版本、验收条件和业务规则来源",
     INTEGRATION: "联调确认接口契约与用例结果",
     "test_deploy_policy": "workflow_default",
+    RECOVERY_HANDOFF: "核对原授权、固定提交及中断回执后接管当前岗位",
 }
 SCHEMA = {
     "requirements_review": {"label": "需求核对", "kind": "text"},
     INTEGRATION: {"label": "联调检查", "kind": "text"},
+    RECOVERY_HANDOFF: {"label": "岗位接管指引", "kind": "text", "approval_only": True},
     "test_deploy_policy": {"label": "测试部署", "kind": "choice", "options": [
         {"value": "workflow_default", "label": "沿用交付默认设置"},
         {"value": "manual", "label": "准备好后手动部署"},
@@ -128,6 +131,8 @@ def publish(state, actor, payload):
     catalog = _catalog(state)
     _expected(catalog, payload)
     identifier = _node(payload)
+    if identifier == RECOVERY_HANDOFF:
+        raise PlatformError("岗位接管指引须从已验证的项目恢复事件提交候选", 409)
     value = _value(payload, identifier)
     original = catalog["versions"][str(catalog["current"])]["nodes"]
     if value != original[identifier]:
@@ -158,11 +163,13 @@ def override(state, actor, payload, *, improvement=None):
     catalog = _catalog(state)
     _expected(catalog, payload)
     identifier = _node(payload)
+    if identifier == RECOVERY_HANDOFF and not improvement:
+        raise PlatformError("岗位接管指引须从已验证的项目恢复事件提交候选", 409)
     binding = _write_binding(catalog, project, payload, require_revision="node" in payload)
     _allow_override(actor, identifier, binding)
     value = _value(payload, identifier)
     version = _referenced(catalog, binding)
-    inherited = catalog["versions"][str(version)]["nodes"][identifier]
+    inherited = catalog["versions"][str(version)]["nodes"].get(identifier, DEFAULTS[identifier])
     binding["overrides"][identifier] = {"value": value, "base_version": version, "base_value": inherited}
     if improvement:
         binding["overrides"][identifier]["improvement"] = improvement
@@ -177,6 +184,8 @@ def resolve(state, actor, payload):
     catalog = _catalog(state)
     _expected(catalog, payload)
     identifier = _node(payload)
+    if identifier == RECOVERY_HANDOFF:
+        raise PlatformError("岗位接管指引须通过模板候选更换或回退", 409)
     binding = _write_binding(catalog, project, payload, require_revision="node" in payload)
     _allow_override(actor, identifier, binding)
     choice = payload.get("choice")
@@ -247,6 +256,13 @@ def handoff_guidance(snapshot, stage, fallback):
     return node["value"] if node.get("improvement") and not node.get("suspended") else fallback
 
 
+def recovery_guidance(snapshot, stage):
+    node = (snapshot or {}).get("nodes", {}).get(RECOVERY_HANDOFF, {})
+    if (node.get("improvement") and not node.get("suspended") and node.get("stage") == stage
+            and snapshot.get("sha256") == snapshot_sha256(snapshot)):
+        return {"text": node["value"], "change": node["improvement"], "template_sha256": snapshot["sha256"], "stage": stage}
+
+
 def freeze(state, project):
     template = view(state, project)
     snapshot = {"id": TEMPLATE, "project": project, "version": template["inherited_version"],
@@ -256,7 +272,8 @@ def freeze(state, project):
                                        "conflict": node["conflict"],
                                        **({"improvement": node["override"]["improvement"]}
                                           if (node["override"] or {}).get("improvement") else {})}
-                          for identifier, node in template["nodes"].items()}}
+                          for identifier, node in template["nodes"].items()
+                          if identifier != RECOVERY_HANDOFF or node["override"]}}
     snapshot["sha256"] = snapshot_sha256(snapshot)
     return snapshot
 

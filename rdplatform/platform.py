@@ -234,7 +234,8 @@ class Platform:
                      "maintenance": membership, "access": access.public(state, actor), "projects": projects,
                      "requirements": requirements, "runs": {}, "auto_promote": state["auto_promote"] if owner else False}
         workspace["native_dispatch"] = {"workers": self.dispatch.workers, "local_model_slots": 1}
-        template_views = {key: access.template_view(projects, templates.view(state, key)) for key in projects}
+        template_views = {key: access.template_view(projects, template_improvements.scoped_view(
+            state, actor, templates.view(state, key))) for key in projects}
         workspace["project_templates"] = template_views
         workspace["template"] = next(iter(template_views.values()), templates.view(seed(actor.workspace), ""))
         workspace["activity"] = state["activity"] if owner else [
@@ -584,8 +585,11 @@ class Platform:
                         flow = run.get("workflow", {})
                         if native_recovery.invalidated(flow):
                             raise PlatformError(workflow.RECOVERY_AUTHORIZATION_CHANGED, 403)
-                        if native_recovery.attention(flow) and set(payload) != {"run"}:
+                        if native_recovery.attention(flow) and (set(payload) - {"run", "guidance_sha256"}
+                                or ("guidance_sha256" in payload and not isinstance(payload["guidance_sha256"], str))):
                             raise PlatformError("接管只能按本轮原授权和固定交付证据重新排队", 409)
+                        if "guidance_sha256" in payload and not native_recovery.attention(flow):
+                            raise PlatformError("当前岗位没有待确认的接管指引", 409)
                         if "publish_pull_requests" in payload:
                             raise PlatformError("远程 PR 授权须在首次启动交付时冻结", 409)
                         if (flow.get("development") or {}).get("remote_pr"):
@@ -620,7 +624,7 @@ class Platform:
                                 skill = precheck_skills.snapshot(state, project, self.development.precheck_manifest)
                         result = workflow.retry(run, state, actor, options, use_precheck_feedback=use_feedback,
                                                 precheck_request=payload.get("precheck_request"), precheck_authority=authority,
-                                                precheck_skill=skill)
+                                                precheck_skill=skill, guidance_sha256=payload.get("guidance_sha256"))
                 elif action == "configure_employees":
                     result = workflow.configure_employees(state, actor)
                 elif action == "deploy_test":
@@ -634,7 +638,8 @@ class Platform:
                     projects = state.get("template_improvements", {}) if action == "publish_template" else [updated["project"]]
                     for project in projects:
                         template_improvements.reconcile(state, project)
-                    result = access.template_view(access.public(state, actor)["effective"], updated)
+                    result = access.template_view(access.public(state, actor)["effective"],
+                                                  template_improvements.scoped_view(state, actor, updated))
                 elif action in {"replay_release_skill", "activate_release_skill", "rollback_release_skill", "set_release_skill_policy"}:
                     handler = {
                         "replay_release_skill": release_skills.replay,
@@ -738,7 +743,9 @@ class Platform:
         run = self.tracked.find(state, payload.get("run"))
         if run.get("workflow", {}).get("development"):
             raise PlatformError("此交付的 Git 候选提交由开发岗自动登记")
-        return self.tracked.record(state, payload)
+        result = self.tracked.record(state, payload)
+        template_improvements.reconcile(state, access.project_for_run(state, run))
+        return result
 
     def _validate_tracked(self, actor, payload):
         with self.store.transaction(write=False) as db:
@@ -972,6 +979,7 @@ class Platform:
         promotions.expire_requests(state, req["project"])
         current.update(status="confirmed", confirmed_at=now())
         req["active"] = version
+        template_improvements.reconcile(state, req["project"])
         activity(state, "需求版本已确认", f"{req['title']} · v{version}", req["id"])
         return current
 
