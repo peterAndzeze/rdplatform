@@ -233,7 +233,7 @@ class Platform:
                      "model_approval_eligible": maintenance.independently_configured(db, actor.workspace, actor.identity)},
                      "maintenance": membership, "access": access.public(state, actor), "projects": projects,
                      "requirements": requirements, "runs": {}, "auto_promote": state["auto_promote"] if owner else False}
-        workspace["native_dispatch"] = {"workers": self.dispatch.workers, "local_model_slots": 1}
+        workspace["native_dispatch"] = self.dispatch.capacity()
         template_views = {key: access.template_view(projects, template_improvements.scoped_view(
             state, actor, templates.view(state, key))) for key in projects}
         workspace["project_templates"] = template_views
@@ -287,6 +287,7 @@ class Platform:
             project = access.project_for_run(state, stored)
             if access.allowed(state, actor, project, repos=access.repositories(stored), environment="test"):
                 visible_followups.setdefault(project, []).append(stored)
+        visible_workflows = []
         for key, stored in state["runs"].items():
             projected = access.visible_run(state, actor, stored)
             if projected is None:
@@ -304,6 +305,7 @@ class Platform:
             if run.get("kind") == "tracked" and run.get("handoffs"):
                 run["handoffs"] = handoff.history(state, run)
             if run.get("workflow"):
+                visible_workflows.append(stored)
                 run["workflow"] = workflow.public(run["workflow"])
             if run.get("kind") == "tracked" and access.allowed(state, actor, project, environment="test"):
                 run["trace"] = delivery_trace.public(state, stored)
@@ -323,6 +325,8 @@ class Platform:
                     source = promotions.current_test_release(state, stored)
                     run["preproduction_source"] = source["id"] if source else None
             workspace["runs"][key] = run
+        if "mode" in workspace["native_dispatch"]:
+            workspace["native_dispatch"]["queue"] = workflow.queue_metrics(visible_workflows)
         for environment, field in (("test", "test_environments"), ("preproduction", "preproduction_environments")):
             workspace[field] = {
                 key: promotions.public_environment(env) if environment == "preproduction" else env

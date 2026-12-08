@@ -138,6 +138,9 @@ def check(state, run, actor, stage, passed, *, integration=None, repositories=()
     if proof.get("suite"):
         suites["integration"] = proof["suite"]
     details = {"stage": stage, "passed": passed, "group": proof.get("group"), "commits": commits, "suites": suites}
+    executor = next((row.get("executor") for row in (run.get("workflow") or {}).get("stages", ()) if row["id"] == stage), None)
+    if executor:
+        details["executor"] = dict(executor)
     git_checks = {"repo:" + row["repo"]: row["passed"] for row in repositories
                   if row.get("input") == "git_archive" and row.get("suite") and type(row.get("passed")) is bool}
     if proof.get("script_sha256"):

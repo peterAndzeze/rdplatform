@@ -489,6 +489,11 @@ function workflowRecoveryNote(recovery) {
         ${guidance.acknowledged_at ? ` · ${esc(time(guidance.acknowledged_at))}` : ""}</p>` : ""}</div>` : ""}`;
 }
 
+function workflowExecutorNote(executor) {
+  if (executor?.transport !== "process" || typeof executor.id !== "string" || !executor.id.trim()) return "";
+  return `<p class="micro">执行客户端 · ${esc(executor.id)}</p>`;
+}
+
 function workflowHandoverButton(run, step) {
   const digest = step?.recovery?.guidance?.template_sha256;
   const payload = digest ? {run: run.key, guidance_sha256: digest} : {run: run.key};
@@ -577,7 +582,7 @@ function workflowCard(run) {
   }
   const stages = (steps) => table(["岗位", "接单员工", "状态", "处理记录"], steps.map((step) => [
     esc(step.role), step.assignee ? `${esc(step.assignee.name)}<small>${esc(time(step.accepted_at))}</small>` : "待接单",
-    badge("flow_" + step.status), esc(step.detail ?? step.title) + workflowRecoveryNote(step.recovery),
+    badge("flow_" + step.status), esc(step.detail ?? step.title) + workflowExecutorNote(step.executor) + workflowRecoveryNote(step.recovery),
   ]));
   const history = [...workflow.history].reverse().map((round) => {
     const development = round.stages.find((step) => step.id === "development");
@@ -1115,8 +1120,15 @@ async function loadKnowledge(filters = knowledgeFilters) {
 }
 
 function employeeDispatch(deliveries) {
-  const {workers, local_model_slots: modelSlots} = data.native_dispatch ?? {};
+  const {workers, local_model_slots: modelSlots, mode, clients, queue} = data.native_dispatch ?? {};
   if (![workers, modelSlots].every((number) => Number.isSafeInteger(number) && number > 0)) return "";
+  const clientStatus = mode === "process" && Number.isSafeInteger(clients?.online) && Number.isSafeInteger(clients?.configured)
+    && clients.configured > 0 && clients.online >= 0 && clients.online <= clients.configured
+    ? `<p>本机执行客户端 <strong>${clients.online}</strong> / ${clients.configured} 在线${clients.online < clients.configured ? " · 有客户端离线" : ""}</p>` : "";
+  const queueStatus = Number.isSafeInteger(queue?.waiting) && Number.isSafeInteger(queue?.delayed)
+    && Number.isSafeInteger(queue?.delay_seconds) && queue.delayed >= 0 && queue.waiting >= queue.delayed && queue.delay_seconds > 0
+    ? `<p>等待派发 <strong>${queue.waiting}</strong> 项${queue.delayed
+      ? ` · 滞留 <strong>${queue.delayed}</strong> 项（至少 ${queue.delay_seconds} 秒）` : ""}</p>` : "";
   const rows = deliveries.flatMap((run) => {
     const step = run.workflow.stages.find((stage) => stage.status !== "completed");
     const recoveryBlocked = run.workflow.status === "blocked" && recoveryBlocksOrdinaryRetry(step);
@@ -1124,9 +1136,10 @@ function employeeDispatch(deliveries) {
     const title = data.requirements[run.requirement]?.title ?? run.requirement;
     const status = step.status === "queued" ? "等待派发" : badge("flow_" + step.status);
     return [[`<a href="#delivery/${encodeURIComponent(run.key)}">${esc(title)}</a> · v${esc(run.version)}`,
-      esc(step.role), status + workflowRecoveryNote(step.recovery) + workflowHandoverButton(run, step)]];
+      esc(step.role), status + workflowExecutorNote(step.executor) + workflowRecoveryNote(step.recovery) + workflowHandoverButton(run, step)]];
   });
   return card("岗位派发", `<div class="stack"><p>岗位并发上限 <strong>${workers}</strong> · 本机 Qwen 每实例开发任务上限 <strong>${modelSlots}</strong></p>
+    ${clientStatus}${queueStatus}
     ${rows.length ? table(["需求版本", "当前岗位", "状态"], rows) : empty("当前可见范围内暂无进行中或需要处理的岗位交付。")}</div>`);
 }
 

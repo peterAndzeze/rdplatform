@@ -4,6 +4,7 @@ import logging
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime
 from subprocess import SubprocessError
 from threading import Event, Lock, Thread
 from time import time
@@ -15,6 +16,7 @@ from . import (
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
 from .development import model_descriptor
+from .dispatch_clients import ClientInterrupted
 from .domain import Actor, DEFAULT_EMPLOYEES, PlatformError, activity, now
 from .models import is_local
 
@@ -23,6 +25,8 @@ LEASE_SECONDS = 15
 LOCK_RECHECK_SECONDS = 1
 RECOVERY_AUTHORIZATION_CHANGED = "固定候选的原授权已变化，岗位恢复已停止，请重新授权新交付"
 MAX_DISPATCH_WORKERS = 4
+QUEUED_WARNING_SECONDS = 30
+QUEUE_WATCH_SECONDS = 5
 CI_RECHECK_SECONDS = 5
 CI_FAILURE_RECHECK_SECONDS = 30
 STAGES = (
@@ -31,6 +35,34 @@ STAGES = (
     ("review", "研发", "核对已登记提交的仓库和变更范围"),
     ("test", "测试", "从固定提交的独立快照运行仓库预设测试"),
 )
+
+
+def queue_metrics(runs):
+    clock = time()
+    waiting = delayed = 0
+    for run in runs:
+        flow = run["workflow"]
+        if flow["status"] != "active":
+            continue
+        pending = next(((i, step) for i, step in enumerate(flow["stages"]) if step["status"] != "completed"), None)
+        if pending is None:
+            continue
+        index, step = pending
+        lease = step.get("lease") or {}
+        if lease.get("until", 0) > clock:
+            continue
+        recovery = step.get("recovery") or {}
+        if step["status"] not in {"queued", "waiting_retry", "waiting_executor"} and recovery.get("state") != "recovering":
+            continue
+        previous = flow["stages"][index - 1].get("completed_at") if index else None
+        since = step.get("queued_at") or recovery.get("at") or previous or flow.get("started_at")
+        waiting += 1
+        if isinstance(since, str):
+            try:
+                delayed += clock - datetime.fromisoformat(since).timestamp() >= QUEUED_WARNING_SECONDS
+            except (ValueError, OverflowError, OSError):
+                pass
+    return {"waiting": waiting, "delayed": delayed, "delay_seconds": QUEUED_WARNING_SECONDS}
 
 
 def configure_employees(state, actor):
@@ -133,7 +165,7 @@ def retry(run, state, actor, development=None, *, checkpoint=None, use_precheck_
     step.pop("completed_at", None)
     step.pop("model_checkpoint", None)
     step.pop("resume_model_checkpoint", None)
-    step.update(status="waiting_retry", detail="已请求岗位重试")
+    step.update(status="waiting_retry", detail="已请求岗位重试", queued_at=now())
     workflow["status"] = "active"
     activity(state, "岗位重试已排队", f"{run['id']} · {step['role']}", run["key"], actor=actor)
     operation = "switch_model" if checkpoint else "retry_workflow"
@@ -350,6 +382,18 @@ class Dispatcher:
         self.workers = self._worker_count(workers)
         self._claim_lock = Lock()
         self._running = {}
+        self.clients = ()
+
+    def capacity(self):
+        result = {"workers": self.workers, "local_model_slots": 1}
+        if self.clients:
+            result.update(mode="process", clients={"configured": len(self.clients),
+                                                    "online": sum(client.online for client in self.clients)})
+        return result
+
+    def close_clients(self):
+        for client in self.clients:
+            client.close()
 
     @staticmethod
     def _worker_count(workers):
@@ -368,7 +412,7 @@ class Dispatcher:
         # External sends and Git publication hold the SQLite write transaction during authorization.
         return bool(configuration.get("remote_pr") or configuration["model"].get("provider") == "chat")
 
-    def advance(self, *, running=(), busy_runtimes=()):
+    def advance(self, *, running=(), busy_runtimes=(), executor=None):
         """Persist a state change before handing off execution to a worker."""
         with self.store.transaction() as db:
             for workspace in self.store.workspaces(db):
@@ -379,6 +423,12 @@ class Dispatcher:
                         continue
                     changed, job = self._advance_run(db, state, run, busy_runtimes, bool(running))
                     if changed:
+                        if job is not None:
+                            step = self._job_step(run, job)
+                            if executor:
+                                step["executor"] = executor
+                            else:
+                                step.pop("executor", None)
                         self.store.save(db, workspace, state)
                         return changed, job
         return False, None
@@ -560,6 +610,7 @@ class Dispatcher:
             flow.setdefault("remote_employee", {"id": employee, "generation": generation, "kind": "employee"})
         step.pop("retry_at", None)
         step.pop("lock_retry_at", None)
+        step.pop("queued_at", None)
         step.update(status=running, detail=detail, lease=lease)
         snapshot = {"key": run["key"], "tasks": deepcopy(run["tasks"])}
         if (flow.get("development") or {}).get("remote_pr"):
@@ -1115,13 +1166,14 @@ class Dispatcher:
                 outcome["error"] = str(error)
         return outcome
 
-    def tick(self):
+    def tick(self, *, client=None):
+        executor = {"id": client.identifier, "transport": "process"} if client is not None else None
         with self._claim_lock:
             # Keep a run reserved until its file lock closes, including after its lease is completed.
             if any(exclusive for _, exclusive in self._running.values()):
                 return False
             busy = {runtime for runtime, _ in self._running.values() if runtime is not None}
-            changed, job = self.advance(running=self._running, busy_runtimes=busy)
+            changed, job = self.advance(running=self._running, busy_runtimes=busy, executor=executor)
             if job is None:
                 return changed
             key = job.workspace, job.run
@@ -1129,7 +1181,15 @@ class Dispatcher:
             runtime = self._runtime_key(configuration) if configuration and not job.snapshot.get("publication") else None
             self._running[key] = runtime, bool(configuration and self._exclusive_development(configuration))
         try:
-            self._run_job(job)
+            if client is None:
+                self._run_job(job)
+            else:
+                client.run(job)
+        except ClientInterrupted:
+            if client is None:
+                raise
+            LOGGER.warning("本机执行客户端中断 · %s", client.identifier)
+            self._record_interruption(job)
         finally:
             with self._claim_lock:
                 del self._running[key]
@@ -1171,19 +1231,50 @@ class Dispatcher:
 
     def serve(self, stopped, *, workers=None):
         count = self.workers if workers is None else self._worker_count(workers)
-        additional = [Thread(target=self._serve_worker, args=(stopped,), daemon=True,
-                             name=f"native-dispatch-{index}") for index in range(2, count + 1)]
+        clients = self.clients or (None,) * count
+        additional = [Thread(target=self._serve_worker, args=(stopped, client), daemon=True,
+                             name=f"native-dispatch-{index}") for index, client in enumerate(clients[1:], 2)]
+        if self.clients:
+            additional.append(Thread(target=self._watch_queue, args=(stopped,), daemon=True, name="native-queue-watch"))
         for worker in additional:
             worker.start()
-        self._serve_worker(stopped)
+        self._serve_worker(stopped, clients[0])
         for worker in additional:
             worker.join()
 
-    def _serve_worker(self, stopped):
+    def _serve_worker(self, stopped, client):
+        startup_failed = False
         while not stopped.is_set():
             try:
-                worked = self.tick()
+                if client is not None and not client.online:
+                    client.start()
+                    if startup_failed:
+                        LOGGER.info("本机执行客户端已恢复 · %s", client.identifier)
+                    startup_failed = False
+                worked = not stopped.is_set() and self.tick(client=client)
+            except ClientInterrupted:
+                if not startup_failed and not stopped.is_set():
+                    LOGGER.warning("本机执行客户端未就绪 · %s", client.identifier)
+                startup_failed = True
+                stopped.wait(1)
+                continue
             except Exception:
                 LOGGER.exception("后台岗位派发失败")
                 worked = False
             stopped.wait(0.05 if worked else 0.4)
+
+    def _watch_queue(self, stopped):
+        delayed_before = False
+        while not stopped.wait(QUEUE_WATCH_SECONDS):
+            try:
+                with self.store.transaction(write=False) as db:
+                    runs = [run for workspace in self.store.workspaces(db)
+                            for run in self.store.load(db, workspace)["runs"].values() if run.get("workflow")]
+                delayed = queue_metrics(runs)["delayed"]
+                if delayed and not delayed_before:
+                    LOGGER.warning("本机原生岗位有 %s 项等待执行超过 %s 秒", delayed, QUEUED_WARNING_SECONDS)
+                if delayed_before and not delayed:
+                    LOGGER.info("本机原生岗位等待执行队列已恢复")
+                delayed_before = bool(delayed)
+            except Exception:
+                LOGGER.exception("本机岗位队列巡检失败")

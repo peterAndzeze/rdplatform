@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import secrets
+import sys
 import threading
 import time
 from http.cookies import CookieError, SimpleCookie
@@ -11,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
-from . import conversation_events, improvement_events, knowledge, maintenance, workflow
+from . import conversation_events, dispatch_clients, improvement_events, knowledge, maintenance, workflow
 from .domain import Actor, PlatformError
 from .git_workspace import segment
 from .platform import Platform
@@ -294,11 +295,18 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=Path(".data"))
     parser.add_argument("--dispatch-workers", type=int, choices=range(1, workflow.MAX_DISPATCH_WORKERS + 1), default=2,
                         help="原生岗位执行槽数量，默认 2")
+    parser.add_argument("--dispatch-mode", choices=("thread", "process"),
+                        default=os.environ.get("AI_RD_DISPATCH_MODE", "thread"), help="原生岗位执行方式")
+    parser.add_argument("--dispatch-executor", help=argparse.SUPPRESS)
     parser.add_argument("--no-demo-login", action="store_true")
     parser.add_argument("--scenario", action="store_true", help="运行门店订单验收案例并退出")
     parser.add_argument("--precheck-evaluation", action="store_true", help="安装本机单仓预检对照协议")
     parser.add_argument("--precheck-contract-guard", action="store_true", help="在本机预检对照中安装回执边界候选")
     args = parser.parse_args()
+    if args.dispatch_mode not in {"thread", "process"} or args.dispatch_executor and args.dispatch_mode != "process":
+        parser.error("岗位执行模式无效")
+    if args.dispatch_executor and not dispatch_clients.managed_child(args.dispatch_executor):
+        parser.error("执行客户端须由本机平台进程启动")
     if args.precheck_contract_guard and not args.precheck_evaluation:
         parser.error("--precheck-contract-guard 需要 --precheck-evaluation")
     if args.precheck_evaluation:
@@ -312,6 +320,8 @@ def main():
         platform = Platform(args.data_dir, precheck_strategies=strategies, dispatch_workers=args.dispatch_workers)
     else:
         platform = Platform(args.data_dir, dispatch_workers=args.dispatch_workers)
+    if args.dispatch_executor:
+        raise SystemExit(dispatch_clients.serve_child(platform.dispatch, args.dispatch_executor))
     if args.scenario:
         data = platform.start_scenario(DEMO)
         run, skill = data["runs"]["req-042-v2"], data["evolution"]
@@ -325,6 +335,11 @@ def main():
     token = secrets.token_urlsafe(36) if not args.no_demo_login and not actors else None
     if token:
         actors[token] = DEMO
+    if args.dispatch_mode == "process":
+        command = [sys.executable, *sys.orig_argv[1:]]
+        names = [f"local-worker-{index}" for index in range(1, args.dispatch_workers + 1)]
+        platform.dispatch.clients = tuple(dispatch_clients.Client(name, [*command, "--dispatch-executor", name])
+                                          for name in names)
     with build_server(platform, args.port, actors, token) as server:
         stopped = threading.Event()
         worker = threading.Thread(target=platform.dispatch.serve, args=(stopped,), daemon=True)
@@ -348,6 +363,7 @@ def main():
             pass
         finally:
             stopped.set()
+            platform.dispatch.close_clients()
             worker.join(timeout=1)
             deployment_worker.join(timeout=1)
             preproduction_worker.join(timeout=1)
