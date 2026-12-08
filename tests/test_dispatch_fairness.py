@@ -5,7 +5,7 @@ from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from rdplatform import access, maintenance
+from rdplatform import access, dispatch_maintenance, maintenance
 from rdplatform.domain import Actor
 from rdplatform.git_workspace import GitWorkspace
 from rdplatform.platform import Platform
@@ -165,9 +165,20 @@ class DispatchFairnessTests(unittest.TestCase):
             for actor in (self.second, self.unscoped):
                 with self.subTest(viewer=actor.identity):
                     self.assertEqual(self.platform.view(actor)["native_dispatch"].get("client_slots"), normal)
+            with self.platform.store.transaction() as db:
+                dispatch_maintenance.configure(db, 2)
+                dispatch_maintenance._change(db, busy.identifier, True)
+            paused = [{"id": busy.identifier, "status": "paused"}, normal[1]]
+            draining = [{**working[0], "status": "draining"}, normal[1]]
+            for actor in (self.first, self.viewer):
+                self.assertEqual(self.platform.view(actor)["native_dispatch"]["client_slots"], draining)
+            for actor in (self.second, self.unscoped):
+                self.assertEqual(self.platform.view(actor)["native_dispatch"]["client_slots"], paused)
+            self.assertEqual(self.platform.view(self.first)["native_dispatch"]["maintenance"],
+                             {"accepting": 0, "paused": 1})
             self.action(self.first, "revoke_access_grant", project=project, kind="employee",
                         subject=self.employees[self.first.workspace]["测试"])
-            self.assertEqual(self.platform.view(self.first)["native_dispatch"].get("client_slots"), normal)
+            self.assertEqual(self.platform.view(self.first)["native_dispatch"].get("client_slots"), paused)
         finally:
             release.set()
             thread.join(5)

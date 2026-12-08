@@ -12,7 +12,8 @@ from time import time
 from uuid import uuid4
 
 from . import (
-    access, delivery_trace, handoff, improvement_events, model_approvals, native_recovery, precheck_diagnostics, precheck_skills,
+    access, delivery_trace, dispatch_maintenance, handoff, improvement_events, model_approvals, native_recovery,
+    precheck_diagnostics, precheck_skills,
     recovery_improvements, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
@@ -391,11 +392,16 @@ class Dispatcher:
         self._client_assignments = {}
         self.clients = ()
 
-    def capacity(self):
+    def capacity(self, *, paused=()):
         result = {"workers": self.workers, "local_model_slots": 1}
         if self.clients:
             result.update(mode="process", clients={"configured": len(self.clients),
                                                     "online": sum(client.online for client in self.clients)})
+            paused_count = sum(getattr(client, "identifier", None) in paused for client in self.clients)
+            if paused_count:
+                result["maintenance"] = {"paused": paused_count,
+                                         "accepting": sum(client.online and getattr(client, "identifier", None) not in paused
+                                                          for client in self.clients)}
             watchdogs = [values for client in self.clients if (values := getattr(client, "watchdog", None))]
             if watchdogs:
                 result["watchdog"] = {"idle_seconds": min(row["idle_seconds"] for row in watchdogs),
@@ -409,7 +415,7 @@ class Dispatcher:
         for client in self.clients:
             client.close()
 
-    def visible_dispatch(self, state, runs):
+    def visible_dispatch(self, state, runs, *, paused=()):
         """Project process state without disclosing work in inaccessible scopes."""
         visible = {run["key"]: run for run in runs}
         assignments = self._client_assignments
@@ -417,11 +423,12 @@ class Dispatcher:
         for client in self.clients:
             if not (identifier := getattr(client, "identifier", None)):
                 continue
-            row = {"id": identifier, "status": "online" if client.online else "offline"}
+            maintenance = identifier in paused
+            row = {"id": identifier, "status": "paused" if maintenance else "online" if client.online else "offline"}
             job = assignments.get(identifier)
-            if (row["status"] == "online" and job and job.workspace == state["workspace"]
+            if (client.online and job and job.workspace == state["workspace"]
                     and job.run in visible and self._leased_run(state, job)):
-                row.update(status="working", run=job.run, stage=job.stage)
+                row.update(status="draining" if maintenance else "working", run=job.run, stage=job.stage)
             slots.append(row)
         result = {"client_slots": slots} if slots else {}
         if held := self._draining:
@@ -452,6 +459,8 @@ class Dispatcher:
     def advance(self, *, running=(), busy_runtimes=(), executor=None):
         """Persist a state change before handing off execution to a worker."""
         with self.store.transaction() as db:
+            if executor and dispatch_maintenance.paused(db, executor["id"]):
+                return False, None
             reserved = self._draining
             for state, run in self._dispatch_order(db, reserved):
                 workspace = state["workspace"]
@@ -1395,6 +1404,11 @@ class Dispatcher:
         while not stopped.is_set():
             try:
                 if client is not None and not client.online:
+                    with self.store.transaction(write=False) as db:
+                        maintenance = dispatch_maintenance.paused(db, client.identifier)
+                    if maintenance:
+                        stopped.wait(0.4)
+                        continue
                     client.start()
                     if startup_failed:
                         LOGGER.info("本机执行客户端已恢复 · %s", client.identifier)

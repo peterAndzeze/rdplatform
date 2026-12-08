@@ -2,12 +2,15 @@ import json
 import sqlite3
 from contextlib import contextmanager
 
+from . import dispatch_maintenance
+
 
 class Store:
     def __init__(self, path):
         self.path = path
         with self.transaction() as db:
             db.execute("CREATE TABLE IF NOT EXISTS workspace (id TEXT PRIMARY KEY, state TEXT NOT NULL)")
+            dispatch_maintenance.initialize(db)
 
     @contextmanager
     def transaction(self, write=True):

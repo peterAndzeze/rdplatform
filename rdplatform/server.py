@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
-from . import conversation_events, dispatch_clients, improvement_events, knowledge, maintenance, workflow
+from . import conversation_events, dispatch_clients, dispatch_maintenance, improvement_events, knowledge, maintenance, supervisor_lock, workflow
 from .domain import Actor, PlatformError
 from .git_workspace import segment
 from .platform import Platform
@@ -311,6 +311,18 @@ def main():
         parser.error("执行客户端须由本机平台进程启动")
     if args.precheck_contract_guard and not args.precheck_evaluation:
         parser.error("--precheck-contract-guard 需要 --precheck-evaluation")
+    if args.dispatch_executor:
+        _run(args)
+        return
+    try:
+        with supervisor_lock.claim(args.data_dir) as directory:
+            args.data_dir = directory
+            _run(args)
+    except supervisor_lock.SupervisorUnavailable as error:
+        parser.error(str(error))
+
+
+def _run(args):
     if args.precheck_evaluation:
         from . import precheck_profiles
 
@@ -338,11 +350,13 @@ def main():
     if token:
         actors[token] = DEMO
     if args.dispatch_mode == "process":
-        command = [sys.executable, *sys.orig_argv[1:]]
+        command = [sys.executable, *sys.orig_argv[1:], "--data-dir", str(args.data_dir)]
         names = [f"local-worker-{index}" for index in range(1, args.dispatch_workers + 1)]
         platform.dispatch.clients = tuple(dispatch_clients.Client(name, [*command, "--dispatch-executor", name])
                                           for name in names)
     with build_server(platform, args.port, actors, token) as server:
+        with platform.store.transaction() as db:
+            dispatch_maintenance.configure(db, args.dispatch_workers if args.dispatch_mode == "process" else None)
         stopped = threading.Event()
         worker = threading.Thread(target=platform.dispatch.serve, args=(stopped,), daemon=True)
         deployment_worker = threading.Thread(target=platform.test_deployments.serve, args=(stopped,), daemon=True)

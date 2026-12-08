@@ -18,7 +18,7 @@ from .domain import (
     Actor, CASE_SOURCE, CASE_V2, PlatformError, activity, entity, now, project, revision, seed, text,
 )
 from .git_workspace import GitWorkspace, segment
-from . import access, deployments, development, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
+from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import native_recovery, recovery_improvements, requirement_design, requirement_intake
 from . import workbench
@@ -234,7 +234,8 @@ class Platform:
                      "model_approval_eligible": maintenance.independently_configured(db, actor.workspace, actor.identity)},
                      "maintenance": membership, "access": access.public(state, actor), "projects": projects,
                      "requirements": requirements, "runs": {}, "auto_promote": state["auto_promote"] if owner else False}
-        workspace["native_dispatch"] = self.dispatch.capacity()
+        paused_clients = dispatch_maintenance.paused_clients(db) if self.dispatch.clients else ()
+        workspace["native_dispatch"] = self.dispatch.capacity(paused=paused_clients)
         template_views = {key: access.template_view(projects, template_improvements.scoped_view(
             state, actor, templates.view(state, key))) for key in projects}
         workspace["project_templates"] = template_views
@@ -328,7 +329,7 @@ class Platform:
             workspace["runs"][key] = run
         if "mode" in workspace["native_dispatch"]:
             workspace["native_dispatch"]["queue"] = workflow.queue_metrics(visible_workflows)
-            workspace["native_dispatch"].update(self.dispatch.visible_dispatch(state, visible_workflows))
+            workspace["native_dispatch"].update(self.dispatch.visible_dispatch(state, visible_workflows, paused=paused_clients))
         for environment, field in (("test", "test_environments"), ("preproduction", "preproduction_environments")):
             workspace[field] = {
                 key: self.preproduction.workspace_environment(db, state, key, env)
