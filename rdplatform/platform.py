@@ -19,7 +19,7 @@ from .domain import (
 )
 from .git_workspace import GitWorkspace, segment
 from . import access, deployments, development, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
-from . import model_approvals, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
+from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import native_recovery, recovery_improvements, requirement_design, requirement_intake
 from . import workbench
 from .coordination import repository_order
@@ -174,7 +174,7 @@ def document_source(payload):
 
 
 class Platform:
-    def __init__(self, data_dir, tracked_repos=None, development_proposal=development.propose,
+    def __init__(self, data_dir, tracked_repos=None, development_proposal=model_handoff_context.propose,
                  integration_bindings=None, *, precheck_proposal=None, precheck_strategies=None, dispatch_workers=1):
         base = Path(data_dir).resolve()
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
