@@ -25,6 +25,7 @@ FAILURE_CONCLUSIONS = {"failure", "timed_out", "action_required"}
 PENDING_STATES = {"queued", "in_progress", "requested", "waiting", "pending"}
 TRANSIENT_CI_HTTP_STATUS = {408, 500, 502, 503, 504}
 MAX_API_RESPONSE_BYTES = 1_048_576
+MAX_CI_BACKFILL_ATTEMPTS = 3
 
 
 class CIPending(PlatformError):
@@ -165,6 +166,12 @@ def _read_ref(binding, ref, *, write=False):
 
 def _matches_repo(row, expected):
     return isinstance(row, dict) and str(row.get("full_name", "")).casefold() == expected.casefold()
+
+
+def _scoped_ci_run(config, target, row):
+    return (row.get("head_sha") == target["commit"] and row.get("head_branch") == target["branch"]
+            and row.get("event") == "push" and _matches_repo(row.get("repository"), config.repository)
+            and _matches_repo(row.get("head_repository"), config.repository))
 
 
 def _verified_pull(config, pull, target):
@@ -376,10 +383,7 @@ def _latest_ci(config, target, workflow, known, *, ci_read):
         raise PlatformError("远程 CI 回执格式不合法", 409)
     if page.get("total_count", len(runs)) > len(runs):
         raise PlatformError("远程 CI 匹配记录过多，无法确定最近一次尝试", 409)
-    scoped = [row for row in runs if row.get("head_sha") == target["commit"]
-              and row.get("head_branch") == target["branch"] and row.get("event") == "push"
-              and _matches_repo(row.get("repository"), config.repository)
-              and _matches_repo(row.get("head_repository"), config.repository)]
+    scoped = [row for row in runs if _scoped_ci_run(config, target, row)]
     if any(type(row.get("workflow_id")) is not int or row["workflow_id"] <= 0 for row in scoped):
         raise PlatformError("远程 CI 回执格式不合法", 409)
     matching = [row for row in scoped if row["workflow_id"] == workflow]
@@ -403,6 +407,31 @@ def _latest_ci(config, target, workflow, known, *, ci_read):
         raise PlatformError(f"固定候选提交的远程 CI 未通过 · {config.repository} · {workflow}", 409)
     return {**{key: recent[key] for key in ("id", "workflow_id", "run_attempt", "head_sha", "head_branch")},
             "status": status, "conclusion": conclusion}
+
+
+def _backfill_ci(config, target, latest, known, current):
+    archived = known.get("archived_attempts", ()) if known and known["id"] == latest["id"] else ()
+    latest_attempt = latest["run_attempt"]
+    start = max(1, latest_attempt - MAX_CI_BACKFILL_ATTEMPTS)
+    run_id, workflow = latest["id"], latest["workflow_id"]
+    for attempt in range(start, latest_attempt):
+        if attempt in archived:
+            continue
+        current()
+        try:
+            row = _request(config, f"/actions/runs/{run_id}/attempts/{attempt}", ci_read=True)
+        except PlatformError:
+            # Historical read errors must not override the current CI decision.
+            continue
+        if not isinstance(row, dict) or not _scoped_ci_run(config, target, row):
+            continue
+        identity = {"id": run_id, "workflow_id": workflow, "run_attempt": attempt}
+        if any(type(row.get(key)) is not int or row[key] != value for key, value in identity.items()):
+            continue
+        conclusion = row.get("conclusion")
+        if row.get("status") == "completed" and isinstance(conclusion, str) and conclusion in FAILURE_CONCLUSIONS | {"success"}:
+            yield {**identity, "head_sha": row["head_sha"], "head_branch": row["head_branch"],
+                   "status": "completed", "conclusion": conclusion}
 
 
 def ci_order(receipt):
@@ -430,10 +459,13 @@ def verify_ci(config, target, current, *, observations=None, known=None):
         raise PlatformError("远程 PR 编号不一致", 409)
     result = []
     pending = None
+    known = known or {}
     for workflow in config.workflows:
         current()
+        # The subprocess protocol transfers workflow IDs as JSON object keys.
+        previous = known.get(workflow, known.get(str(workflow)))
         try:
-            receipt = _latest_ci(config, target, workflow, (known or {}).get(workflow), ci_read=ci_read)
+            receipt = _latest_ci(config, target, workflow, previous, ci_read=ci_read)
         except CIPending as error:
             if observations is None:
                 raise
@@ -441,6 +473,8 @@ def verify_ci(config, target, current, *, observations=None, known=None):
                 pending = error
             continue
         if observations is not None:
+            observations.extend({**target, "receipt": historical, "backfill": True}
+                                for historical in _backfill_ci(config, target, receipt, previous, current))
             observations.append({**target, "receipt": receipt})
         if receipt["status"] != "completed":
             pending = pending or CIPending(f"远程 CI 正在运行 · {config.repository} · {workflow}", 409)

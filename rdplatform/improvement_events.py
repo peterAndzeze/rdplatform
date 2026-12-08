@@ -997,12 +997,22 @@ def known_ci(state, run):
     if not group:
         return {}
     known = _recorded_ci(run, group)
-    for receipt in (_board(state, run) or {}).get("ci_api_latest", {}).values():
+    board = _board(state, run) or {}
+    for receipt in board.get("ci_api_latest", {}).values():
         if receipt["group"] == group["id"]:
             checks = known.setdefault(receipt["repo"], {})
             prior = checks.get(receipt["workflow_id"])
             if not prior or remote_pr.ci_order(receipt) >= remote_pr.ci_order(prior):
                 checks[receipt["workflow_id"]] = receipt
+    archived = {}
+    for attempt in board.get("ci_attempts", {}).values():
+        if attempt["group"] == group["id"]:
+            stream = attempt["repo"], attempt["workflow_id"], attempt["id"]
+            archived.setdefault(stream, []).append(attempt["run_attempt"])
+    for repo, checks in known.items():
+        for workflow, receipt in checks.items():
+            if attempts := archived.get((repo, workflow, receipt["id"])):
+                checks[workflow] = {**receipt, "archived_attempts": attempts}
     return known
 
 
@@ -1012,7 +1022,7 @@ def note_remote_ci(state, run, observations):
     delivery = run["remote_delivery"]
     for observation in observations:
         receipt = observation["receipt"]
-        target = {key: value for key, value in observation.items() if key != "receipt"}
+        target = {key: value for key, value in observation.items() if key not in ("receipt", "backfill")}
         policy = run["workflow"]["development"]["remote_pr"].get(target["repo"], {})
         if (target not in delivery["repositories"] or receipt["workflow_id"] not in policy.get("workflows", ())
                 or (receipt["head_sha"], receipt["head_branch"]) != (target["commit"], target["branch"])):
@@ -1021,6 +1031,10 @@ def note_remote_ci(state, run, observations):
                     "head": receipt["head_sha"], "branch": receipt["head_branch"],
                     **{field: receipt[field] for field in ("id", "workflow_id", "run_attempt", "status", "conclusion")}}
         board = _board(state, run, create=True)
+        if observation.get("backfill"):
+            if evidence["status"] == "completed":
+                _archive_ci_attempt(board, evidence)
+            continue
         latest = board.setdefault("ci_api_latest", {})
         stream = _id(evidence["repo"], evidence["group"], evidence["workflow_id"])
         previous = latest.get(stream)
