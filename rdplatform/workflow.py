@@ -10,7 +10,7 @@ from time import time
 from uuid import uuid4
 
 from . import (
-    access, delivery_trace, handoff, improvement_events, model_approvals, precheck_diagnostics, precheck_skills, remote_pr,
+    access, delivery_trace, handoff, improvement_events, model_approvals, native_recovery, precheck_diagnostics, precheck_skills, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
 from .development import model_descriptor
@@ -19,6 +19,8 @@ from .models import is_local
 
 LOGGER = logging.getLogger(__name__)
 LEASE_SECONDS = 15
+LOCK_RECHECK_SECONDS = 1
+RECOVERY_AUTHORIZATION_CHANGED = "固定候选的原授权已变化，岗位恢复已停止，请重新授权新交付"
 MAX_DISPATCH_WORKERS = 4
 CI_RECHECK_SECONDS = 5
 CI_FAILURE_RECHECK_SECONDS = 30
@@ -71,6 +73,7 @@ def start(run, state, actor, development=None, *, test_deploy=False, template=No
 def _precheck_retry_available(flow, step):
     development = flow.get("development") or {}
     return (flow["status"] == "blocked" and step["id"] == "development" and step["status"] == "failed"
+            and step.get("recovery", {}).get("state") != "attention"
             and not (step.get("publication") or flow.get("repairs") or development.get("repositories")
                      or development.get("remote_pr"))
             and development.get("model", {}).get("transport") == "managed-qwen" and bool(step.get("precheck_failure")))
@@ -84,6 +87,16 @@ def retry(run, state, actor, development=None, *, checkpoint=None, use_precheck_
     step = next(stage for stage in workflow["stages"] if stage["status"] == "failed")
     if type(use_precheck_feedback) is not bool:
         raise PlatformError("预检回执重试选项无效", 400)
+    if native_recovery.invalidated(workflow):
+        raise PlatformError(RECOVERY_AUTHORIZATION_CHANGED, 403)
+    if native_recovery.attention(workflow):
+        if actor.role != "owner":
+            raise PlatformError("仅负责人可接管中断的岗位", 403)
+        if development or checkpoint or use_precheck_feedback or precheck_request:
+            raise PlatformError("接管须沿用本轮原授权和固定交付证据", 409)
+        _retry_repair(workflow, step, development)
+        native_recovery.manual(state, run, step, actor)
+        return public(workflow)
     if use_precheck_feedback:
         if development or checkpoint or not precheck_authority or not _precheck_retry_available(workflow, step):
             raise PlatformError("预检回执重试须沿用当前单仓的本机 Qwen、固定基线和文件授权", 409)
@@ -98,13 +111,7 @@ def retry(run, state, actor, development=None, *, checkpoint=None, use_precheck_
             step["resume_precheck"]["skill"] = deepcopy(precheck_skill)
     else:
         step.pop("resume_precheck", None)
-    if repairs := workflow.get("repairs"):
-        repair = repairs[-1]
-        if development or not repair.get("retryable"):
-            raise PlatformError("联调修复必须沿用仍有效的模型和文件授权", 403)
-        repair.update(status="queued" if step["id"] == "development" else "rechecking", retryable=False)
-        repair.pop("error", None)
-        repair.pop("completed_at", None)
+    _retry_repair(workflow, step, development)
     if step["id"] == "test":
         _reset_validation(run)
     else:
@@ -134,11 +141,22 @@ def retry(run, state, actor, development=None, *, checkpoint=None, use_precheck_
     return public(workflow)
 
 
+def _retry_repair(workflow, step, development):
+    if repairs := workflow.get("repairs"):
+        repair = repairs[-1]
+        if development or not repair.get("retryable"):
+            raise PlatformError("联调修复必须沿用仍有效的模型和文件授权", 403)
+        repair.update(status="queued" if step["id"] == "development" else "rechecking", retryable=False)
+        repair.pop("error", None)
+        repair.pop("completed_at", None)
+
+
 def switch_model(db, state, run, actor, payload, development):
     flow = run.get("workflow") or {}
     step = next((row for row in flow.get("stages", ()) if row["id"] == "development"), {})
     checkpoint = step.get("model_checkpoint")
-    if (flow.get("status") != "blocked" or step.get("status") != "failed" or step.get("publication")
+    if (flow.get("status") != "blocked" or native_recovery.attention(flow) or native_recovery.invalidated(flow)
+            or step.get("status") != "failed" or step.get("publication")
             or not checkpoint or checkpoint["id"] != payload.get("checkpoint") or flow.get("repairs")):
         raise PlatformError("该模型检查点不可继续，请刷新交付记录", 409)
     if payload.keys() - {"run", "checkpoint", "development_model"}:
@@ -183,7 +201,7 @@ def public(workflow):
         public_stages = []
         for step in stages:
             row = {key: value for key, value in step.items()
-                   if key not in {"lease", "publication", "model_checkpoint", "resume_model_checkpoint",
+                   if key not in {"lease", "lock_retry_at", "publication", "model_checkpoint", "resume_model_checkpoint",
                                   "precheck_failure", "resume_precheck", "precheck_recovery"}}
             if _precheck_retry_available(workflow, step):
                 row["precheck_retry_available"] = True
@@ -214,13 +232,16 @@ def archive(run):
             if step["status"] != "completed":
                 step.pop("lease", None)
                 step["status"] = "superseded"
+                native_recovery.mark(step, "stopped")
 
 
 def _new_round(workflow):
     stages = workflow["stages"]
     for step in stages:
-        if step.pop("lease", None):
+        if (step.pop("lease", None) or (workflow["status"] == "active"
+                and step.get("recovery", {}).get("state") in {"recovering", "manual"})):
             step["status"] = "superseded"
+            native_recovery.mark(step, "stopped")
     outcome = "superseded" if workflow["status"] == "active" else workflow["status"]
     workflow["history"].append({"round": workflow["round"], "status": outcome, "stages": stages})
     workflow.update(round=workflow["round"] + 1, status="active", stages=_stages(workflow["definition"]), code_revision=None)
@@ -367,6 +388,7 @@ class Dispatcher:
             publication = step.pop("publication", None)
             if publication:
                 self.tracked.discard_unpublished(state["workspace"], run, publication)
+                native_recovery.invalidate(step)
             step.pop("lease", None)
             flow["remote_authorization_expired"] = True
             detail = "远程交付授权已变化，旧任务已停止"
@@ -380,6 +402,7 @@ class Dispatcher:
             publication = step.pop("publication", None)
             if publication:
                 self.tracked.discard_unpublished(state["workspace"], run, publication)
+                native_recovery.invalidate(step)
             step.pop("lease", None)
             detail = "联调修复的项目权限或固定提交组已变化，已停止旧任务"
             repair.update(status="failed", error=detail, retryable=False, completed_at=now())
@@ -391,15 +414,16 @@ class Dispatcher:
             if not publication:
                 continue
             try:
-                self._model_authority(db, state, run)
-                self.development.check_current_scope(state["workspace"], run["tasks"], flow["development"], repair=bool(repair))
-                authorized = _assignment_authorized(state, run, step, publication.get("authorization"))
+                self.require_recovery_scope(db, state, run, step)
             except PlatformError:
-                authorized = False
-            if not authorized:
                 self.tracked.discard_unpublished(state["workspace"], run, publication)
                 step.pop("publication")
                 step.pop("lease", None)
+                if native_recovery.invalidate(step):
+                    if repair:
+                        repair.update(status="failed", retryable=False, error=RECOVERY_AUTHORIZATION_CHANGED, completed_at=now())
+                    self._block(state, run, step, RECOVERY_AUTHORIZATION_CHANGED,
+                                Actor("岗位调度器", state["workspace"], "editor", principal="native-dispatcher"))
                 activity(state, "已撤销待登记的候选提交", run["id"], run["key"])
                 return True, None
         current_code = run.get("code_revision", 0)
@@ -427,7 +451,9 @@ class Dispatcher:
         status = step["status"]
         if status == "waiting_ci" and step.get("retry_at", 0) > time():
             return False, None
-        if _assignment_authorized(state, run, step, step.get("lease")) and step["lease"]["until"] > time():
+        lease = step.get("lease")
+        assigned = _assignment_authorized(state, run, step, lease)
+        if (assigned and lease["until"] > time()) or step.get("lock_retry_at", 0) > time():
             return False, None
         if step["id"] == "development" and (configuration := flow.get("development")):
             if has_running and self._exclusive_development(configuration):
@@ -435,6 +461,8 @@ class Dispatcher:
             # Keep another developer from waiting in the same Qwen runtime's response timeout.
             if busy_runtimes and not step.get("publication") and self._runtime_key(configuration) in busy_runtimes:
                 return False, None
+        if assigned and not self._recover_interruption(db, state, run, step, "lease_expired"):
+            return True, None
         step.pop("lease", None)
         reassigned = False
         if not _stage_allowed(state, run, step, step.get("assignee")):
@@ -447,6 +475,7 @@ class Dispatcher:
                     for field in ("assignee", "handoff", "accepted_at"):
                         step.pop(field, None)
                     step.update(status="waiting_employee", detail="等待具备当前项目、仓库及所需环境权限的同岗位 AI 员工")
+                    native_recovery.mark(step, "stopped")
                     return True, None
                 return False, None
             self._accept(state, run, index, step, employee)
@@ -505,6 +534,7 @@ class Dispatcher:
     @staticmethod
     def _complete(state, run, step, detail):
         step.update(status="completed", detail=detail, completed_at=now())
+        native_recovery.mark(step, "completed")
         activity(state, "岗位阶段已完成", f"{step['role']} · {detail}",
                  run["key"], actor=_actor(step["assignee"], state["workspace"]))
 
@@ -519,7 +549,6 @@ class Dispatcher:
         }[stage]
         if step.get("publication"):
             running, detail = "publishing", "正在登记已通过检查的固定候选"
-        resumed = step["status"] == running
         employee = step["assignee"]["id"]
         generation = access.grant_generation(state, access.project_for_run(state, run), "employee", employee)
         lease = {"token": token, "until": time() + LEASE_SECONDS, "employee": employee, "access_generation": generation}
@@ -527,10 +556,8 @@ class Dispatcher:
         if stage == "development" and (flow.get("development") or {}).get("remote_pr"):
             flow.setdefault("remote_employee", {"id": employee, "generation": generation, "kind": "employee"})
         step.pop("retry_at", None)
+        step.pop("lock_retry_at", None)
         step.update(status=running, detail=detail, lease=lease)
-        if resumed:
-            activity(state, "后台岗位领取已恢复", run["id"], run["key"],
-                     actor=_actor(step["assignee"], state["workspace"]))
         snapshot = {"key": run["key"], "tasks": deepcopy(run["tasks"])}
         if (flow.get("development") or {}).get("remote_pr"):
             snapshot["remote_pr"] = deepcopy(flow["development"]["remote_pr"])
@@ -583,30 +610,87 @@ class Dispatcher:
             return None
         return run
 
+    def _leased_execution(self, db, state, job):
+        run = self._leased_run(state, job)
+        if run is None or not remote_authorized(db, state, run):
+            return None
+        if (repair := _active_repair(run["workflow"])) and not _repair_authorized(db, state, run, repair):
+            return None
+        step = self._job_step(run, job)
+        try:
+            self._require_precheck(db, state, run, step)
+        except PlatformError:
+            return None
+        if step.get("resume_model_checkpoint") and not checkpoint_authorized(db, state, run, step):
+            return None
+        return run
+
     def _renew(self, job):
         with self.store.transaction() as db:
             state = self.store.load(db, job.workspace)
-            run = self._leased_run(state, job)
-            if run is None or not remote_authorized(db, state, run):
-                return False
-            if (repair := _active_repair(run["workflow"])) and not _repair_authorized(db, state, run, repair):
+            run = self._leased_execution(db, state, job)
+            if run is None:
                 return False
             step = self._job_step(run, job)
-            try:
-                self._require_precheck(db, state, run, step)
-            except PlatformError:
-                return False
-            if step.get("resume_model_checkpoint") and not checkpoint_authorized(db, state, run, step):
-                return False
             step["lease"]["until"] = time() + LEASE_SECONDS
             self.store.save(db, job.workspace, state)
             return True
+
+    def _recover_interruption(self, db, state, run, step, reason):
+        step.pop("lease", None)
+        employee = _actor(step["assignee"], state["workspace"])
+        try:
+            self.require_recovery_scope(db, state, run, step)
+        except PlatformError as failure:
+            detail = str(failure)
+            if publication := step.pop("publication", None):
+                self.tracked.discard_unpublished(state["workspace"], run, publication)
+                if native_recovery.invalidate(step):
+                    detail = RECOVERY_AUTHORIZATION_CHANGED
+            self._block(state, run, step, detail, employee)
+            return False
+        if native_recovery.interrupted(state, run, step, employee, reason):
+            step["detail"] = "岗位执行中断，已按原授权和固定证据安排恢复"
+            return True
+        detail = "岗位执行多次中断，等待负责人按原授权和固定证据接管"
+        if repair := _active_repair(run["workflow"]):
+            repair.update(status="failed", error=detail, retryable=True, completed_at=now())
+        self._block(state, run, step, detail, employee)
+        return False
+
+    def _record_interruption(self, job):
+        with self.store.transaction() as db:
+            state = self.store.load(db, job.workspace)
+            if run := self._leased_execution(db, state, job):
+                self._recover_interruption(db, state, run, self._job_step(run, job), "executor_interrupted")
+                self.store.save(db, job.workspace, state)
+
+    def _defer_locked_job(self, job):
+        with self.store.transaction() as db:
+            state = self.store.load(db, job.workspace)
+            if run := self._leased_run(state, job):
+                step = self._job_step(run, job)
+                step.pop("lease", None)
+                step.update(status="waiting_executor", detail="等待旧执行进程释放当前交付的运行锁",
+                            lock_retry_at=time() + LOCK_RECHECK_SECONDS)
+                self.store.save(db, job.workspace, state)
 
     def _require_precheck(self, db, state, run, step):
         if not _precheck_authorized(db, state, run, step):
             raise PlatformError("预检重试的发起人授权已变化，已停止开发任务", 403)
         if skill := (step.get("resume_precheck") or {}).get("skill"):
             precheck_skills.require_current(state, access.project_for_run(state, run), skill, self.development.precheck_manifest)
+
+    def require_recovery_scope(self, db, state, run, step):
+        self._require_precheck(db, state, run, step)
+        if step["id"] == "development":
+            self._model_authority(db, state, run)
+            flow = run["workflow"]
+            self.development.check_current_scope(state["workspace"], run["tasks"], flow["development"],
+                                                 repair=bool(_active_repair(flow)))
+        if publication := step.get("publication"):
+            if not _assignment_authorized(state, run, step, publication.get("authorization")):
+                raise PlatformError(RECOVERY_AUTHORIZATION_CHANGED, 403)
 
     def _model_authority(self, db, state, run):
         step = next(row for row in run["workflow"]["stages"] if row["id"] == "development")
@@ -706,6 +790,7 @@ class Dispatcher:
                     publication = step.pop("publication", None)
                     if publication:
                         self.tracked.discard_unpublished(job.workspace, run, publication)
+                        native_recovery.invalidate(step)
                     receipts, error = None, str(failure)
                 self._finish_development(db, state, run, step, receipts, error, employee, lease)
                 self.store.save(db, job.workspace, state)
@@ -897,6 +982,8 @@ class Dispatcher:
     @staticmethod
     def _block(state, run, step, reason, employee):
         step.update(status="failed", detail=reason, completed_at=now())
+        if step.get("recovery", {}).get("state") != "attention":
+            native_recovery.mark(step, "stopped")
         run["workflow"]["status"] = "blocked"
         activity(state, "岗位接力阻塞", reason, run["key"], actor=employee)
 
@@ -1056,7 +1143,9 @@ class Dispatcher:
         keeper.start()
         try:
             with self.tracked.validation_slot(job.workspace, job.run) as slot:
-                if slot is not None:
+                if slot is None:
+                    self._defer_locked_job(job)
+                else:
                     outcome = self._execute_job(job, slot, ci_observations=observations)
                     if self._save_publication(job, outcome):
                         if job.stage == "development":
@@ -1068,6 +1157,9 @@ class Dispatcher:
             self.finish(job, error=str(error), ci_observations=observations)
         except (OSError, SubprocessError, ValueError):
             self.finish(job, error="岗位执行失败，请核对模型、Git 和本地检查环境", ci_observations=observations)
+        except Exception:
+            LOGGER.exception("原生岗位执行意外中断")
+            self._record_interruption(job)
         finally:
             stopped.set()
             keeper.join()

@@ -20,7 +20,7 @@ from .domain import (
 from .git_workspace import GitWorkspace, segment
 from . import access, deployments, development, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
-from . import requirement_design, requirement_intake
+from . import native_recovery, requirement_design, requirement_intake
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
@@ -577,6 +577,10 @@ class Platform:
                     else:
                         options = None
                         flow = run.get("workflow", {})
+                        if native_recovery.invalidated(flow):
+                            raise PlatformError(workflow.RECOVERY_AUTHORIZATION_CHANGED, 403)
+                        if native_recovery.attention(flow) and set(payload) != {"run"}:
+                            raise PlatformError("接管只能按本轮原授权和固定交付证据重新排队", 409)
                         if "publish_pull_requests" in payload:
                             raise PlatformError("远程 PR 授权须在首次启动交付时冻结", 409)
                         if (flow.get("development") or {}).get("remote_pr"):
@@ -589,6 +593,8 @@ class Platform:
                         failed = next((step for step in flow.get("stages", []) if step["status"] == "failed"), None)
                         if failed and not workflow.checkpoint_authorized(db, state, run, failed):
                             raise PlatformError("原开发授权已变化，不能从旧检查点继续", 403)
+                        if failed and native_recovery.attention(flow):
+                            self.dispatch.require_recovery_scope(db, state, run, failed)
                         if payload.get("development_model") or payload.get("source_paths") or payload.get("model_approval"):
                             if not any(step["id"] == "development" and step["status"] == "failed"
                                        for step in flow.get("stages", [])):

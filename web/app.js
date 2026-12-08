@@ -37,7 +37,7 @@ const labels = {
   flow_active: ["进行中", "info"], flow_completed: ["已完成", "success"],
   flow_blocked: ["已阻塞", "danger"], flow_queued: ["待前序完成", ""],
   flow_waiting_employee: ["等待同岗位员工", "warning"], flow_waiting_evidence: ["已接单 · 等待 Git 提交", "warning"],
-  flow_waiting_ci: ["等待远程 CI", "warning"],
+  flow_waiting_ci: ["等待远程 CI", "warning"], flow_waiting_executor: ["等待运行锁释放", "warning"],
   flow_testing: ["正在测试", "info"], flow_integrating: ["正在联调", "info"], flow_publishing: ["正在登记候选", "info"], flow_developing: ["模型开发中", "info"], flow_failed: ["执行失败", "danger"],
   flow_waiting_retry: ["等待重试", "warning"], flow_superseded: ["历史轮次", ""],
   template_conflict: ["冲突待处理", "warning"],
@@ -455,15 +455,45 @@ function modelDevelopmentAction(run) {
   if (run.status === "superseded" || run.tasks.some((task) => task.change) || !run.tasks.length) return null;
   if (!run.workflow) return "start_workflow";
   const retryable = run.workflow.status === "blocked" && run.workflow.stages.some((step) =>
-    step.id === "development" && step.status === "failed" && !step.publication_pending);
+    step.id === "development" && step.status === "failed" && !step.publication_pending && !recoveryBlocksOrdinaryRetry(step));
   return retryable ? "retry_workflow" : null;
+}
+
+function awaitingWorkflowHandover(step) {
+  return step?.status === "failed" && step.recovery?.state === "attention" && step.recovery.invalidated !== true;
+}
+
+function recoveryBlocksOrdinaryRetry(step) {
+  return awaitingWorkflowHandover(step) || step?.recovery?.invalidated === true;
+}
+
+function workflowRecoveryNote(recovery) {
+  if (!recovery) return "";
+  const states = {recovering: "自动恢复中", attention: "待负责人接管", manual: "负责人已重新排队",
+    completed: "恢复后已完成", stopped: "恢复已停止"};
+  if (!Object.hasOwn(states, recovery.state)) return "";
+  const reasons = {lease_expired: "租约到期", executor_interrupted: "执行器中断"};
+  const reason = Object.hasOwn(reasons, recovery.reason) ? reasons[recovery.reason] : "";
+  const attempts = Number.isSafeInteger(recovery.automatic_restarts) && Number.isSafeInteger(recovery.limit)
+    ? `自动恢复 ${recovery.automatic_restarts}/${recovery.limit} 次` : "";
+  const updated = recovery.at ? time(recovery.at) : "";
+  const invalidated = recovery.invalidated === true;
+  const status = invalidated ? "原候选授权已失效" : states[recovery.state];
+  return `<p class="micro">${esc([status, reason, attempts, updated].filter(Boolean).join(" · "))}</p>
+    ${invalidated ? '<p class="micro">请在确认新需求版本后重新授权交付。</p>' : ""}`;
+}
+
+function workflowHandoverButton(run, step) {
+  return btn("按原范围接管", "retry_workflow", {run: run.key}, "small",
+    awaitingWorkflowHandover(step) && isOwner() && run.workflow.status === "blocked" &&
+    run.status !== "superseded" && !run.workflow.remote_authorization_expired);
 }
 
 function developmentCheckpoint(run) {
   const flow = run.workflow;
   if (!flow || flow.status !== "blocked" || flow.remote_authorization_expired || run.status === "superseded") return null;
   const stage = flow.stages.find((step) => step.id === "development" && step.status === "failed" && !step.publication_pending);
-  return stage?.model_checkpoint ?? null;
+  return stage?.recovery?.invalidated === true ? null : stage?.model_checkpoint ?? null;
 }
 
 function modelManifest(run, manifest) {
@@ -539,7 +569,7 @@ function workflowCard(run) {
   }
   const stages = (steps) => table(["岗位", "接单员工", "状态", "处理记录"], steps.map((step) => [
     esc(step.role), step.assignee ? `${esc(step.assignee.name)}<small>${esc(time(step.accepted_at))}</small>` : "待接单",
-    badge("flow_" + step.status), esc(step.detail ?? step.title),
+    badge("flow_" + step.status), esc(step.detail ?? step.title) + workflowRecoveryNote(step.recovery),
   ]));
   const history = [...workflow.history].reverse().map((round) => {
     const development = round.stages.find((step) => step.id === "development");
@@ -554,14 +584,15 @@ function workflowCard(run) {
   const repairing = !!repair && repair.status !== "passed";
   const repairCanRetry = !repairing || repair.retryable === true;
   const mayRetry = isOwner() && workflow.status === "blocked" && run.status !== "superseded"
-    && repairCanRetry && !workflow.remote_authorization_expired;
+    && repairCanRetry && !workflow.remote_authorization_expired && !recoveryBlocksOrdinaryRetry(blockedStep);
   const retryDevelopment = failed === "development" && !blockedStep.publication_pending;
   const retryFrozen = retryDevelopment && development?.model.destination === "local";
   const checkpoint = developmentCheckpoint(run);
   const handoffModels = eligibleModels("local").filter((item) => item.transport === "managed-qwen");
   const retryLabel = blockedStep?.publication_pending ? (development?.remote_pr ? "恢复远程交付" : "恢复候选登记") :
     {development: repairing ? "按原范围重试修复" : "重试模型开发", review: "重试研发联调", test: "重试仓库测试"}[failed];
-  const retry = btn(retryLabel, "retry_workflow", {run: run.key}, "small", mayRetry && (!retryDevelopment || retryFrozen)) +
+  const retry = workflowHandoverButton(run, blockedStep) +
+    btn(retryLabel, "retry_workflow", {run: run.key}, "small", mayRetry && (!retryDevelopment || retryFrozen)) +
     btn("按预检回执修复", "retry_workflow", {run: run.key, use_precheck_feedback: true, precheck_request: blockedStep?.precheck_retry_request}, "small",
       mayRetry && blockedStep?.precheck_retry_available === true) +
     btn("从检查点换模型继续", "ui:switch_development_model", {run: run.key}, "primary small",
@@ -876,7 +907,8 @@ function preproductionCard(run) {
 
 const traceCategories = {correction: "纠正", context: "补充上下文", progress: "请求推进"};
 const traceOperations = {start_workflow: "启动岗位接力", retry_workflow: "请求重试",
-  retry_precheck_feedback: "按预检回执修复", switch_model: "模型接棒"};
+  retry_precheck_feedback: "按预检回执修复", switch_model: "模型接棒",
+  native_recovery_queued: "自动恢复已排队", native_recovery_attention: "等待负责人接管", native_recovery_manual: "负责人接管"};
 const traceStages = {development: "开发", review: "研发联调", test: "测试验收"};
 const traceOutcomes = {recorded: "已有回执", rejected: "补丁未采用", truncated: "响应截断", check_failed: "仓库预检未通过"};
 const frictionStatuses = {pending: "待复核", confirmed: "已确认", excluded: "已排除"};
@@ -1077,15 +1109,16 @@ function employeeDispatch(deliveries) {
   const {workers, local_model_slots: modelSlots} = data.native_dispatch ?? {};
   if (![workers, modelSlots].every((number) => Number.isSafeInteger(number) && number > 0)) return "";
   const rows = deliveries.flatMap((run) => {
-    if (run.workflow.status !== "active") return [];
     const step = run.workflow.stages.find((stage) => stage.status !== "completed");
-    if (!step) return [];
+    const recoveryBlocked = run.workflow.status === "blocked" && recoveryBlocksOrdinaryRetry(step);
+    if (!step || (run.workflow.status !== "active" && !recoveryBlocked)) return [];
     const title = data.requirements[run.requirement]?.title ?? run.requirement;
+    const status = step.status === "queued" ? "等待派发" : badge("flow_" + step.status);
     return [[`<a href="#delivery/${encodeURIComponent(run.key)}">${esc(title)}</a> · v${esc(run.version)}`,
-      esc(step.role), step.status === "queued" ? "等待派发" : badge("flow_" + step.status)]];
+      esc(step.role), status + workflowRecoveryNote(step.recovery) + workflowHandoverButton(run, step)]];
   });
   return card("岗位派发", `<div class="stack"><p>岗位并发上限 <strong>${workers}</strong> · 本机 Qwen 每实例开发任务上限 <strong>${modelSlots}</strong></p>
-    ${rows.length ? table(["需求版本", "当前岗位", "状态"], rows) : empty("当前可见范围内暂无进行中的岗位交付。")}</div>`);
+    ${rows.length ? table(["需求版本", "当前岗位", "状态"], rows) : empty("当前可见范围内暂无进行中或需要处理的岗位交付。")}</div>`);
 }
 
 function employees() {
@@ -1834,7 +1867,7 @@ function modelDialog(name, payload) {
   const frozen = run.workflow?.development;
   if (name === "ui:switch_development_model") {
     const checkpoint = developmentCheckpoint(run);
-    if (!isOwner() || !checkpoint) return true;
+    if (!isOwner() || !checkpoint || run.workflow.stages.some(awaitingWorkflowHandover)) return true;
     const models = eligibleModels("local").filter((item) => item.transport === "managed-qwen");
     if (!models.length) return true;
     dialog("从检查点换模型继续", "switch_development_model",
