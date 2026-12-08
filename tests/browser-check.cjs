@@ -79,15 +79,35 @@ async function main() {
 
     await nav("需求中心").click();
     await nav("需求中心").waitFor();
-    await page.locator(".top").getByRole("button", {name: "新建需求"}).click();
+    const newRequirement = page.locator(".top").getByRole("button", {name: "新建需求"});
+    await newRequirement.click();
     await page.getByLabel("需求标题").fill("门店交班记录");
     await page.getByLabel("需求文档").setInputFiles({
       name: "要求.md", mimeType: "text/markdown", buffer: Buffer.from("# 业务规则\n记录交班时间。\n## 验收\n店长可查询。"),
     });
-    await button("保存").click();
+    await button("核对需求").click();
+    await page.getByRole("dialog").getByText("记录交班时间。", {exact: true}).waitFor();
+    await button("确认新建需求").click();
+    await page.waitForURL(/#requirements\/REQ-[^/]+\/1\/overview$/);
+    const requirement = new URL(page.url()).hash.split("/")[1];
     await check("记录交班时间。");
     await button("确认 v1").click();
-    await check("已确认");
+    await page.getByRole("link", {name: "v1 · 已确认", exact: true}).waitFor();
+
+    await newRequirement.click();
+    await page.getByLabel("需求标题").fill("门店交班记录");
+    await page.getByLabel("需求原文").fill("# 业务规则\n记录交班时间。\n## 验收\n店长可查询并导出交班记录。");
+    await button("核对需求").click();
+    await page.getByRole("dialog").locator("pre").filter({hasText: /\+店长可查询并导出交班记录。/}).waitFor();
+    await page.getByRole("dialog").getByRole("button", {name: "创建修订", exact: true}).click();
+    await page.waitForURL(`**/#requirements/${requirement}/2/overview`);
+    await button("确认 v2").waitFor();
+    const savedWorkspace = await page.request.get(new URL("/api/workspace", url).href);
+    assert.ok(savedWorkspace.ok());
+    const current = (await savedWorkspace.json()).requirements[requirement];
+    assert.equal(current.active, 1);
+    assert.deepEqual(current.revisions.map(({number, status}) => [number, status]), [[1, "confirmed"], [2, "draft"]]);
+
     await nav("业务知识").click();
     await page.getByLabel("搜索业务或代码").fill("交班时间");
     await button("搜索").click();

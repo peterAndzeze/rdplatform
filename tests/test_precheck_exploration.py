@@ -352,6 +352,7 @@ class PrecheckExplorationTests(unittest.TestCase):
             self.assertTrue(self.platform.precheck_exploration.tick())
         self.assertEqual(runner.call_count, 1)
         self.assertEqual(self.public()[key]["status"], "cancelled")
+        self.assertEqual(self.public()[key]["results"], [])
         self.assertFalse(self.platform.view(self.actor)["precheck_skills"])
 
     def test_interrupted_job_can_be_retried_once_for_each_explicit_attempt(self):
@@ -367,6 +368,119 @@ class PrecheckExplorationTests(unittest.TestCase):
         self.assertNotEqual(first["id"], successor["id"])
         self.assertEqual(successor["retry_of"], first["id"])
         self.assertEqual(self.request(retry_of=first["id"])["id"], successor["id"])
+
+    def interrupt_after_first_pair(self, *, report_update=None):
+        preview = self.preview()
+        job = self.request(event=self.event, preview=preview["proof"])
+        self.orders = []
+
+        def interrupted(actor, source, strategy, **options):
+            if source["checkpoint"]["run"] == self.independent:
+                raise KeyboardInterrupt
+            report = self.supplied_report(actor, source, strategy, **options)
+            if report_update:
+                report_update(report)
+            return report
+
+        with patch.object(precheck_exploration.Worker, "_run_pair", side_effect=interrupted) as runner:
+            with self.assertRaises(KeyboardInterrupt):
+                self.platform.precheck_exploration.tick()
+        self.assertEqual(runner.call_count, 2)
+        return job["id"]
+
+    def test_interruption_checkpoints_a_verified_pair_and_only_retries_the_rest(self):
+        original = self.interrupt_after_first_pair()
+        running = self.public()[original]
+        self.assertEqual(running["status"], "running")
+        self.assertEqual([row["run"] for row in running.get("results", [])], [self.primary])
+        self.assertNotIn("pair_receipts", running)
+        with patch.object(precheck_exploration.Worker, "_run_pair") as runner:
+            self.assertTrue(self.platform.precheck_exploration.tick())
+            runner.assert_not_called()
+        failed = self.public()[original]
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["results"], running["results"])
+        self.assertFalse(self.platform.view(self.actor)["precheck_skills"])
+
+        retry = self.request(retry_of=original)["id"]
+        self.orders = []
+        with patch.object(precheck_exploration.Worker, "_run_pair", side_effect=self.supplied_report) as runner:
+            self.assertTrue(self.platform.precheck_exploration.tick())
+            self.assertEqual([call.args[1]["checkpoint"]["run"] for call in runner.call_args_list], [self.independent])
+        completed = self.public()[retry]
+        self.assertEqual(self.orders, [precheck_exploration.FORWARD[::-1]])
+        self.assertEqual((completed["status"], completed["pending_version"]), ("completed", "v1"))
+        self.assertEqual(completed["results"][0], failed["results"][0])
+        self.assertEqual([row["run"] for row in completed["results"]], [self.primary, self.independent])
+        self.assertEqual(self.public()[original], failed)
+
+    def test_inconclusive_pair_is_not_a_reusable_completed_prefix(self):
+        def leave_unverified(report):
+            report["arms"]["control"]["requests"].pop()
+
+        original = self.interrupt_after_first_pair(report_update=leave_unverified)
+        self.assertTrue(self.platform.precheck_exploration.tick())
+        retry = self.request(retry_of=original)["id"]
+        self.orders = []
+        with patch.object(precheck_exploration.Worker, "_run_pair", side_effect=self.supplied_report) as runner:
+            self.assertTrue(self.platform.precheck_exploration.tick())
+            self.assertEqual([call.args[1]["checkpoint"]["run"] for call in runner.call_args_list],
+                             [self.primary, self.independent])
+        self.assertEqual(self.public()[retry]["pending_version"], "v1")
+
+    def test_changed_archived_report_is_not_reused(self):
+        original = self.interrupt_after_first_pair()
+        self.assertTrue(self.platform.precheck_exploration.tick())
+        with self.platform.store.transaction() as db:
+            state = self.platform.store.load(db, self.actor.workspace)
+            stored = state["precheck_evaluations"][self.fixture.project][original]["pair_receipts"][0]
+            stored["report"]["order"] = list(precheck_exploration.FORWARD)
+            self.platform.store.save(db, self.actor.workspace, state)
+
+        retry = self.request(retry_of=original)["id"]
+        self.orders = []
+        with patch.object(precheck_exploration.Worker, "_run_pair", side_effect=self.supplied_report) as runner:
+            self.assertTrue(self.platform.precheck_exploration.tick())
+            self.assertEqual(runner.call_count, 2)
+        self.assertEqual(self.public()[retry]["pending_version"], "v1")
+
+    def test_retry_after_both_pairs_were_saved_can_finish_without_model_work(self):
+        original = self.request()["id"]
+        self.orders = []
+        with patch.object(precheck_exploration.Worker, "_run_pair", side_effect=self.supplied_report), \
+                patch("rdplatform.precheck_skills.record_candidate", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.platform.precheck_exploration.tick()
+        self.assertEqual(len(self.public()[original]["results"]), 2)
+        self.assertTrue(self.platform.precheck_exploration.tick())
+        retry = self.request(retry_of=original)["id"]
+        with patch.object(precheck_exploration.Worker, "_run_pair") as runner:
+            self.assertTrue(self.platform.precheck_exploration.tick())
+            runner.assert_not_called()
+        self.assertEqual(self.public()[retry]["pending_version"], "v1")
+
+    def test_replacement_authority_cannot_reuse_a_verified_prefix(self):
+        original = self.interrupt_after_first_pair()
+        self.assertTrue(self.platform.precheck_exploration.tick())
+        replacement = Actor("Replacement owner", self.actor.workspace, "owner", "replacement-resume")
+        maintenance.register_bootstrap(self.platform.store, [replacement])
+        with self.platform.store.transaction() as db:
+            db.execute("UPDATE workspace_members SET enabled = 0 WHERE workspace = ? AND principal = ?",
+                       (self.actor.workspace, self.actor.identity))
+        new = self.platform.apply(replacement, "request_precheck_evaluation", {**self.payload, "retry_of": original})
+
+        def report(actor, source, _strategy, *, authorize, **_options):
+            self.assertEqual(actor, replacement)
+            with self.platform.store.transaction(write=False) as db:
+                authorize(db, self.platform.store.load(db, actor.workspace))
+            return self.fixture.comparison_fixture(source)
+
+        with patch.object(precheck_exploration.Worker, "_run_pair", side_effect=report) as runner:
+            self.assertTrue(self.platform.precheck_exploration.tick())
+            self.assertEqual([call.args[1]["checkpoint"]["run"] for call in runner.call_args_list],
+                             [self.primary, self.independent])
+        row = self.platform.view(replacement)["precheck_evaluations"][self.fixture.project]["jobs"][new["id"]]
+        self.assertEqual((row["status"], row["pending_version"]), ("completed", "v1"))
 
     def test_retried_job_keeps_event_only_for_the_original_ordered_sources(self):
         preview = self.preview()

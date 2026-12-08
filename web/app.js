@@ -1883,6 +1883,45 @@ function projectPreview(result) {
 
 const upload = `<label>需求文档<input type="file" name="document" accept=".md,.txt,.docx"></label>
   <label>需求原文<textarea name="source" maxlength="20000" placeholder="也可以直接粘贴需求原文"></textarea></label>`;
+let requirementIntake = null;
+
+function editRequirementIntake(draft = {}) {
+  dialog("新建需求", "preview_requirement_intake",
+    `<label>需求标题<input name="title" value="${esc(draft.title)}" required maxlength="150"></label>
+    <label>业务项目<select name="project" required>${Object.values(data.projects).map(({id, name}) =>
+      `<option value="${esc(id)}"${id === draft.project ? " selected" : ""}>${esc(name)}</option>`).join("")}</select></label>
+    <label>需求文档<input type="file" name="document" accept=".md,.txt,.docx"></label>
+    ${draft.filename ? `<p class="micro">已读取 · ${esc(draft.filename)}</p>` : ""}
+    <label>需求原文<textarea name="source" maxlength="20000" placeholder="也可以直接粘贴需求原文">${esc(draft.source)}</textarea></label>`,
+    draft.filename ? {filename: draft.filename} : {}, "核对需求");
+}
+
+function requirementIntakePreview(result) {
+  requirementIntake = result;
+  const exact = result.matches.some(match => match.kind === "exact");
+  const rows = result.matches.map((match, index) => {
+    const {requirement, kind} = match;
+    const existing = data.requirements[requirement];
+    const latest = existing?.revisions.at(-1);
+    const canRevise = !exact && kind === "related" && existing?.project === result.project
+      && latest?.number === match.version && latest.status !== "draft" && match.status !== "draft";
+    const diff = Array.isArray(match.diff) ? match.diff.join("\n") : match.diff;
+    const choice = kind === "exact"
+      ? btn("打开已有版本", "ui:apply_requirement_intake", {mode: "reuse", requirement}, "primary small")
+      : btn("创建修订", "ui:apply_requirement_intake", {mode: "revise", requirement}, "small", canRevise);
+    return `<details class="details"${index === 0 ? " open" : ""}><summary>${esc(match.title)} · ${esc(requirement)} v${esc(match.version)}</summary>
+      <div class="rail-item"><div class="actions">${badge(kind === "exact" ? "内容相同" : "相关需求")}${badge(match.status)}${choice}</div>
+      ${diff ? pre(diff) : ""}${match.diff_truncated ? '<p class="micro">仅展示部分差异。</p>' : ""}</div></details>`;
+  }).join("");
+  evidenceDialog("核对需求", `<div><h3>${esc(result.title)}</h3>
+    <p>${esc(data.projects[result.project]?.name)}${result.filename ? ` · ${esc(result.filename)}` : ""}</p></div>
+    <details class="details"${rows ? "" : " open"}><summary>查看录入内容</summary>
+      ${result.sections.length ? result.sections.map(section => `<div class="rail-item"><h3>${esc(section.title)}</h3>
+        <p class="body-text">${esc(section.body)}</p></div>`).join("") : pre(result.source)}</details>
+    ${rows ? `<div><h3>已有需求</h3>${rows}</div>` : ""}
+    <div class="actions">${btn("返回修改", "ui:edit_requirement_intake")}
+      ${btn("确认新建需求", "ui:apply_requirement_intake", {mode: "create"}, "primary", !exact)}</div>`);
+}
 
 async function action(name, payload, button) {
   if (busy) return;
@@ -1900,6 +1939,10 @@ async function action(name, payload, button) {
     }
     if (name === "preview_project") {
       projectPreview(result);
+      return;
+    }
+    if (name === "preview_requirement_intake") {
+      requirementIntakePreview(result);
       return;
     }
     if (name === "preview_precheck_evaluation") {
@@ -1929,6 +1972,12 @@ async function action(name, payload, button) {
       }
     }
     data = await api("/api/workspace");
+    if (name === "apply_requirement_intake") {
+      requirementIntake = null;
+      selectedRequirement = result.requirement;
+      selectedVersion = result.version;
+      location.hash = `requirements/${encodeURIComponent(result.requirement)}/${encodeURIComponent(result.version)}/overview`;
+    }
     if (name === "replay_release_skill") location.hash = "capability/" + encodeURIComponent(result.project);
     if (["approve_precheck_skill", "rollback_precheck_skill"].includes(name)) {
       location.hash = "capability/" + encodeURIComponent(payload.project);
@@ -1962,7 +2011,9 @@ async function action(name, payload, button) {
       request_precheck_evaluation: "单仓预检对照已排队",
       set_repair_exploration_policy: "自主评测策略已保存", request_known_skill_regression: "已知退化复测已入队"};
     const obsolete = name === "approve_test_approval" && result?.status === "obsolete";
+    const intakeStatus = {create: "需求草稿已创建", revise: "需求修订已创建", reuse: "已打开现有需求"};
     notify(name === "model_probe" ? `连接成功 · ${result.response}` :
+      name === "apply_requirement_intake" ? intakeStatus[result.mode] ?? "操作已保存" :
       obsolete ? "提交组已变化，请重新申请测试发布" : success[name] ?? "操作已保存", obsolete);
   } catch (error) {
     if (result?.access_token) {
@@ -2149,9 +2200,17 @@ app.addEventListener("click", async (event) => {
         <label>仓库名称<input name="repos" required maxlength="600" placeholder="store-order,stock-service,promotion-service"></label>`,
       {mode}, "预览基线");
   }
-  if (name === "ui:create") dialog("新建需求", "create_requirement", `<label>需求标题<input name="title" required maxlength="150"></label>
-    <label>业务项目<select name="project" required>${Object.values(data.projects).map((item) =>
-      `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join("")}</select></label>${upload}`, {});
+  if (name === "ui:create") {
+    requirementIntake = null;
+    editRequirementIntake({project: payload.project});
+  }
+  if (name === "ui:edit_requirement_intake" && requirementIntake) editRequirementIntake(requirementIntake);
+  if (name === "ui:apply_requirement_intake" && requirementIntake) {
+    const {project, title, source, filename, proof} = requirementIntake;
+    const {mode, requirement} = payload;
+    return action("apply_requirement_intake", {project, title, source, filename, preview: proof, mode,
+      ...(requirement ? {requirement} : {})}, target);
+  }
   if (name === "ui:revise") dialog("创建需求修订", "revise", upload, payload);
   if (name === "ui:template_override" || name === "ui:publish_template") {
     const verb = name.slice(3);

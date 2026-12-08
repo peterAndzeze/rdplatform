@@ -8,9 +8,11 @@ transaction. They must never accept comparison reports from request payloads.
 import json
 import re
 from copy import deepcopy
+from functools import wraps
 from hashlib import sha256
 
 from . import access, delivery_trace, improvement_events, maintenance, precheck_compatibility, precheck_evaluation
+from . import precheck_profiles
 from .domain import PlatformError, activity, entity, now
 from .git_workspace import GIT_OBJECT_ID
 
@@ -19,6 +21,27 @@ BASELINE = "baseline"
 HASH = re.compile(r"[0-9a-f]{64}\Z")
 REPORT_FIELDS = ("protocol_sha256", "requests", "verification", "rejection", "elapsed_ms", "reworks",
                  "first_proposal_verification")
+
+
+def with_execution_receipts(strategies):
+    """Keep the approved structured protocol and label receipts it actually produced."""
+    registry = dict(strategies or {})
+    strategy = precheck_profiles.STRUCTURED
+    active = registry.get(strategy)
+    if active is None:
+        return registry
+    protocol, propose = active
+    accepted_protocol, builtin_proposal = precheck_profiles.builtin()[strategy]
+    if protocol != accepted_protocol or propose is not builtin_proposal:
+        return registry
+
+    @wraps(propose)
+    def recorded(*args, **kwargs):
+        patch, receipt = propose(*args, **kwargs)
+        return patch, {**receipt, "precheck_strategy": strategy}
+
+    registry[strategy] = protocol, recorded
+    return registry
 
 
 def _digest(value):

@@ -9,6 +9,8 @@ from unittest.mock import Mock, patch
 
 from rdplatform import development, model_transport, precheck_experiment, precheck_profiles
 from rdplatform.domain import PlatformError
+from rdplatform.platform import Platform
+from tests import test_precheck_repair as structured_fixture
 
 
 MODEL = {"provider": "local", "id": "local-qwen", "runtime": "managed-qwen", "model": "fixture",
@@ -34,6 +36,38 @@ class PrecheckProfileTests(unittest.TestCase):
         self.assertIs(enabled.precheck_evaluation_adapter(base), precheck_profiles.ordinary)
         self.assertTrue(precheck_experiment.supports_evaluation(enabled.precheck_strategies["structured-v2"][1]))
         self.assertNotIn("structured-v2", disabled.precheck_manifest)
+
+    def test_platform_structured_execution_marks_real_strategy_without_changing_its_pin(self):
+        strategies = precheck_profiles.builtin()
+        strategy = precheck_profiles.STRUCTURED
+        protocol, original = strategies[strategy]
+        reply = structured_fixture.response("structured-proposal", [{"line": 6, "remove": 1, "code": "return value"}])
+        review = structured_fixture.response("structured-review", [])
+        review["choices"][0]["message"]["content"] = json.dumps({"verdict": "accept", "reason": "verified"})
+        verify = Mock(return_value={"returncode": 0, "output": "OK", "suite": "report precheck"})
+        with TemporaryDirectory() as data, patch.object(model_transport, "chat", side_effect=[reply, review]) as chat:
+            platform = Platform(data, tracked_repos={}, precheck_strategies=strategies)
+            adapter = platform.development.precheck_adapter({"strategy": strategy, "protocol_sha256": protocol})
+            self.assertTrue(precheck_experiment.supports_evaluation(adapter))
+            proposal, proof = adapter(structured_fixture.MODEL, structured_fixture.REQUIREMENT, structured_fixture.BASE,
+                                      {structured_fixture.PATH: structured_fixture.DRAFT}, max_tokens=740, verify=verify)
+            self.assertEqual(platform.development.precheck_manifest[strategy], protocol)
+
+        self.assertIs(strategies[strategy][1], original)
+        self.assertEqual(proof["precheck_strategy"], strategy)
+        self.assertEqual([item["request"] for item in proof["precheck_attempts"]], ["structured-proposal", "structured-review"])
+        self.assertEqual([call.args[1]["max_tokens"] for call in chat.call_args_list], [740, 740])
+        verify.assert_called_once_with(proposal)
+
+    def test_same_named_custom_adapter_keeps_its_receipts_and_permitted_budget(self):
+        strategy = precheck_profiles.STRUCTURED
+        protocol = precheck_profiles.builtin()[strategy][0]
+        fake = Mock(return_value=(PATCH, {"request": "custom-proposal", "precheck_strategy": "baseline"}))
+        with TemporaryDirectory() as data:
+            platform = Platform(data, tracked_repos={}, precheck_strategies={strategy: (protocol, fake)})
+            adapter = platform.development.precheck_adapter({"strategy": strategy, "protocol_sha256": protocol})
+            self.assertIs(adapter, fake)
+            self.assertEqual(adapter(MODEL, REQUIREMENT, "a" * 40, FILES)[1]["precheck_strategy"], "baseline")
 
     def test_two_ordinary_proposals_share_frozen_inputs_when_first_check_fails(self):
         secret = "private-value-in-traceback"

@@ -20,6 +20,7 @@ from .domain import (
 from .git_workspace import GitWorkspace, segment
 from . import access, deployments, development, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
+from . import requirement_intake
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
 from .store import Store
@@ -27,7 +28,7 @@ from .tracked import RepoBinding, TrackedDelivery, configured_integrations, defa
 
 
 EDITOR = {
-    "create_requirement", "revise", "demo_revision", "confirm",
+    "create_requirement", "preview_requirement_intake", "apply_requirement_intake", "revise", "demo_revision", "confirm",
     "start_delivery", "tracked_commit", "request_preproduction", "replay_release_skill", "prepare_handoff", "accept_handoff", "observe_receipt", "run_model", "handoff", "validate",
     "explore", "evaluate_skill", "run_skill", "template_override", "resolve_template",
     "preview_case", "preview_case_context", "deploy", "retry_release", "deploy_test", "tracked_validate",
@@ -70,7 +71,8 @@ RUN_ACTIONS = (DELIVERY - {"start_delivery"}) | set(ENVIRONMENT_OPERATIONS) | {
     "replay_release_skill", "explore", "run_skill",
 } | model_approvals.ACTIONS
 PROJECT_ACTIONS = {
-    "create_requirement", "template_override", "publish_template", "resolve_template", "set_template_reference",
+    "create_requirement", "preview_requirement_intake", "apply_requirement_intake",
+    "template_override", "publish_template", "resolve_template", "set_template_reference",
     "set_test_approval_policy", "activate_release_skill", "rollback_release_skill", "set_release_skill_policy",
     pr_review_automation.SET_POLICY, conversation_events.SET_POLICY, conversation_events.SET_SEMANTIC_POLICY,
     "approve_repair_skill", "rollback_repair_skill", "set_repair_exploration_policy", "request_known_skill_regression",
@@ -195,8 +197,9 @@ class Platform:
                     for project in state.get("template_improvements", {}):
                         template_improvements.reconcile(state, project)
                     self.store.save(db, workspace, state)
-        self.development = development.Development(self.tracked, self.models, development_proposal,
-                                                   precheck_proposal=precheck_proposal, precheck_strategies=precheck_strategies)
+        self.development = development.Development(
+            self.tracked, self.models, development_proposal, precheck_proposal=precheck_proposal,
+            precheck_strategies=precheck_skills.with_execution_receipts(precheck_strategies))
         self.test_deployments = deployments.TestDeployments(
             self.store, self.tracked, base / "test-environments", deployments.configured_smoke(),
             on_healthy_change=promotions.expire_requests)
@@ -420,6 +423,14 @@ class Platform:
         segment(actor.workspace)
         if action == "sync_git_repository":
             return self._sync_git_repository(actor, payload)
+        if action == "preview_requirement_intake" or (action == "apply_requirement_intake" and payload.get("mode") == "reuse"):
+            with self.store.transaction(write=False) as db:
+                actor = maintenance.check_actor(db, actor)
+                state = self.store.load(db, actor.workspace) or seed(actor.workspace)
+                authorize_action(state, actor, action, payload)
+                if action == "preview_requirement_intake":
+                    return self.preview_requirement_intake(state, actor, payload)
+                return self.apply_requirement_intake(state, actor, payload)
         if action == precheck_exploration.PREVIEW:
             with self.store.transaction(write=False) as db:
                 actor = maintenance.check_actor(db, actor, owner=True, registered=True)
@@ -635,6 +646,8 @@ class Platform:
                         record = self.preproduction.decide(
                             state, run, payload, actor, db=db, approve=action == "approve_preproduction")
                     result = promotions.public_release(record)
+                elif action == "apply_requirement_intake":
+                    result = self.apply_requirement_intake(state, actor, payload)
                 else:
                     result = getattr(target, action)(state, payload)
                 if employee and action in {"run_model", "handoff", "validate", "retry_release"}:
@@ -833,6 +846,31 @@ class Platform:
         state["requirements"][identifier] = req
         activity(state, "需求草稿已录入", title, identifier)
         return req
+
+    def preview_requirement_intake(self, state, actor, payload):
+        if payload.keys() - {"project", "title", "source", "filename", "docx"}:
+            raise PlatformError("请选择项目并提供一份需求文档", 400)
+        project = entity(state["projects"], payload.get("project"), "项目")["id"]
+        source, filename = document_source(payload)
+        return requirement_intake.preview(state, actor, project, text(payload, "title", 150), source, filename)
+
+    def apply_requirement_intake(self, state, actor, payload):
+        if payload.keys() - {"project", "title", "source", "filename", "preview", "mode", "requirement"}:
+            raise PlatformError("请使用已经核对的需求正文确认录入", 400)
+        project = entity(state["projects"], payload.get("project"), "项目")["id"]
+        title = text(payload, "title", 150)
+        source, filename = document_source(payload)
+        mode = payload.get("mode")
+        match = requirement_intake.validate(state, actor, project, title, source, filename, payload.get("preview"),
+                                            mode, payload.get("requirement"))
+        if mode == "create":
+            req = self.create_requirement(state, {"project": project, "title": title, "source": source, "filename": filename})
+            return {"requirement": req["id"], "version": 1, "mode": mode}
+        if mode == "reuse":
+            return {"requirement": match["requirement"], "version": match["version"], "mode": mode}
+        req = state["requirements"][match["requirement"]]
+        current = self._revision(state, req, source, filename)
+        return {"requirement": req["id"], "version": current["number"], "mode": mode}
 
     def _revision(self, state, req, source, filename):
         previous = req["revisions"][-1]

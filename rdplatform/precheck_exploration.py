@@ -16,6 +16,7 @@ OPEN = {"queued", "running"}
 DISPLAY = ("id", "project", "strategy", "status", "cases", "created_at", "started_at", "finished_at", "detail",
            "results", "pending_version", "retry_of", "event")
 FORWARD = ("control", "candidate")
+PAIR_ORDER = (FORWARD, FORWARD[::-1])
 SELECTION = {"project", "primary", "independent", "strategy"}
 COMPARISON_INPUTS = ("run", "base", "draft", "failure_sha256", "command_sha256", "max_calls", "max_output_tokens")
 
@@ -90,6 +91,43 @@ def _frozen_evidence(sources):
     return [{key: value for key, value in source.items() if key != "authority"} for source in sources]
 
 
+def _pair_result(source, protocol, order, report):
+    result = precheck_evaluation.compare(report)
+    if (report["checkpoint"] != source["checkpoint"]
+            or report.get("order", list(order)) != list(order)
+            or result["arms"]["control"]["protocol_sha256"] != source["active"]["protocol_sha256"]
+            or result["arms"]["candidate"]["protocol_sha256"] != protocol):
+        raise PlatformError("评测回执不属于冻结输入、执行顺序和制品", 409)
+    if result["eligible"]:
+        compatibility = precheck_compatibility.validated(source, report.get("compatibility"),
+                                                        result["arms"]["candidate"]["verification"])
+        if compatibility is not None:
+            result["compatibility"] = compatibility
+            result["eligible"] = precheck_compatibility.passed(compatibility)
+    return {"run": source["checkpoint"]["run"], **result}
+
+
+def _resumable_pairs(job):
+    receipts, results = job.get("pair_receipts", []), job.get("results", [])
+    prefix, checked = [], []
+    if not isinstance(receipts, list) or not isinstance(results, list):
+        return prefix, checked
+    for source, order, receipt, result in zip(job["sources"], PAIR_ORDER, receipts, results):
+        if not isinstance(receipt, dict) or set(receipt) != {"report", "sha256"}:
+            break
+        report = receipt["report"]
+        try:
+            if (precheck_skills._digest(report) != receipt["sha256"]
+                    or _pair_result(source, job["protocol"], order, report) != result
+                    or result["verdict"] == "inconclusive"):
+                break
+        except (PlatformError, TypeError, ValueError):
+            break
+        prefix.append(deepcopy(receipt))
+        checked.append(deepcopy(result))
+    return prefix, checked
+
+
 def preview(platform, db, state, actor, payload):
     _validate_payload(payload, SELECTION | {"event"})
     sources, protocol = _selection(platform, db, state, actor, payload)
@@ -135,6 +173,11 @@ def request(platform, db, state, actor, payload):
         jobs[key]["event"] = event
     if retry_of:
         jobs[key].update(retry_of=retry_of, original=original)
+        if (previous.get("sources") == sources and previous.get("strategy") == strategy
+                and previous.get("protocol") == protocol and previous.get("event") == event):
+            receipts, results = _resumable_pairs(previous)
+            if receipts:
+                jobs[key].update(pair_receipts=receipts, results=results)
     activity(state, "单仓预检评测已排队", key, cases[0]["run"], actor=actor)
     return _public_job(jobs[key])
 
@@ -169,7 +212,8 @@ class Worker:
         if not state:
             raise PlatformError("评测工作空间已失效", 403)
         current = state.get("precheck_evaluations", {}).get(job["project"], {}).get(job["id"])
-        if not current or current["status"] != "running":
+        if (not current or current["status"] != "running"
+                or any(current[key] != job[key] for key in ("strategy", "protocol", "sources"))):
             raise PlatformError("评测任务已失效", 409)
         self._check(db, state, current)
         return current
@@ -189,34 +233,40 @@ class Worker:
         def authorize(db, state):
             self._authorize(db, state, job)
 
-        reports, results = [], []
+        def check_sources(db, state):
+            current = self._authorize(db, state, job)
+            for source in job["sources"]:
+                precheck_experiment.check_source(self.platform, db, actor, source)
+            return current
+
         try:
-            for source, order in zip(job["sources"], (FORWARD, FORWARD[::-1]), strict=True):
+            receipts, results = _resumable_pairs(job)
+            start = len(receipts)
+            for source, order in zip(job["sources"][start:], PAIR_ORDER[start:], strict=True):
                 with self.store.transaction(write=False) as db:
-                    authorize(db, self.store.load(db, workspace))
+                    check_sources(db, self.store.load(db, workspace))
                 report = self._run_pair(actor, source, job["strategy"], authorize=authorize, arm_order=order, lock_fds=lock_fds)
-                result = precheck_evaluation.compare(report)
-                if (report["checkpoint"] != source["checkpoint"]
-                        or result["arms"]["control"]["protocol_sha256"] != source["active"]["protocol_sha256"]
-                        or result["arms"]["candidate"]["protocol_sha256"] != job["protocol"]):
-                    raise PlatformError("评测回执不属于冻结输入和制品", 409)
-                if result["eligible"]:
-                    compatibility = precheck_compatibility.validated(source, report.get("compatibility"),
-                                                                    result["arms"]["candidate"]["verification"])
-                    if compatibility is not None:
-                        result["compatibility"] = compatibility
-                        result["eligible"] = precheck_compatibility.passed(compatibility)
-                reports.append(report)
-                results.append({"run": source["checkpoint"]["run"], **result})
+                result = _pair_result(source, job["protocol"], order, report)
+                receipt = None if result["verdict"] == "inconclusive" else {
+                    "report": report, "sha256": precheck_skills._digest(report),
+                }
+                results.append(result)
+                receipts.append(receipt)
+                with self.store.transaction() as db:
+                    state = self.store.load(db, workspace)
+                    current = check_sources(db, state)
+                    current.update(pair_receipts=receipts, results=results)
+                    self.store.save(db, workspace, state)
             with self.store.transaction() as db:
                 state = self.store.load(db, workspace)
-                current = self._authorize(db, state, job)
-                for source in job["sources"]:
-                    precheck_experiment.check_source(self.platform, db, actor, source)
+                current = check_sources(db, state)
                 pending = None
                 if all(row["eligible"] for row in results):
+                    saved, checked = _resumable_pairs(current)
+                    if checked != results:
+                        raise PlatformError("评测完成回执已变化，无法登记待审批版本", 409)
                     version = precheck_skills.record_candidate(db, state, actor, self.platform.development.precheck_manifest,
-                        job["strategy"], job["sources"][0], reports[0], job["sources"][1], reports[1])
+                        job["strategy"], job["sources"][0], saved[0]["report"], job["sources"][1], saved[1]["report"])
                     pending = version["id"]
                 current.update(status="completed", finished_at=now(), results=results, pending_version=pending)
                 self.store.save(db, workspace, state)
@@ -225,13 +275,14 @@ class Worker:
                 state = self.store.load(db, workspace)
                 current = (state or {}).get("precheck_evaluations", {}).get(job["project"], {}).get(job["id"])
                 if current and current["status"] == "running":
+                    current.setdefault("results", [])
                     try:
                         self._authorize(db, state, job)
                     except PlatformError as drift:
-                        current.update(status="cancelled", detail=str(drift), finished_at=now(), results=results)
+                        current.update(status="cancelled", detail=str(drift), finished_at=now())
                     else:
                         detail = str(error) if isinstance(error, PlatformError) else "单仓隔离评测执行异常"
-                        current.update(status="failed", detail=detail, finished_at=now(), results=results)
+                        current.update(status="failed", detail=detail, finished_at=now())
                     self.store.save(db, workspace, state)
 
     def tick(self):
