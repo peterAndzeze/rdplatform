@@ -1,0 +1,184 @@
+"""Versioned requirement review and the approved design used by tracked delivery."""
+
+import json
+from copy import deepcopy
+from hashlib import sha256
+
+from . import access, maintenance, requirement_review
+from .coordination import repository_order
+from .domain import PlatformError, activity, entity, now, text
+from .git_workspace import GIT_OBJECT_ID
+
+
+PREVIEW = "preview_requirement_design"
+REVIEW = "review_requirement_item"
+SAVE = "save_requirement_design"
+APPROVE = "approve_requirement_design"
+CHANGE_ACTIONS = {REVIEW, SAVE, APPROVE}
+
+
+def _sheet(state, requirement, version):
+    return state.get("requirement_reviews", {}).get(requirement, {}).get(str(version))
+
+
+def _context(state, actor, payload):
+    req = entity(state["requirements"], payload.get("requirement"), "需求")
+    project = entity(state["projects"], req["project"], "项目")
+    access.require(state, actor, project["id"], repos=access.project_repositories(project))
+    number = payload.get("version")
+    version = next((row for row in req["revisions"] if type(number) is int and row["number"] == number), None)
+    if req.get("sample") or version is None:
+        raise PlatformError("此需求版本没有通用需求设计", 404)
+    return req, version, project
+
+
+def _delivery_started(state, req, version):
+    return f"{req['id'].lower()}-v{version['number']}" in state["runs"]
+
+
+def _view(actor, req, version, project, sheet, *, delivery_started=False):
+    reviewed = requirement_review.public(req, version, project, sheet)
+    plan = (sheet or {}).get("plan")
+    latest = req["revisions"][-1]["number"] == version["number"]
+    editable = actor.role in {"editor", "owner"} and latest and not delivery_started and not (plan and plan["status"] == "approved")
+    return {**reviewed, "requirement": req["id"], "version": version["number"],
+            "repo_options": list(access.project_repositories(project)), "editable": editable,
+            "can_approve": editable and actor.role == "owner" and req.get("active") == version["number"]
+            and all(row["decision"] in {"adopted", "dismissed"} for row in reviewed["items"]),
+            "plan": deepcopy(plan)}
+
+
+def preview(state, actor, payload):
+    if payload.keys() != {"requirement", "version"}:
+        raise PlatformError("请选择需求和要核对的版本", 400)
+    req, version, project = _context(state, actor, payload)
+    return _view(actor, req, version, project, _sheet(state, req["id"], version["number"]),
+                 delivery_started=_delivery_started(state, req, version))
+
+
+def _digest(value):
+    return sha256(json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _draft(req, version, project, sheet, *, dependencies, compatibility, release, based_on):
+    items = requirement_review.public(req, version, project, sheet)["items"]
+    if any(row["decision"] == "clarify" or (row["kind"] == "clarification" and row["decision"] == "pending")
+           for row in items):
+        raise PlatformError("请先处理待澄清条款，再保存设计", 409)
+    adopted = [row for row in items if row["decision"] == "adopted"]
+    repo_items = {}
+    for row in adopted:
+        for name in row["repos"]:
+            repo_items.setdefault(name, []).append(row["id"])
+    if not repo_items:
+        raise PlatformError("请先采纳至少一条条款并指定涉及仓库", 409)
+
+    repos = {row["name"]: row for row in project["repos"]}
+    order = repository_order((name for name in repos if name in repo_items), dependencies)
+    if set(order) != set(repo_items):
+        raise PlatformError("条款的仓库绑定已变化，请重新核对", 409)
+    tasks = [{"repo": name, "baseline": repos[name]["baseline"], "requires": needs, "items": repo_items[name],
+              **({"git_source": deepcopy(repos[name]["git_source"])} if repos[name].get("git_source") is not None else {})}
+             for name, needs in order.items()]
+    clauses = [{key: row[key] for key in ("id", "kind", "text", "start_line", "end_line", "repos", "note")}
+               for row in adopted]
+    details = {"requirement": req["id"], "version": version["number"],
+               "source_sha256": sha256(version["source"].encode()).hexdigest(),
+               "based_on": based_on, "tasks": tasks, "clauses": clauses, "compatibility": compatibility, "release": release}
+    return {**details, "sha256": _digest(details), "status": "draft"}
+
+
+def dependency_text(plan):
+    return "\n".join(f"{task['repo']}:{upstream}" for task in plan["tasks"] for upstream in task["requires"])
+
+
+def change(db, state, actor, action, payload):
+    req, version, project = _context(state, actor, payload)
+    if req["revisions"][-1]["number"] != version["number"]:
+        raise PlatformError("请在最新需求版本核对或审查设计", 409)
+    if _delivery_started(state, req, version):
+        raise PlatformError("本版本已启动交付，请在新需求版本调整设计", 409)
+    sheet = _sheet(state, req["id"], version["number"])
+    if sheet is None:
+        sheet = {"revision": 0, "decisions": {}}
+    expected = payload.get("expected_revision")
+    if type(expected) is not int or expected != sheet["revision"]:
+        raise PlatformError("需求核对记录已变化，请重新打开", 409)
+    plan = sheet.get("plan")
+    if plan and plan["status"] == "approved":
+        raise PlatformError("此设计已批准，请用新需求版本调整", 409)
+
+    if action == REVIEW:
+        requirement_review.review(req, version, project, sheet, actor, payload)
+        label = "需求条款已核对"
+    elif action == SAVE:
+        if payload.keys() != {"requirement", "version", "expected_revision", "dependencies", "compatibility", "release"}:
+            raise PlatformError("请提供依赖、兼容性与发布说明", 400)
+        sheet["plan"] = _draft(req, version, project, sheet, dependencies=payload["dependencies"],
+                               compatibility=text(payload, "compatibility", 1000), release=text(payload, "release", 1000),
+                               based_on=expected + 1)
+        sheet["revision"] += 1
+        label = "需求设计待审批"
+    else:
+        actor = maintenance.check_actor(db, actor, owner=True, registered=True)
+        if payload.keys() != {"requirement", "version", "expected_revision", "plan_sha256"}:
+            raise PlatformError("请选择当前待审批设计", 400)
+        if (req.get("active") != version["number"] or not plan or plan["based_on"] != expected
+                or plan["sha256"] != payload["plan_sha256"]):
+            raise PlatformError("请确认需求并重新核对当前设计草案", 409)
+        if any(row["decision"] not in {"adopted", "dismissed"}
+               for row in requirement_review.public(req, version, project, sheet)["items"]):
+            raise PlatformError("请逐条完成需求核对，再批准设计", 409)
+        fresh = _draft(req, version, project, sheet, dependencies=dependency_text(plan), compatibility=plan["compatibility"],
+                       release=plan["release"], based_on=expected)
+        if fresh["sha256"] != plan["sha256"]:
+            raise PlatformError("仓库、条款或设计依据已变化，请重新保存设计", 409)
+        sheet["plan"] = {**fresh, "status": "approved", "approved_by": {"id": actor.identity, "name": actor.name},
+                         "approved_at": now()}
+        sheet["revision"] += 1
+        label = "需求设计已批准"
+
+    state.setdefault("requirement_reviews", {}).setdefault(req["id"], {})[str(version["number"])] = sheet
+    activity(state, label, f"{req['id']} · v{version['number']}", req["id"], actor=actor)
+    return _view(actor, req, version, project, sheet)
+
+
+def for_delivery(state, req, payload):
+    sheet = _sheet(state, req["id"], req["active"])
+    plan = (sheet or {}).get("plan")
+    requested = payload.get("design_sha256")
+    if sheet is None and requested is None:
+        return None
+    if not plan or plan["status"] != "approved" or (requested is not None and requested != plan["sha256"]):
+        raise PlatformError("请先审批当前需求版本的设计，再启动交付", 409)
+    project = state["projects"][req["project"]]
+    repos = {row["name"]: row for row in project["repos"]}
+    for task in plan["tasks"]:
+        repo = repos.get(task["repo"])
+        if (not repo or task["baseline"] != repo["baseline"] or not GIT_OBJECT_ID.fullmatch(task["baseline"])
+                or task.get("git_source") != repo.get("git_source")):
+            raise PlatformError("设计的仓库基线或来源已变化，请在新需求版本重新核对", 409)
+    return deepcopy(plan)
+
+
+def delivery_requirement(state, run):
+    req = state["requirements"][run["requirement"]]
+    version = next(row for row in req["revisions"] if row["number"] == run["version"])
+    source = version["source"]
+    if plan := run.get("requirement_design"):
+        def quote(value):
+            return "\n".join("> " + line for line in value.splitlines())
+
+        def paragraph(clause):
+            lines = f"原文第 {clause['start_line']}–{clause['end_line']} 行\n" + quote(clause["text"])
+            return lines + ("\n核对结论\n" + quote(clause["note"]) if clause["note"] else "")
+
+        clauses = {item["id"]: item for item in plan["clauses"]}
+        parts = [f"# 已批准的需求设计\n设计摘要 {plan['sha256']}\n\n兼容性\n{quote(plan['compatibility'])}"]
+        global_notes = [paragraph(row) for row in clauses.values() if not row["repos"]]
+        if global_notes:
+            parts.append("## 已确认的澄清结论\n" + "\n\n".join(global_notes))
+        for task in plan["tasks"]:
+            parts.append(f"## {task['repo']}\n" + "\n\n".join(paragraph(clauses[item]) for item in task["items"]))
+        source = "\n\n".join(parts)
+    return {"id": req["id"], "title": req["title"], "version": version["number"], "source": source}

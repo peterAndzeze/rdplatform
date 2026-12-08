@@ -25,6 +25,7 @@ STATIC = {
     "/case-delivery.css": ("case-delivery.css", "text/css; charset=utf-8"),
     "/case-delivery.js": ("case-delivery.js", "text/javascript; charset=utf-8"),
     "/case-requirement.js": ("case-requirement.js", "text/javascript; charset=utf-8"),
+    "/requirement-design.js": ("requirement-design.js", "text/javascript; charset=utf-8"),
     "/case-knowledge.js": ("case-knowledge.js", "text/javascript; charset=utf-8"),
     "/knowledge-evolution.js": ("knowledge-evolution.js", "text/javascript; charset=utf-8"),
     "/improvement-events.js": ("improvement-events.js", "text/javascript; charset=utf-8"),

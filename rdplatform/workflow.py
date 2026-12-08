@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from . import (
     access, delivery_trace, handoff, improvement_events, model_approvals, precheck_diagnostics, precheck_skills, remote_pr,
-    repair_exploration, repair_skills, template_improvements, templates,
+    repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
 from .development import model_descriptor
 from .domain import Actor, DEFAULT_EMPLOYEES, PlatformError, activity, now
@@ -513,10 +513,7 @@ class Dispatcher:
             snapshot.update(commit_group=deepcopy(run["commit_group"]), integration=deepcopy(development["integration"]),
                             repositories=deepcopy(development["repositories"]))
         if stage == "development":
-            req = state["requirements"][run["requirement"]]
-            rev = next(item for item in req["revisions"] if item["number"] == run["version"])
-            snapshot.update(key=run["key"], requirement={"id": req["id"], "title": req["title"],
-                            "version": rev["number"], "source": rev["source"]},
+            snapshot.update(key=run["key"], requirement=requirement_design.delivery_requirement(state, run),
                             development=deepcopy(run["workflow"]["development"]))
             if run.get("knowledge_snapshot"):
                 snapshot["knowledge_snapshot"] = deepcopy(run["knowledge_snapshot"])

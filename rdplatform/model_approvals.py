@@ -5,7 +5,7 @@ import json
 from copy import deepcopy
 from uuid import uuid4
 
-from . import access, maintenance
+from . import access, maintenance, requirement_design
 from .development import MODEL_INPUT_BYTES, model_descriptor
 from .domain import PlatformError, activity, now
 from .models import is_local, is_remote
@@ -31,9 +31,7 @@ def _requirement(state, run):
     requirement = state["requirements"][run["requirement"]]
     if requirement["active"] != run["version"] or run["status"] == "superseded":
         raise PlatformError("审批只适用于当前确认的需求版本", 409)
-    revision = next(item for item in requirement["revisions"] if item["number"] == run["version"])
-    return {"id": requirement["id"], "title": requirement["title"],
-            "version": revision["number"], "source": revision["source"]}
+    return requirement_design.delivery_requirement(state, run)
 
 
 def _repositories(run, configuration):

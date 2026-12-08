@@ -6,6 +6,7 @@ import {caseRequirement, requirementImpact} from "./case-requirement.js";
 import {knowledgeEvolutionCard, knowledgeEvolutionDialog, knowledgeEvolutionIndex, knowledgeReferences} from "./knowledge-evolution.js";
 import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowledge.js";
 import {maintenanceCard, handleMaintenanceDialog, showMaintenanceToken} from "./maintenance.js";
+import {frozenRequirementDesign, requirementDesignDependencies, requirementDesignMessages, requirementDesignPanel} from "./requirement-design.js";
 import {accessDialog, approvedTestRelease, grantPayload, projectAccessCard,
   repositoryWritePermission, runPermission, testApprovalCard, testApprovalRequest, updateRepositoryAccess} from "./access.js";
 
@@ -316,6 +317,7 @@ function requirements() {
       ? btn("添加过期券规则", "demo_revision") : "") : "";
   const confirm = latest.status === "draft" && rev.number === latest.number ?
     btn(`确认 v${rev.number}`, "confirm", {requirement: req.id, version: rev.number}, "primary", canEdit()) : "";
+  const design = btn("需求核对与设计", "preview_requirement_design", {requirement: req.id, version: rev.number}, "", !req.sample);
   const versions = req.revisions.map((item) => link(`v${item.number} · ${labels[item.status][0]}`,
     `requirements/${routeKey}/${item.number}`, rev.number === item.number ? "chosen small" : "small")).join("");
   const generic = card("原始需求", rev.sections.map((section) =>
@@ -331,7 +333,7 @@ function requirements() {
     `<div class="stack">
       ${card("需求版本", `<div class="actions">${versions}</div><div class="actions lead">
         ${isCase && rev.number === 2 ? link("对比 v1 和 v2", anchor + "/versions") +
-          link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${confirm}${start}</div>`,
+          link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${confirm}${design}${start}</div>`,
         badge(rev.status), req.active ? `当前已确认版本 v${req.active}` : "等待产品确认")}
       <div class="requirement-summary"><div>${isCase ? caseRequirement(data, req, rev, run, route, casePreview, caseControls) : generic}</div>${list}</div>
     </div>`;
@@ -993,6 +995,7 @@ function trackedDetails(run) {
     `<div class="stack">
       ${card(`${run.id} · 需求 v${run.version}`, table(["仓库", "开发基线", "关联提交", "状态", "操作"], rows), badge(run.status),
         "已登记本地仓库 · 测试在固定提交的独立快照上执行")}
+      ${readTest ? frozenRequirementDesign(run, {esc, card, table, time}) : ""}
       ${deliveryTraceCard(run)}
       ${deliveryFrictionCard(run)}
       ${conversationTurnsCard(run, {esc, card, table})}
@@ -1754,14 +1757,30 @@ function evidenceDialog(title, body) {
   if (!panel.open) panel.showModal();
 }
 
+function requirementDesignDialog(view, editedItem, message) {
+  const {requirement, version, plan} = view;
+  const req = data.requirements[requirement];
+  const project = data.projects[req?.project];
+  const approved = plan?.status === "approved";
+  const run = Object.values(data.runs).find(item => item.requirement === requirement && item.version === version);
+  const canStart = approved && canEdit() && req?.active === version && project?.mode === "existing" &&
+    plan.tasks.every(({repo}) => (data.tracked_repositories ?? []).includes(repo) &&
+      project.repos.some(item => item.name === repo && item.binding_status !== "Git 来源已变化"));
+  const delivery = approved && run ? link("打开真实交付", `delivery/${encodeURIComponent(run.key)}`, "primary") :
+    btn("按设计启动真实交付", "start_delivery", {requirement, version, design_sha256: plan?.sha256}, "primary", canStart);
+  evidenceDialog("需求核对与设计", requirementDesignPanel(view, editedItem, message, {esc, btn, badge, empty, table, time}) +
+    (delivery ? `<div class="actions">${delivery}</div>` : ""));
+}
+
 function modelScopeFields(run, frozen) {
   const multi = run.tasks.length > 1;
   const paths = multi ? frozen?.repositories?.flatMap((entry) => entry.paths.map((path) => `${entry.repo}:${path}`)) : frozen?.paths;
-  const edges = frozen?.repositories?.flatMap((entry) => entry.requires.map((upstream) => `${entry.repo}:${upstream}`));
+  const edges = requirementDesignDependencies(frozen?.repositories ?? run.requirement_design?.tasks);
   const hint = multi ? "每行填 仓库:文件路径" : "每行一个现有仓库文件";
   return `<p class="body-text">交付仓库 · ${esc(run.tasks.map((task) => task.repo).join("、"))}</p>
     <label>授权文件<textarea name="source_paths" maxlength="${multi ? 16000 : 3000}" required placeholder="${hint}">${esc(paths?.join("\n"))}</textarea></label>
-    ${multi ? `<label>仓库依赖<textarea name="dependencies" maxlength="4000" placeholder="每行填 下游仓库:上游仓库">${esc(edges?.join("\n"))}</textarea></label>` : ""}`;
+    ${multi ? `<label>${run.requirement_design ? "冻结仓库依赖" : "仓库依赖"}<textarea name="dependencies" maxlength="4000"
+      placeholder="每行填 下游仓库:上游仓库"${run.requirement_design ? " readonly" : ""}>${esc(edges)}</textarea></label>` : ""}`;
 }
 
 function templateLaunchPreview(run) {
@@ -1945,6 +1964,10 @@ async function action(name, payload, button) {
       requirementIntakePreview(result);
       return;
     }
+    if (Object.hasOwn(requirementDesignMessages, name)) {
+      requirementDesignDialog(result, payload.item, requirementDesignMessages[name]);
+      return;
+    }
     if (name === "preview_precheck_evaluation") {
       confirmPrecheckEvent(payload, result);
       return;
@@ -2025,6 +2048,16 @@ async function action(name, payload, button) {
       await boot();
       notify(error.message, true);
       return;
+    }
+    const isDesignAction = Object.hasOwn(requirementDesignMessages, name) ||
+      (name === "start_delivery" && payload.design_sha256);
+    if (isDesignAction && [400, 409, 422].includes(error.status)) {
+      const feedback = document.getElementById("dialog")?.querySelector("[data-requirement-design-error]");
+      if (feedback) {
+        feedback.hidden = false;
+        feedback.querySelector("[role=alert]").textContent = error.message;
+        return;
+      }
     }
     const refreshOnConflict = ["accept_handoff", "activate_release_skill", "rollback_release_skill",
       "approve_repair_skill", "rollback_repair_skill", "approve_precheck_skill", "rollback_precheck_skill",
@@ -2259,6 +2292,11 @@ app.addEventListener("submit", async (event) => {
   }
   const stored = JSON.parse(form.dataset.payload || "{}");
   if (form.dataset.form === "access") return action(form.dataset.verb, grantPayload(stored, fields), form.querySelector("button[type=submit]"));
+  if (form.dataset.form === "requirement-design-item") {
+    const decision = fields.get("decision");
+    return action(form.dataset.verb, {...stored, decision, repos: decision === "adopted" ? fields.getAll("repos") : [],
+      note: fields.get("note")}, form.querySelector("button[type=submit]"));
+  }
   const payload = {...stored, ...Object.fromEntries(fields)};
   if (form.dataset.verb === "review_template_followup" && payload.resolution === "dismiss") delete payload.recovery;
   if (["evaluate_delivery_knowledge", "evaluate_template_improvement"].includes(form.dataset.verb)) {

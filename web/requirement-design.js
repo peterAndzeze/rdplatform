@@ -1,0 +1,110 @@
+const kinds = {requirement: "需求", rule: "规则", scenario: "验收场景", service: "服务影响", clarification: "待澄清事项"};
+const decisions = {pending: "待核对", adopted: "已采纳", dismissed: "已排除", clarify: "待澄清"};
+const decisionChoices = {adopted: "采纳", dismissed: "排除", clarify: "需要澄清"};
+
+export const requirementDesignMessages = {
+  preview_requirement_design: "",
+  review_requirement_item: "已保存条目核对",
+  save_requirement_design: "已保存设计草稿",
+  approve_requirement_design: "已批准需求设计",
+};
+
+export function requirementDesignDependencies(tasks = []) {
+  return tasks.flatMap(({repo, requires}) => (requires ?? []).map(upstream => `${repo}:${upstream}`)).join("\n");
+}
+
+function designTasks(tasks, {esc, table}) {
+  return table(["仓库", "固定基线", "上游依赖", "关联条目"], tasks.map(({repo, baseline, requires, items}) => [
+    esc(repo), baseline ? `<code class="mono">${esc(baseline)}</code>` : "—",
+    esc(requires.join("、") || "—"), `<span class="mono">${esc(items.join("、") || "—")}</span>`,
+  ]));
+}
+
+function approvalDetails(plan, {esc, time}) {
+  const approver = plan.approved_by?.name ?? plan.approved_by?.id ?? plan.approved_by;
+  const details = [approver && `批准人 ${approver}`, plan.approved_at && time(plan.approved_at)].filter(Boolean);
+  return `<p class="micro">设计 SHA-256 · <code class="mono">${esc(plan.sha256)}</code></p>
+    ${details.length ? `<p class="micro">${details.map(esc).join(" · ")}</p>` : ""}`;
+}
+
+function designNotes(plan, {esc}) {
+  return `<div class="rail-item"><h3>兼容性说明</h3><p class="body-text">${esc(plan.compatibility)}</p></div>
+    <div class="rail-item"><h3>发布说明</h3><p class="body-text">${esc(plan.release)}</p></div>`;
+}
+
+export function frozenRequirementDesign(run, ui) {
+  const plan = run.requirement_design;
+  if (!plan) return "";
+  return ui.card("冻结需求设计", `<details class="details"><summary>核对仓库基线、依赖与发布说明</summary>
+    ${approvalDetails(plan, ui)}${designTasks(plan.tasks, ui)}${designNotes(plan, ui)}</details>`);
+}
+
+function itemEditor(item, view, payload, {esc}) {
+  const selected = item.decision === "pending" ? item.proposed_repos : item.repos;
+  const repos = view.repo_options.map(repo => `<label class="checkbox">
+    <input type="checkbox" name="repos" value="${esc(repo)}"${selected.includes(repo) ? " checked" : ""}>
+    ${esc(repo)}</label>`).join("");
+  return `<form class="form rail-item" data-form="requirement-design-item" data-verb="review_requirement_item"
+      data-payload="${esc(JSON.stringify({...payload, item: item.id}))}">
+    <label>核对结论<select name="decision" required>
+      ${item.decision === "pending" ? '<option value="" disabled selected>请选择结论</option>' : ""}
+      ${Object.entries(decisionChoices).map(([decision, label]) =>
+        `<option value="${decision}"${item.decision === decision ? " selected" : ""}>${label}</option>`).join("")}</select></label>
+    ${repos ? `<div role="group" aria-label="采纳时涉及的仓库"><p>采纳时涉及的仓库</p>${repos}</div>` : ""}
+    <label>核对说明${item.kind === "clarification" ? "（必填）" : "（排除或需澄清时必填）"}
+      <textarea class="compact" name="note" maxlength="500"${item.kind === "clarification" ? " required" : ""}>${esc(item.note)}</textarea></label>
+    <div class="actions"><button class="btn small" type="submit">保存条目</button></div></form>`;
+}
+
+function reviewItem(item, view, payload, open, ui) {
+  const {esc, badge} = ui;
+  const headline = item.text.split("\n")[0].slice(0, 80);
+  const line = item.start_line === item.end_line ? item.start_line : `${item.start_line}–${item.end_line}`;
+  return `<details class="details"${open ? " open" : ""}><summary>
+      ${esc(kinds[item.kind] ?? item.kind)} · ${esc(headline)} ${badge(decisions[item.decision] ?? item.decision)}</summary>
+    <p class="micro">第 ${esc(line)} 行 · <code class="mono">${esc(item.id)}</code></p>
+    ${item.text === headline ? "" : `<p class="body-text">${esc(item.text)}</p>`}
+    ${item.proposed_repos.length ? `<p class="micro">建议仓库 · ${esc(item.proposed_repos.join("、"))}</p>` : ""}
+    ${view.editable ? itemEditor(item, view, payload, ui) : `
+      ${item.repos.length ? `<p>已选仓库 · ${esc(item.repos.join("、"))}</p>` : ""}
+      ${item.note ? `<p class="body-text">${esc(item.note)}</p>` : ""}`}</details>`;
+}
+
+export function requirementDesignPanel(view, editedItem, message, ui) {
+  const {esc, badge, btn, empty} = ui;
+  const {requirement, version, revision, items, plan} = view;
+  const request = {requirement, version};
+  const payload = {...request, expected_revision: revision};
+  const focused = editedItem ?? items.find(item => item.decision === "pending")?.id ?? items[0]?.id;
+  const adopted = items.filter(item => item.decision === "adopted").length;
+  const unresolved = items.filter(item => ["pending", "clarify"].includes(item.decision)).length;
+  const canDraft = items.some(item => item.decision === "adopted" && item.repos.length) &&
+    !items.some(item => item.decision === "clarify" || (item.kind === "clarification" && item.decision === "pending"));
+  const stale = plan?.status === "draft" && plan.based_on !== revision;
+  const canApprove = view.can_approve && plan?.status === "draft" && !stale && unresolved === 0;
+  const editor = view.editable && plan?.status !== "approved" ? `
+    <form class="form rail-item" data-form="action" data-verb="save_requirement_design" data-payload="${esc(JSON.stringify(payload))}">
+      <label>仓库依赖<textarea class="compact" name="dependencies" maxlength="4000" placeholder="每行填 下游仓库:上游仓库">${esc(requirementDesignDependencies(plan?.tasks))}</textarea></label>
+      <label>兼容性说明<textarea class="compact" name="compatibility" maxlength="1000" required>${esc(plan?.compatibility)}</textarea></label>
+      <label>发布说明<textarea class="compact" name="release" maxlength="1000" required>${esc(plan?.release)}</textarea></label>
+      ${canDraft ? "" : '<p class="micro">先处理待澄清条款，并至少为一项已采纳的需求选择仓库。</p>'}
+      <div class="actions"><button class="btn primary small" type="submit"${canDraft ? "" : " disabled"}>保存设计草稿</button></div>
+    </form>` : "";
+  return `<p>${esc(requirement)} · v${esc(version)} · 核对版本 ${esc(revision)}</p>
+    ${message ? `<p role="status">${esc(message)}</p>` : ""}
+    <div data-requirement-design-error hidden><p role="alert" class="body-text"></p>
+      ${btn("重新加载核对内容", "preview_requirement_design", request, "small")}</div>
+    <section><h3>需求条目</h3><p class="micro">已采纳 ${adopted} 项 · 待处理 ${unresolved} 项</p>
+      ${items.length ? items.map(item => reviewItem(item, view, payload, item.id === focused, ui)).join("")
+        : empty("当前版本没有可核对的条目。")}</section>
+    <section><div class="actions"><h3>技术设计</h3>
+      ${plan ? badge(plan.status === "approved" ? "已批准" : stale ? "设计草稿已过期" : "待批准设计稿") : ""}</div>
+      ${stale && !unresolved ? '<p class="micro">条目核对已更新，请重新保存设计草稿后再批准。</p>' : ""}
+      ${plan?.status === "draft" && unresolved ? '<p class="micro">逐条处理待核对和待澄清的条款，保存最新设计后再批准。</p>' : ""}
+      ${plan?.status === "draft" && !stale && !unresolved && !view.can_approve
+        ? '<p class="micro">确认需求版本后，由工作空间负责人批准设计。</p>' : ""}
+      ${plan ? approvalDetails(plan, ui) + designTasks(plan.tasks, ui) + (editor ? "" : designNotes(plan, ui)) : ""}
+      ${editor || (plan ? "" : empty("此版本尚未保存设计。"))}
+      ${canApprove ? `<div class="actions">${btn("批准需求设计", "approve_requirement_design",
+        {...payload, plan_sha256: plan.sha256}, "primary")}</div>` : ""}</section>`;
+}

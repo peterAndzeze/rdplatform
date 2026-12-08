@@ -12,7 +12,7 @@ from functools import wraps
 from hashlib import sha256
 
 from . import access, delivery_trace, improvement_events, maintenance, precheck_compatibility, precheck_evaluation
-from . import precheck_profiles
+from . import precheck_profiles, requirement_design
 from .domain import PlatformError, activity, entity, now
 from .git_workspace import GIT_OBJECT_ID
 
@@ -138,7 +138,7 @@ def _capture(state, run, manifest, max_output_tokens):
             matches.append(event["id"])
     if len(matches) != 1:
         raise PlatformError("找不到唯一有效的原仓库预检失败诊断", 409)
-    requirement = {"id": req["id"], "title": req["title"], "version": run["version"], "source": revision["source"]}
+    requirement = requirement_design.delivery_requirement(state, run)
     checkpoint = precheck_evaluation.freeze_checkpoint({
         "workspace": state["workspace"], "project": project, "run": run_key, "requirement": req["id"], "version": run["version"],
         "repo": task["repo"], "base": task["base"], "draft": feedback.get("draft_commit"), "paths": configuration.get("paths"),

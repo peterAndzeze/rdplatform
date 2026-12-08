@@ -188,7 +188,7 @@ class TrackedDelivery:
         if task.get("git_source") != source:
             raise PlatformError("交付固定的 Git 来源已变化", 409)
 
-    def start(self, state, req, payload):
+    def start(self, state, req, payload, *, repositories=None):
         version = req["active"]
         if version is None or type(payload.get("version")) is not int or payload["version"] != version:
             raise PlatformError("请使用当前已确认的需求版本启动交付")
@@ -198,13 +198,16 @@ class TrackedDelivery:
         project = entity(state["projects"], req["project"], "项目")
         if project["mode"] != "existing":
             raise PlatformError("只有登记已有业务的项目可以使用本地仓库交付")
-        names = [item["name"] for item in project["repos"]]
+        registered = {item["name"]: item for item in project["repos"]}
+        names = list(registered) if repositories is None else repositories
+        if not names or len(names) != len(set(names)) or set(names) - registered.keys():
+            raise PlatformError("交付仓库必须与当前项目登记范围一致", 409)
         baselines = payload.get("baselines", {})
         if not isinstance(baselines, dict) or set(baselines) - set(names):
             raise PlatformError("基线必须与当前项目的登记仓库匹配", 400)
         tasks = []
-        for index, project_repo in enumerate(project["repos"], 1):
-            repo = project_repo["name"]
+        for index, repo in enumerate(names, 1):
+            project_repo = registered[repo]
             binding = self._repository(state["workspace"], repo)
             self.require_source(binding, project_repo)
             head = self._head(binding)

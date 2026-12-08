@@ -209,6 +209,9 @@ def visible_run(state, actor, run):
     if actor.role == "owner":
         return run
     result = dict(run)
+    if "requirement_design" in result and not allowed(state, actor, project,
+            repos=project_repositories(state["projects"][project]), environment="test"):
+        result.pop("requirement_design")
     if not allowed(state, actor, project, environment="test"):
         for field in ("release", "test_approvals", "test_deployment_eligible", "test_commits", "tests", "previous_status"):
             result.pop(field, None)

@@ -20,7 +20,8 @@ from .domain import (
 from .git_workspace import GitWorkspace, segment
 from . import access, deployments, development, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
-from . import requirement_intake
+from . import requirement_design, requirement_intake
+from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
 from .store import Store
@@ -35,7 +36,8 @@ EDITOR = {
     "approve_preproduction", "reject_preproduction", "request_test_approval", "approve_test_approval", "reject_test_approval",
     model_approvals.REQUEST,
     delivery_trace.FEEDBACK, delivery_friction.REVIEW,
-} | delivery_knowledge.EDITOR_ACTIONS | improvement_events.ACTIONS | template_improvements.EDITOR_ACTIONS | {pr_review_automation.RETRY}
+} | delivery_knowledge.EDITOR_ACTIONS | improvement_events.ACTIONS | template_improvements.EDITOR_ACTIONS | {
+    pr_review_automation.RETRY, requirement_design.PREVIEW, requirement_design.REVIEW, requirement_design.SAVE}
 OWNER = {
     "preview_project", "create_project", "sync_git_repository", "promote_skill", "rollback_skill",
     "publish_template", "set_policy", "model_probe", "start_workflow", "retry_workflow", "configure_employees",
@@ -44,7 +46,7 @@ OWNER = {
     "activate_release_skill", "rollback_release_skill", "set_release_skill_policy", "approve_repair_skill", "rollback_repair_skill",
     "set_repair_exploration_policy", "request_known_skill_regression",
     "approve_precheck_skill", "rollback_precheck_skill",
-    precheck_exploration.REQUEST, precheck_exploration.PREVIEW,
+    precheck_exploration.REQUEST, precheck_exploration.PREVIEW, requirement_design.APPROVE,
 } | model_approvals.OWNER_ACTIONS | delivery_knowledge.OWNER_ACTIONS | template_improvements.OWNER_ACTIONS | {
     pr_review_automation.SET_POLICY, conversation_events.SET_POLICY, conversation_events.SET_SEMANTIC_POLICY}
 DELIVERY = {
@@ -423,6 +425,10 @@ class Platform:
         segment(actor.workspace)
         if action == "sync_git_repository":
             return self._sync_git_repository(actor, payload)
+        if action == requirement_design.PREVIEW:
+            with self.store.transaction(write=False) as db:
+                actor = maintenance.refresh_actor(db, actor)
+                return requirement_design.preview(self.store.load(db, actor.workspace) or seed(actor.workspace), actor, payload)
         if action == "preview_requirement_intake" or (action == "apply_requirement_intake" and payload.get("mode") == "reuse"):
             with self.store.transaction(write=False) as db:
                 actor = maintenance.check_actor(db, actor)
@@ -534,7 +540,9 @@ class Platform:
                 elif action == "start_delivery":
                     req = entity(state["requirements"], payload.get("requirement"), "需求")
                     result = (self.delivery.start_delivery(state, payload) if req["sample"]
-                              else self.tracked.start(state, req, payload))
+                              else self._start_tracked_delivery(state, req, payload))
+                elif action in requirement_design.CHANGE_ACTIONS:
+                    result = requirement_design.change(db, state, actor, action, payload)
                 elif action in {"prepare_handoff", "accept_handoff"}:
                     run = self.tracked.find(state, payload.get("run"), current=action == "prepare_handoff")
                     result = getattr(handoff, action)(state, run, payload, actor)
@@ -670,10 +678,35 @@ class Platform:
                     result = {**result, "workflow": workflow.public(result["workflow"])}
             return result
 
+    def _start_tracked_delivery(self, state, req, payload):
+        number = payload.get("version")
+        key = f"{req['id'].lower()}-v{number}"
+        if type(number) is int and number == req["active"] and key in state["runs"]:
+            run = state["runs"][key]
+            if "design_sha256" in payload and payload["design_sha256"] != (run.get("requirement_design") or {}).get("sha256"):
+                raise PlatformError("已有交付使用另一份固定设计", 409)
+            return run
+        design = requirement_design.for_delivery(state, req, payload)
+        if design is None:
+            return self.tracked.start(state, req, payload)
+        baselines = {task["repo"]: task["baseline"] for task in design["tasks"]}
+        if "baselines" in payload and payload["baselines"] != baselines:
+            raise PlatformError("交付基线必须沿用已批准设计", 409)
+        run = self.tracked.start(state, req, {**payload, "baselines": baselines}, repositories=list(baselines))
+        run["requirement_design"] = design
+        return run
+
     def _development_options(self, db, state, run, payload, actor):
         publish = payload.get("publish_pull_requests", False)
         if type(publish) is not bool:
             raise PlatformError("请选择是否发布远程 PR", 400)
+        design = run.get("requirement_design")
+        if design and len(run["tasks"]) > 1:
+            frozen = {task["repo"]: set(task["requires"]) for task in design["tasks"]}
+            supplied = payload.get("dependencies", "")
+            if supplied != "" and {repo: set(needs) for repo, needs in repository_order(frozen, supplied).items()} != frozen:
+                raise PlatformError("仓库依赖必须沿用交付冻结的设计", 409)
+            payload = {**payload, "dependencies": requirement_design.dependency_text(design)}
         configuration = self.development.configure(state["workspace"], run, payload)
         if publish:
             if not configuration:
