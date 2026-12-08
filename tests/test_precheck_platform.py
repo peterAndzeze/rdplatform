@@ -3,6 +3,7 @@
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
@@ -35,6 +36,7 @@ class PlatformPrecheckSkillTests(unittest.TestCase):
         self.owner = Actor("Fixture owner", "precheck-fixture", "owner", "owner-fixture")
         self.reader = Actor("Fixture reader", self.owner.workspace, "editor", "reader-fixture")
         self.selected = []
+        self.actual_strategy = "entrypoint"
         self.baseline_adapter = self.adapter("baseline")
         self.candidate_adapter = self.adapter("entrypoint")
         strategies = {"baseline": (MANIFEST["baseline"], self.baseline_adapter),
@@ -59,8 +61,10 @@ class PlatformPrecheckSkillTests(unittest.TestCase):
         def improve(_model, requirement, _base, files, **_options):
             self.selected.append(strategy)
             feedback = requirement["precheck_feedback"]
-            receipt = {"request": strategy + "-fixture", "precheck_input": {
-                key: feedback[key] for key in ("request", "suite", "check_sha256", "draft_commit")}}
+            actual_strategy = self.actual_strategy if strategy == "entrypoint" else strategy
+            precheck_input = {key: feedback[key] for key in ("request", "suite", "check_sha256", "draft_commit")}
+            receipt = {"request": strategy + "-fixture", "precheck_strategy": actual_strategy,
+                       "precheck_input": precheck_input}
             edit = {"path": "app.py", "old": files["app.py"].rstrip(), "new": "print('new')"}
             return {"edits": [edit]}, receipt
 
@@ -119,6 +123,19 @@ class PlatformPrecheckSkillTests(unittest.TestCase):
             self.platform.store.save(db, self.owner.workspace, state)
         return version["id"]
 
+    def verified_precheck_retry(self):
+        version = self.record_fixture()
+        target, request = self.failed_run(self.project, "Check a later delivery")
+        self.apply("approve_precheck_skill", project=self.project, version=version, generation=0)
+        with patch("rdplatform.development.isolation_available", return_value=True), \
+             patch.object(self.platform.tracked, "check_snapshot", side_effect=self.check_snapshot):
+            self.apply("retry_workflow", run=target, use_precheck_feedback=True, precheck_request=request)
+            while self.platform.dispatch.tick():
+                pass
+        with self.platform.store.transaction(write=False) as db:
+            state = self.platform.store.load(db, self.owner.workspace)
+        return version, target, state
+
     def test_public_approval_and_rollback_persist_with_project_visibility_and_generation_cas(self):
         version = self.record_fixture()
         request = {"project": self.project, "version": version, "generation": 0}
@@ -129,6 +146,7 @@ class PlatformPrecheckSkillTests(unittest.TestCase):
         before = self.platform.view(self.reader)["precheck_skills"][self.project]
         self.assertEqual((before["active"], before["generation"], before["versions"][version]["status"]), ("baseline", 0, "review"))
         self.assertNotIn("evidence", before["versions"][version])
+        self.assertEqual(before["versions"][version]["usage"], [])
 
         for actor, mutation in ((self.reader, {}), (Actor("Fixture stranger", self.owner.workspace, "owner", "stranger"), {}),
                                 (self.owner, {"project": self.other_project}), (self.owner, {"report": {}})):
@@ -138,12 +156,43 @@ class PlatformPrecheckSkillTests(unittest.TestCase):
         self.apply(approve, **request)
         active = self.platform.view(self.reader)["precheck_skills"][self.project]
         self.assertEqual((active["active"], active["generation"], active["versions"][version]["status"]), (version, 1, "active"))
+        self.assertEqual((active["history"][-1]["action"], active["history"][-1]["active_after"]), ("approved", version))
         with self.assertRaises(PlatformError):
             self.apply(rollback, **request)
         self.apply(rollback, **(request | {"generation": 1}))
         restored = self.platform.view(self.owner)["precheck_skills"][self.project]
         self.assertEqual((restored["active"], restored["generation"], restored["versions"][version]["status"]), ("baseline", 2, "rolled_back"))
+        self.assertEqual((restored["history"][-1]["action"], restored["history"][-1]["active_after"]), ("rolled_back", "baseline"))
         self.assertNotIn(self.other_project, self.platform.view(self.owner)["precheck_skills"])
+
+    def test_candidate_version_links_to_its_completed_evaluation(self):
+        first, _ = self.failed_run(self.project, "Check input decoding")
+        second, _ = self.failed_run(self.project, "Check distinct output counters")
+        job = self.apply("request_precheck_evaluation", project=self.project, primary=first,
+                         independent=second, strategy="entrypoint")
+
+        def report(_actor, source, _strategy, **_options):
+            return self.comparison_fixture(source)
+
+        with patch.object(precheck_exploration.Worker, "_run_pair", side_effect=report):
+            self.assertTrue(self.platform.precheck_exploration.tick())
+
+        view = self.platform.view(self.owner)
+        completed = view["precheck_evaluations"][self.project]["jobs"][job["id"]]
+        self.assertEqual(completed["status"], "completed")
+        version = completed["pending_version"]
+        self.assertEqual(view["precheck_skills"][self.project]["versions"][version]["evaluation"], job["id"])
+
+        with self.platform.store.transaction(write=False) as db:
+            state = self.platform.store.load(db, self.owner.workspace)
+        stored = state["precheck_evaluations"][self.project][job["id"]]
+        for key, value in (("status", "running"), ("protocol", "f" * 64)):
+            with self.subTest(key=key):
+                original = stored[key]
+                stored[key] = value
+                ledger = precheck_skills.public(state, self.owner, self.project, MANIFEST)
+                self.assertNotIn("evaluation", ledger["versions"][version])
+                stored[key] = original
 
     def test_development_resolves_only_the_exact_installed_adapter(self):
         initial = precheck_skills.snapshot({}, self.project, MANIFEST)
@@ -176,17 +225,64 @@ class PlatformPrecheckSkillTests(unittest.TestCase):
         self.assertIsNone(self.platform.view(self.owner)["runs"][target]["tasks"][0]["change"])
 
     def test_current_pinned_retry_uses_the_approved_adapter_and_verifies_its_git_candidate(self):
-        version = self.record_fixture()
-        target, request = self.failed_run(self.project, "Check a later delivery")
-        self.apply("approve_precheck_skill", project=self.project, version=version, generation=0)
-
-        with patch("rdplatform.development.isolation_available", return_value=True), \
-             patch.object(self.platform.tracked, "check_snapshot", side_effect=self.check_snapshot):
-            self.apply("retry_workflow", run=target, use_precheck_feedback=True, precheck_request=request)
-            while self.platform.dispatch.tick():
-                pass
-
+        version, target, state = self.verified_precheck_retry()
         run = self.platform.view(self.owner)["runs"][target]
         self.assertEqual(self.selected, ["entrypoint"])
         self.assertEqual(run["status"], "tracked_verified")
-        self.assertEqual(run["validation"][0]["commit"], run["tasks"][0]["change"]["commit"])
+        commit = run["tasks"][0]["change"]["commit"]
+        self.assertEqual(run["validation"][0]["commit"], commit)
+
+        event, = state["delivery_improvements"][target]["events"].values()
+        resolution = event["resolved_by"]
+        trace = state["delivery_interactions"][target][resolution["trace"]]
+        self.assertEqual((event["state"], resolution["commits"], trace["stage"]), ("done", {"local": commit}, "test"))
+        expected = [{"run": target, "requirement": run["requirement"], "requirement_version": run["version"],
+                     "generation": 1, "repo": "local", "commit": commit, "event": event["id"],
+                     "trace": trace["id"], "request": "entrypoint-fixture", "verified_at": trace["at"]}]
+
+        def usage(actor):
+            return self.platform.view(actor)["precheck_skills"][self.project]["versions"][version]["usage"]
+
+        self.assertEqual(usage(self.owner), expected)
+        self.assertNotIn(self.project, self.platform.view(self.reader)["precheck_skills"])
+        grant = {"project": self.project, "kind": "member", "subject": self.reader.identity}
+        self.apply("set_access_grant", **grant, repos=["local"])
+        self.assertNotIn(self.project, self.platform.view(self.reader)["precheck_skills"])
+        self.apply("set_access_grant", **grant, repos=["local"], environments={"test": ["read"]})
+        self.assertEqual(usage(self.reader), expected)
+        self.apply("rollback_precheck_skill", project=self.project, version=version, generation=1)
+        self.assertEqual(usage(self.reader), expected)
+        self.apply("revoke_access_grant", **grant)
+        self.assertNotIn(self.project, self.platform.view(self.reader)["precheck_skills"])
+
+    def test_verified_baseline_fallback_is_not_use_of_the_pinned_version(self):
+        self.actual_strategy = "baseline"
+        version, target, state = self.verified_precheck_retry()
+        event, = state["delivery_improvements"][target]["events"].values()
+        self.assertEqual(state["runs"][target]["status"], "tracked_verified")
+        self.assertEqual(event["state"], "done")
+        ledger = self.platform.view(self.owner)["precheck_skills"][self.project]
+        self.assertEqual(ledger["active"], version)
+        self.assertEqual(ledger["versions"][version]["usage"], [])
+
+    def test_usage_requires_matching_git_resolution_and_activation_proof(self):
+        version, target, state = self.verified_precheck_retry()
+        stages = state["runs"][target]["workflow"]["stages"]
+        development = next(index for index, row in enumerate(stages) if row["id"] == "development")
+        event, = state["delivery_improvements"][target]["events"]
+        trace = state["delivery_improvements"][target]["events"][event]["resolved_by"]["trace"]
+        skill = ("runs", target, "workflow", "stages", development, "receipt", "precheck_skill")
+        resolution = ("delivery_improvements", target, "events", event, "resolved_by")
+        test_trace = ("delivery_interactions", target, trace)
+        for path, value in ((skill + ("protocol_sha256",), "f" * 64), (skill + ("generation",), 2),
+                            (resolution + ("commits", "local"), "a" * 40),
+                            (resolution + ("trace",), "check-unrelated-fixture"),
+                            (test_trace + ("passed",), False)):
+            with self.subTest(path=path):
+                changed = deepcopy(state)
+                parent = changed
+                for key in path[:-1]:
+                    parent = parent[key]
+                parent[path[-1]] = value
+                ledger = precheck_skills.public(changed, self.owner, self.project, MANIFEST)
+                self.assertEqual(ledger["versions"][version]["usage"], [])

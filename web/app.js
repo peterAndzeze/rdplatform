@@ -1322,6 +1322,7 @@ const precheckComparisonReasons = {
 const precheckStrategies = {entrypoint: "按入口定位修复", "structured-v2": "结构化补丁", "contract-guard-v1": "回执边界校验"};
 const precheckHistoryActions = {recorded: "登记待审批版本", approved: "批准并启用", rolled_back: "回退"};
 const precheckVersionLabel = (version) => version === "baseline" ? "基线" : version;
+const precheckEvidencePath = (project, ...parts) => ["capability", project, ...parts].map(encodeURIComponent).join("/");
 
 function precheckComparisonInputs(cases, inputs, jobId) {
   if (!inputs?.length) return "";
@@ -1355,6 +1356,20 @@ function precheckCompatibilityEvidence(compatibility) {
   </details>`;
 }
 
+function precheckSkillUsage(usage) {
+  if (!usage?.length) return "";
+  return `<div class="rail-item"><h3>实际使用回执</h3>${usage.map(row => {
+    const delivery = `${esc(row.requirement)} · v${esc(row.requirement_version)}`;
+    const references = [["事件", row.event], ["轨迹", row.trace], ["模型请求", row.request]];
+    return `<div class="rail-item"><p>${data.runs?.[row.run]
+      ? `<a href="#delivery/${encodeURIComponent(row.run)}">${delivery}</a>` : delivery}
+      · ${esc(row.repo)} · 启用轮次 ${esc(row.generation)}${row.verified_at ? ` · ${esc(time(row.verified_at))}` : ""}</p>
+      <p class="micro">固定提交 · <span class="mono">${esc(row.commit)}</span></p>
+      <p class="micro body-text">${references.filter(([, value]) => value).map(([label, value]) =>
+        `${label} <span class="mono">${esc(value)}</span>`).join(" · ")}</p></div>`;
+  }).join("")}</div>`;
+}
+
 function precheckSkillVersion(project, ledger, version, open) {
   const {active, generation, versions} = ledger;
   const {id, status, previous, available} = version;
@@ -1369,13 +1384,15 @@ function precheckSkillVersion(project, ledger, version, open) {
   const isActive = status === "active" && id === active;
   const hasFallback = previous?.version === "baseline" || fallback?.status === "inactive" && matches(previous, fallback);
   const canRollback = isOwner() && validGeneration && isActive && hasFallback;
+  const path = precheckEvidencePath(project, "skill", id);
+  const evaluation = version.evaluation && data.precheck_evaluations?.[project]?.jobs?.[version.evaluation];
   const comparisons = (version.comparisons ?? []).map((row, index) => {
     const reason = precheckComparisonReasons[row.reason] ?? repairComparisonVerdicts[row.verdict] ?? "结果未确认";
     const run = data.runs?.[row.run];
     return `<div class="rail-item"><p>${index === 0 ? "主评测" : "独立复测"} · ${esc(reason)}</p>
       ${run ? `<a href="#delivery/${encodeURIComponent(row.run)}">查看交付 · ${esc(run.requirement ?? row.run)}</a>` : '<p class="micro">来源交付不可用</p>'}${precheckCompatibilityEvidence(row.compatibility)}</div>`;
   }).join("");
-  return `<details class="details"${open ? " open" : ""}>
+  return `<details class="details" id="${path}" data-precheck-skill="${path}" tabindex="-1"${open ? " open" : ""}>
     <summary>${esc(id)} · ${esc(precheckStrategies[version.strategy] ?? version.strategy)} ·
       ${esc(repairSkillStates[status] ?? status)}${version.created_at ? ` · ${esc(time(version.created_at))}` : ""}</summary>
     <p class="micro">协议制品 SHA-256 · <span class="mono">${esc(version.protocol_sha256)}</span></p>
@@ -1383,7 +1400,9 @@ function precheckSkillVersion(project, ledger, version, open) {
     ${available !== true ? '<p><span class="badge warning">当前协议制品不可用</span></p>' : ""}
     ${status === "review" && !currentBasis ? '<p><span class="badge warning">审批依据已变化</span></p>' : ""}
     ${isActive && !hasFallback ? '<p><span class="badge warning">上一版本制品不可用</span></p>' : ""}
+    ${evaluation ? `<p><a href="#${precheckEvidencePath(project, version.evaluation)}">查看评测 · ${esc(version.evaluation)}</a></p>` : ""}
     ${comparisons}
+    ${precheckSkillUsage(version.usage)}
     ${canApprove || canRollback ? `<div class="rail-item actions">
       ${btn("批准并启用预检 Skill", "approve_precheck_skill", {project, version: id, generation}, "primary small", canApprove)}
       ${btn("回退预检 Skill", "rollback_precheck_skill", {project, version: id, generation}, "small", canRollback)}
@@ -1397,12 +1416,15 @@ function precheckSkillCard(project) {
     .sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""));
   if (!versions.length) return "";
   const history = ledger.history ?? [];
+  const focused = versions.find(({id}) => precheckEvidencePath(project, "skill", id) === location.hash.slice(1));
   return card("单仓预检修复 Skill", `<div class="rail-item actions"><p>生效版本 ·
       <span class="mono">${esc(precheckVersionLabel(ledger.active))}</span> · 启用轮次 ${esc(ledger.generation)}</p></div>
-    ${versions.map((version, index) => precheckSkillVersion(project, ledger, version, index === 0)).join("")}
+    ${versions.map((version, index) => precheckSkillVersion(project, ledger, version, focused ? version === focused : index === 0)).join("")}
     ${history.length ? `<details class="details"><summary>版本操作记录</summary>${[...history].reverse().map((row) =>
-      `<div class="rail-item"><p>${[precheckHistoryActions[row.action] ?? row.action, row.version, row.actor,
-        row.at && time(row.at)].filter(Boolean).map(esc).join(" · ")}</p></div>`).join("")}</details>` : ""}`);
+      `<div class="rail-item"><p>${[precheckHistoryActions[row.action] ?? row.action, row.version,
+        row.generation != null && `启用轮次 ${row.generation}`,
+        row.action === "rolled_back" && row.active_after && `回退至 ${precheckVersionLabel(row.active_after)}`,
+        row.actor, row.at && time(row.at)].filter(Boolean).map(esc).join(" · ")}</p></div>`).join("")}</details>` : ""}`);
 }
 
 function precheckEvaluationCard(project) {
@@ -1429,10 +1451,10 @@ function precheckEvaluationCard(project) {
     execution_unconfirmed: "执行未确认", preview_passed: "仅预检通过", no_precheck: "未取得预检回执"};
   const firstPrecheck = {passed: "通过", failed: "失败", not_run: "未运行", unconfirmed: "未确认"};
   const history = jobs.map(job => {
-    const version = data.precheck_skills?.[project]?.versions[job.pending_version];
+    const version = data.precheck_skills?.[project]?.versions?.[job.pending_version];
     const canRetry = canQueue && strategies.includes(job.strategy) && ["failed", "cancelled"].includes(job.status)
       && job.cases.every(row => runs.some(run => run.key === row.run));
-    return `<div class="rail-item"><div class="actions">${badge(labels[job.status])}
+    return `<div class="rail-item" id="${precheckEvidencePath(project, job.id)}" tabindex="-1"><div class="actions">${badge(labels[job.status])}
     <strong>${esc(precheckStrategies[job.strategy] ?? job.strategy)}</strong>
     <span class="mono">${esc(job.id)}</span></div>
     ${job.cases.map(row => data.runs[row.run] ? `<p><a href="#delivery/${encodeURIComponent(row.run)}">${esc(row.requirement)} · v${esc(row.version)}</a></p>` : "").join("")}
@@ -1445,7 +1467,8 @@ function precheckEvaluationCard(project) {
         arm.elapsed_ms != null ? esc((arm.elapsed_ms / 1000).toFixed(3)) : "—",
       ]))}${precheckCompatibilityEvidence(result.compatibility)}`).join("")}
     ${precheckComparisonInputs(job.cases, job.comparison_inputs, job.id)}
-    ${version ? `<p>${esc(version.id)} · ${esc(repairSkillStates[version.status] ?? version.status)}</p>` : ""}
+    ${version ? `<p><a href="#${precheckEvidencePath(project, "skill", version.id)}">${esc(version.id)}
+      · ${esc(repairSkillStates[version.status] ?? version.status)}</a></p>` : ""}
     ${canRetry ? btn("重新评测", "request_precheck_evaluation", {project, strategy: job.strategy,
       primary: job.cases[0].run, independent: job.cases[1].run, retry_of: job.id}, "small") : ""}</div>`;
   }).join("");
@@ -1683,10 +1706,11 @@ function settings() {
   </div></div></div>`;
 }
 
-function render() {
+function render({followCapabilityLink = false} = {}) {
   if (!data) return;
-  const detailRows = "[data-improvement-child], [data-template-change], [data-precheck-evaluation]";
-  const detailId = element => element.dataset.improvementChild ?? element.dataset.templateChange ?? element.dataset.precheckEvaluation;
+  const detailRows = "[data-improvement-child], [data-template-change], [data-precheck-evaluation], [data-precheck-skill]";
+  const detailId = element => element.dataset.improvementChild ?? element.dataset.templateChange ??
+    element.dataset.precheckEvaluation ?? element.dataset.precheckSkill;
   const expanded = new Set([...app.querySelectorAll(detailRows)].filter(element => element.open).map(detailId));
   const page = currentPage();
   const view = {home: dashboard, requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings}[page];
@@ -1707,6 +1731,11 @@ function render() {
     if (expanded.has(detailId(element))) element.open = true;
   }
   app.setAttribute("aria-busy", "false");
+  if (followCapabilityLink && page === "capability") {
+    const target = document.getElementById(location.hash.slice(1));
+    target?.focus({preventScroll: true});
+    target?.scrollIntoView({block: "nearest"});
+  }
 }
 
 function dialog(title, action, body, payload, submit = "保存") {
@@ -2323,14 +2352,14 @@ async function refreshWorkflows() {
 window.addEventListener("hashchange", () => {
   if (!data) return;
   if (currentPage() === "knowledge") void loadKnowledge();
-  else render();
+  else render({followCapabilityLink: true});
 });
 window.setInterval(refreshWorkflows, 1000);
 async function boot() {
   try {
     data = await api("/api/workspace");
     if (currentPage() === "knowledge") await loadKnowledge();
-    else render();
+    else render({followCapabilityLink: true});
   } catch (error) {
     data = null;
     app.innerHTML = error.status === 401

@@ -12,6 +12,7 @@ from hashlib import sha256
 
 from . import access, delivery_trace, improvement_events, maintenance, precheck_compatibility, precheck_evaluation
 from .domain import PlatformError, activity, entity, now
+from .git_workspace import GIT_OBJECT_ID
 
 
 BASELINE = "baseline"
@@ -295,15 +296,99 @@ def rollback(db, state, actor, payload, manifest):
     return snapshot(state, project, manifest)
 
 
+def _active_after(versions, event):
+    if event["action"] == "approved":
+        return event["version"]
+    if event["action"] == "rolled_back":
+        return versions[event["version"]]["previous"]["version"]
+
+
+def _verified_use(state, run, versions, activations):
+    flow = run.get("workflow") or {}
+    if run.get("kind") != "tracked" or len(run["tasks"]) != 1 or len(run.get("validation") or ()) != 1:
+        return None
+    step = next((row for row in flow.get("stages", ()) if row["id"] == "development"), {})
+    receipt = step.get("receipt") or {}
+    pin = receipt.get("precheck_skill") or {}
+    generation, version = pin.get("generation"), pin.get("version")
+    entry = versions.get(version)
+    if (step.get("status") != "completed" or not entry or type(generation) is not int
+            or activations.get(generation) != version
+            or receipt.get("precheck_strategy") != entry["strategy"]
+            or pin != _pin(version, entry["strategy"], entry["protocol_sha256"], generation)):
+        return None
+
+    task, = run["tasks"]
+    tested, = run["validation"]
+    repo, base = task["repo"], task["base"]
+    change = task.get("change") or {}
+    commit, request = receipt.get("commit"), delivery_trace.request_id(receipt.get("request"))
+    check = receipt.get("check") or {}
+    failure = receipt.get("precheck_input") or {}
+    suite = failure.get("suite")
+    if (not isinstance(commit, str) or not GIT_OBJECT_ID.fullmatch(commit) or not request or not suite
+            or request == failure.get("request") or not all(failure.get(key) for key in improvement_events.PRECHECK_INPUT_FIELDS)
+            or (receipt.get("repo"), receipt.get("base"), check.get("suite")) != (repo, base, suite)
+            or type(check.get("returncode")) is not int or check["returncode"] != 0
+            or (change.get("commit"), change.get("candidate_ref")) != (commit, f"refs/ai-rd/{state['workspace']}/{run['key']}/{commit}")
+            or (tested.get("repo"), tested.get("commit"), tested.get("input"), tested.get("suite")) != (repo, commit, "git_archive", suite)
+            or tested.get("passed") is not True or type(tested.get("returncode")) is not int or tested["returncode"] != 0):
+        return None
+
+    board = state.get("delivery_improvements", {}).get(run["key"], {})
+    recovery = step.get("precheck_recovery") or {}
+    event = board.get("events", {}).get(recovery.get("event")) or {}
+    evidence, resolution = event.get("evidence") or {}, event.get("resolved_by") or {}
+    commits = {repo: commit}
+    if ((recovery.get("commit"), recovery.get("request")) != (commit, request)
+            or (event.get("source"), event.get("state"), event.get("active")) != (improvement_events.MODEL_PRECHECK, "done", True)
+            or (evidence.get("repo"), evidence.get("base")) != (repo, base)
+            or any(evidence.get(key) != failure[key] for key in improvement_events.PRECHECK_INPUT_FIELDS)
+            or (resolution.get("request"), resolution.get("commits")) != (request, commits)):
+        return None
+    trace = delivery_trace.evidence(state, run).get(resolution.get("trace")) or {}
+    if ((trace.get("kind"), trace.get("stage"), trace.get("round"), trace.get("commits"))
+            != ("check", "test", flow["round"], commits)
+            or trace.get("passed") is not True or trace.get("git_checks", {}).get("repo:" + repo) is not True):
+        return None
+    return version, {"run": run["key"], "requirement": run["requirement"], "requirement_version": run["version"],
+                     "generation": generation, "repo": repo, "commit": commit, "event": event["id"],
+                     "trace": trace["id"], "request": request, "verified_at": trace["at"]}
+
+
 def public(state, actor, project, manifest):
     ledger = _ledger(state, project)
     row = state["projects"].get(project)
     if (not ledger or not row or actor.workspace != state["workspace"]
             or not access.allowed(state, actor, project, repos=access.project_repositories(row), environment="test")):
         return None
-    visible = {key: {**_public_version(version), "available": manifest.get(version["strategy"]) == version["protocol_sha256"]}
+    visible = {key: {**_public_version(version), "available": manifest.get(version["strategy"]) == version["protocol_sha256"], "usage": []}
                for key, version in ledger["versions"].items() if access.allowed(
                    state, actor, project, repos={item["source"]["checkpoint"]["repo"] for item in version["evidence"]},
                    environment="test")}
+    history, activations = [], {}
+    for event in ledger["history"]:
+        target = _active_after(ledger["versions"], event)
+        if target is not None:
+            activations[event["generation"]] = target
+        if event["version"] in visible:
+            history.append({**event, **({"active_after": target} if target is not None else {})})
+
+    for key, job in state.get("precheck_evaluations", {}).get(project, {}).items():
+        version = visible.get(job.get("pending_version"))
+        if (job["status"] == "completed" and version and "evaluation" not in version
+                and job["protocol"] == version["protocol_sha256"] and job["strategy"] == version["strategy"]
+                and access.allowed(state, actor, project, repos={case["repo"] for case in job["cases"]}, environment="test")):
+            version["evaluation"] = key
+
+    if activations and visible:
+        for run in state["runs"].values():
+            if (access.project_for_run(state, run) == project
+                    and access.allowed(state, actor, project, repos=access.repositories(run), environment="test")
+                    and (use := _verified_use(state, run, visible, activations))):
+                version, proof = use
+                visible[version]["usage"].append(proof)
+        for version in visible.values():
+            version["usage"].sort(key=lambda use: (use["verified_at"], use["run"]), reverse=True)
     return {"active": ledger["active"], "generation": ledger["generation"],
-            "history": deepcopy([event for event in ledger["history"] if event["version"] in visible]), "versions": visible}
+            "history": history, "versions": visible}
