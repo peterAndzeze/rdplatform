@@ -80,6 +80,28 @@ def _read_replies(stream, replies):
         replies.put(None)
 
 
+def _lease_poll(lease_expired):
+    next_check = monotonic() + LEASE_POLL_SECONDS if lease_expired is not None else math.inf
+
+    def poll(current):
+        nonlocal next_check
+        if current >= next_check:
+            if lease_expired():
+                raise ClientStalled("lease_timeout")
+            next_check = monotonic() + LEASE_POLL_SECONDS
+        return next_check
+
+    return poll
+
+
+def _send_wait(deadline, poll_lease):
+    current = monotonic()
+    if current >= deadline:
+        raise ClientStalled("send_timeout")
+    wake = min(deadline, poll_lease(current))
+    return min(PIPE_POLL_SECONDS, max(0, wake - monotonic()))
+
+
 def _stop(process):
     try:
         if process.poll() is None:
@@ -189,10 +211,10 @@ class Client:
                 self._retire(process)
                 raise
 
-    def _send_job(self, process, job, deadline):
+    def _send_job(self, process, job, deadline, poll_lease):
         message = {"op": "run", "job": asdict(job)}
         if os.name != "posix":
-            self._send_blocking_pipe(process, message, deadline)
+            self._send_blocking_pipe(process, message, deadline, poll_lease)
             return
         data = _packet(message)
         with self._lifecycle:
@@ -206,10 +228,7 @@ class Client:
                 with self._lifecycle:
                     if self._process is not process:
                         raise ClientInterrupted("本机执行客户端已关闭")
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise ClientStalled("send_timeout")
-                if not selector.select(min(remaining, PIPE_POLL_SECONDS)):
+                if not selector.select(_send_wait(deadline, poll_lease)):
                     continue
                 with self._lifecycle:
                     if self._process is not process:
@@ -222,7 +241,7 @@ class Client:
                     raise OSError("无法写入执行客户端管道")
                 data = data[count:]
 
-    def _send_blocking_pipe(self, process, message, deadline):
+    def _send_blocking_pipe(self, process, message, deadline, poll_lease):
         # Platforms without selectable anonymous pipes still have a bounded supervisor wait.
         results = SimpleQueue()
 
@@ -239,36 +258,25 @@ class Client:
             with self._lifecycle:
                 if self._process is not process:
                     raise ClientInterrupted("本机执行客户端已关闭")
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise ClientStalled("send_timeout")
             try:
-                error = results.get(timeout=min(remaining, PIPE_POLL_SECONDS))
+                error = results.get(timeout=_send_wait(deadline, poll_lease))
             except Empty:
                 continue
             if error is not None:
                 raise error
             return
 
-    def _wait_for_job(self, replies, job, hard_deadline, lease_expired):
+    def _wait_for_job(self, replies, job, hard_deadline, poll_lease):
         done = {"op": "done", "lease": job.lease}
         progress = {"op": "progress", "lease": job.lease}
         idle_deadline = monotonic() + self.idle_timeout
-        next_lease_check = monotonic() + LEASE_POLL_SECONDS
         while True:
             current = monotonic()
             if current >= hard_deadline:
                 raise ClientStalled("job_timeout")
             if current >= idle_deadline:
                 raise ClientStalled("progress_timeout")
-            if lease_expired is not None and current >= next_lease_check:
-                if lease_expired():
-                    raise ClientStalled("lease_timeout")
-                next_lease_check = monotonic() + LEASE_POLL_SECONDS
-                continue
-            deadline = min(hard_deadline, idle_deadline)
-            if lease_expired is not None:
-                deadline = min(deadline, next_lease_check)
+            deadline = min(hard_deadline, idle_deadline, poll_lease(current))
             try:
                 reply = replies.get(timeout=max(0, deadline - monotonic()))
             except Empty:
@@ -288,8 +296,9 @@ class Client:
             try:
                 started = monotonic()
                 hard_deadline = started + self.job_timeout
-                self._send_job(process, job, min(hard_deadline, started + self.idle_timeout))
-                self._wait_for_job(replies, job, hard_deadline, lease_expired)
+                poll_lease = _lease_poll(lease_expired)
+                self._send_job(process, job, min(hard_deadline, started + self.idle_timeout), poll_lease)
+                self._wait_for_job(replies, job, hard_deadline, poll_lease)
             except (OSError, ValueError) as error:
                 self._retire(process)
                 raise ClientInterrupted("本机执行客户端通信中断") from error

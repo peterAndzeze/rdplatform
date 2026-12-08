@@ -327,6 +327,7 @@ class Platform:
             workspace["runs"][key] = run
         if "mode" in workspace["native_dispatch"]:
             workspace["native_dispatch"]["queue"] = workflow.queue_metrics(visible_workflows)
+            workspace["native_dispatch"].update(self.dispatch.visible_dispatch(state, visible_workflows))
         for environment, field in (("test", "test_environments"), ("preproduction", "preproduction_environments")):
             workspace[field] = {
                 key: promotions.public_environment(env) if environment == "preproduction" else env

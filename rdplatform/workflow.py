@@ -31,6 +31,7 @@ QUEUE_WATCH_SECONDS = 5
 CI_RECHECK_SECONDS = 5
 CI_FAILURE_RECHECK_SECONDS = 30
 CI_UNAVAILABLE_RECHECK_DELAYS = (5, 15, 30, 60)
+_DRAIN_REQUIRED = object()
 STAGES = (
     ("product", "产品", "冻结本轮需求版本和验收范围"),
     ("development", "业务系统开发", "接手研发任务，等待绑定仓库的实际提交"),
@@ -385,6 +386,9 @@ class Dispatcher:
         self.workers = self._worker_count(workers)
         self._claim_lock = Lock()
         self._running = {}
+        self._workspace_cursor = None
+        self._draining = None
+        self._client_assignments = {}
         self.clients = ()
 
     def capacity(self):
@@ -404,6 +408,29 @@ class Dispatcher:
     def close_clients(self):
         for client in self.clients:
             client.close()
+
+    def visible_dispatch(self, state, runs):
+        """Project process state without disclosing work in inaccessible scopes."""
+        visible = {run["key"]: run for run in runs}
+        assignments = self._client_assignments
+        slots = []
+        for client in self.clients:
+            if not (identifier := getattr(client, "identifier", None)):
+                continue
+            row = {"id": identifier, "status": "online" if client.online else "offline"}
+            job = assignments.get(identifier)
+            if (row["status"] == "online" and job and job.workspace == state["workspace"]
+                    and job.run in visible and self._leased_run(state, job)):
+                row.update(status="working", run=job.run, stage=job.stage)
+            slots.append(row)
+        result = {"client_slots": slots} if slots else {}
+        if held := self._draining:
+            workspace, key, stage = held
+            flow = (visible.get(key) or {}).get("workflow", {})
+            step = next((row for row in flow.get("stages", ()) if row["status"] != "completed"), {})
+            if workspace == state["workspace"] and flow.get("status") == "active" and step.get("id") == stage:
+                result["draining"] = {"run": key, "stage": stage}
+        return result
 
     @staticmethod
     def _worker_count(workers):
@@ -425,23 +452,46 @@ class Dispatcher:
     def advance(self, *, running=(), busy_runtimes=(), executor=None):
         """Persist a state change before handing off execution to a worker."""
         with self.store.transaction() as db:
-            for workspace in self.store.workspaces(db):
-                state = self.store.load(db, workspace)
-                for run in state["runs"].values():
-                    if (run["status"] == "superseded" or not run.get("workflow")
-                            or (workspace, run["key"]) in running):
-                        continue
-                    changed, job = self._advance_run(db, state, run, busy_runtimes, bool(running))
-                    if changed:
-                        if job is not None:
-                            step = self._job_step(run, job)
-                            if executor:
-                                step["executor"] = executor
-                            else:
-                                step.pop("executor", None)
-                        self.store.save(db, workspace, state)
-                        return changed, job
+            reserved = self._draining
+            for state, run in self._dispatch_order(db, reserved):
+                workspace = state["workspace"]
+                if (run["status"] == "superseded" or not run.get("workflow")
+                        or (workspace, run["key"]) in running):
+                    continue
+                changed, job = self._advance_run(db, state, run, busy_runtimes, bool(running))
+                if job is _DRAIN_REQUIRED:
+                    self._draining = workspace, run["key"], "development"
+                    return False, None
+                if changed:
+                    if job is not None:
+                        step = self._job_step(run, job)
+                        if executor:
+                            step["executor"] = executor
+                        else:
+                            step.pop("executor", None)
+                    self.store.save(db, workspace, state)
+                    self._workspace_cursor = workspace
+                    self._draining = None
+                    return changed, job
+            self._draining = None
         return False, None
+
+    def _dispatch_order(self, db, reserved):
+        workspaces = self.store.workspaces(db)
+        if self._workspace_cursor in workspaces:
+            offset = workspaces.index(self._workspace_cursor) + 1
+            workspaces = workspaces[offset:] + workspaces[:offset]
+        preferred_state = None
+        preferred = reserved[:2] if reserved else None
+        if preferred and preferred[0] in workspaces:
+            preferred_state = self.store.load(db, preferred[0])
+            if run := preferred_state["runs"].get(preferred[1]):
+                yield preferred_state, run
+        for workspace in workspaces:
+            state = preferred_state if preferred_state and preferred[0] == workspace else self.store.load(db, workspace)
+            for key, run in state["runs"].items():
+                if (workspace, key) != preferred:
+                    yield state, run
 
     def _advance_run(self, db, state, run, busy_runtimes, has_running):
         flow = run["workflow"]
@@ -518,9 +568,22 @@ class Dispatcher:
         assigned = _assignment_authorized(state, run, step, lease)
         if (assigned and lease["until"] > time()) or step.get("lock_retry_at", 0) > time():
             return False, None
+        assignee = step.get("assignee")
+        assigned_to_employee = _stage_allowed(state, run, step, assignee)
+        employee = assignee if assigned_to_employee else (
+            {key: repair["authorization"][key] for key in ("id", "name", "role")}
+            if repair and step["id"] == "development" else _eligible(state, run, step))
         if step["id"] == "development" and (configuration := flow.get("development")):
-            if has_running and self._exclusive_development(configuration):
-                return False, None
+            if has_running and employee and self._exclusive_development(configuration):
+                try:
+                    self.require_recovery_scope(db, state, run, step)
+                except PlatformError as failure:
+                    step.pop("lease", None)
+                    if repair:
+                        repair.update(status="failed", error=str(failure), retryable=False, completed_at=now())
+                    self._block(state, run, step, str(failure), _actor(employee, state["workspace"]))
+                    return True, None
+                return False, _DRAIN_REQUIRED
             # Keep another developer from waiting in the same Qwen runtime's response timeout.
             if busy_runtimes and not step.get("publication") and self._runtime_key(configuration) in busy_runtimes:
                 return False, None
@@ -528,11 +591,7 @@ class Dispatcher:
             return True, None
         step.pop("lease", None)
         reassigned = False
-        if not _stage_allowed(state, run, step, step.get("assignee")):
-            if repair and step["id"] == "development":
-                employee = {key: repair["authorization"][key] for key in ("id", "name", "role")}
-            else:
-                employee = _eligible(state, run, step)
+        if not assigned_to_employee:
             if employee is None:
                 if status != "waiting_employee":
                     for field in ("assignee", "handoff", "accepted_at"):
@@ -1225,6 +1284,8 @@ class Dispatcher:
             configuration = job.snapshot.get("development")
             runtime = self._runtime_key(configuration) if configuration and not job.snapshot.get("publication") else None
             self._running[key] = runtime, bool(configuration and self._exclusive_development(configuration))
+            if client is not None:
+                self._client_assignments = {**self._client_assignments, client.identifier: job}
         try:
             if client is None:
                 self._run_job(job)
@@ -1241,6 +1302,9 @@ class Dispatcher:
         finally:
             with self._claim_lock:
                 del self._running[key]
+                if client is not None:
+                    self._client_assignments = {name: assigned for name, assigned in self._client_assignments.items()
+                                                if name != client.identifier}
         return changed
 
     def _run_job(self, job):

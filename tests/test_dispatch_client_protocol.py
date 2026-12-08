@@ -222,6 +222,21 @@ class DispatchClientProtocolTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 3)
         self.assertFalse(client.online)
 
+    def test_blocked_job_write_retires_client_when_the_durable_lease_expires(self):
+        marker = self.directory / "lease-expired-while-writing"
+        client = self.client("partial-input", script=WATCHDOG_SCRIPT, script_args=(str(marker),),
+                             idle_timeout=1, job_timeout=2)
+        job = StageJob("fixture", "req-fixture-v1", 1, "send-lease", 0, {"source": "x" * (1 << 20)}, "test")
+
+        with patch("rdplatform.dispatch_clients.LEASE_POLL_SECONDS", 0.025):
+            with self.assertRaises(dispatch_clients.ClientStalled) as error:
+                client.run(job, lease_expired=marker.exists)
+
+        self.assertEqual(marker.read_text(), "received")
+        self.assertEqual(error.exception.reason, "lease_timeout")
+        self.assertEqual(client.watchdog["stalls"], 1)
+        self.assertFalse(client.online)
+
     def test_close_interrupts_a_blocked_job_write(self):
         marker = self.directory / "started-reading"
         client = self.client("partial-input", script=WATCHDOG_SCRIPT, script_args=(str(marker),))

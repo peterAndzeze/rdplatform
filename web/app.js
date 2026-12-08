@@ -40,6 +40,7 @@ const labels = {
   flow_waiting_ci: ["等待远程 CI", "warning"], flow_waiting_executor: ["等待运行锁释放", "warning"],
   flow_testing: ["正在测试", "info"], flow_integrating: ["正在联调", "info"], flow_publishing: ["正在登记候选", "info"], flow_developing: ["模型开发中", "info"], flow_failed: ["执行失败", "danger"],
   flow_waiting_retry: ["等待重试", "warning"], flow_superseded: ["历史轮次", ""],
+  dispatch_client_online: ["在线", "success"], dispatch_client_working: ["执行中", "info"], dispatch_client_offline: ["离线", "danger"],
   template_conflict: ["冲突待处理", "warning"],
   test_deploy_queued: ["等待部署", "info"], test_deploy_installing: ["安装制品中", "info"],
   test_deploy_accepting: ["测试环境验收中", "info"], test_deploy_rolling_back: ["自动回滚中", "warning"],
@@ -1120,8 +1121,27 @@ async function loadKnowledge(filters = knowledgeFilters) {
   }
 }
 
+function dispatchRunLink(run) {
+  const title = data.requirements[run.requirement]?.title ?? run.requirement;
+  return `<a href="#delivery/${encodeURIComponent(run.key)}">${esc(title)}</a> · v${esc(run.version)}`;
+}
+
+function dispatchClientTable(slots, deliveries) {
+  if (!Array.isArray(slots)) return "";
+  const rows = slots.flatMap((slot) => {
+    if (typeof slot?.id !== "string" || !slot.id.trim() || !["online", "working", "offline"].includes(slot.status)) return [];
+    const run = slot.status === "working" && deliveries.find((item) => item.key === slot.run && item.workflow.status === "active");
+    const step = run ? run.workflow.stages.find((item) => item.id === slot.stage &&
+      item.executor?.transport === "process" && item.executor.id === slot.id) : null;
+    const status = slot.status === "working" && !step ? "online" : slot.status;
+    return [[`<span class="mono">${esc(slot.id)}</span>`, badge("dispatch_client_" + status),
+      step ? `${dispatchRunLink(run)}<small>${esc(step.role)}</small>` : "—"]];
+  });
+  return rows.length ? table(["执行客户端", "状态", "当前可见交付"], rows) : "";
+}
+
 function employeeDispatch(deliveries) {
-  const {workers, local_model_slots: modelSlots, mode, clients, queue, watchdog} = data.native_dispatch ?? {};
+  const {workers, local_model_slots: modelSlots, mode, clients, client_slots: slots, queue, watchdog, draining} = data.native_dispatch ?? {};
   if (![workers, modelSlots].every((number) => Number.isSafeInteger(number) && number > 0)) return "";
   const clientStatus = mode === "process" && Number.isSafeInteger(clients?.online) && Number.isSafeInteger(clients?.configured)
     && clients.configured > 0 && clients.online >= 0 && clients.online <= clients.configured
@@ -1141,13 +1161,14 @@ function employeeDispatch(deliveries) {
     const step = run.workflow.stages.find((stage) => stage.status !== "completed");
     const recoveryBlocked = run.workflow.status === "blocked" && recoveryBlocksOrdinaryRetry(step);
     if (!step || (run.workflow.status !== "active" && !recoveryBlocked)) return [];
-    const title = data.requirements[run.requirement]?.title ?? run.requirement;
     const status = step.status === "queued" ? "等待派发" : badge("flow_" + step.status);
-    return [[`<a href="#delivery/${encodeURIComponent(run.key)}">${esc(title)}</a> · v${esc(run.version)}`,
-      esc(step.role), status + workflowExecutorNote(step.executor) + workflowRecoveryNote(step.recovery) + workflowHandoverButton(run, step)]];
+    const reservation = mode === "process" && run.workflow.status === "active" && draining?.run === run.key && draining.stage === step.id
+      ? '<p class="micro">等待正在执行的任务结束，再独占执行</p>' : "";
+    return [[dispatchRunLink(run), esc(step.role), status + reservation + workflowExecutorNote(step.executor) +
+      workflowRecoveryNote(step.recovery) + workflowHandoverButton(run, step)]];
   });
   return card("岗位派发", `<div class="stack"><p>岗位并发上限 <strong>${workers}</strong> · 本机 Qwen 每实例开发任务上限 <strong>${modelSlots}</strong></p>
-    ${clientStatus}${watchdogStatus}${queueStatus}
+    ${clientStatus}${watchdogStatus}${mode === "process" ? dispatchClientTable(slots, deliveries) : ""}${queueStatus}
     ${rows.length ? table(["需求版本", "当前岗位", "状态"], rows) : empty("当前可见范围内暂无进行中或需要处理的岗位交付。")}</div>`);
 }
 
