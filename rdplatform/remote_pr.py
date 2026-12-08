@@ -5,8 +5,11 @@ import os
 import re
 import subprocess
 from dataclasses import asdict, dataclass
+from errno import EHOSTUNREACH, ENETDOWN, ENETUNREACH
 from hashlib import sha256
-from urllib.error import URLError
+from http.client import IncompleteRead
+from socket import EAI_AGAIN, gaierror
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener
 
@@ -20,14 +23,20 @@ REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 FAILURE_CONCLUSIONS = {"failure", "timed_out", "action_required"}
 PENDING_STATES = {"queued", "in_progress", "requested", "waiting", "pending"}
+TRANSIENT_CI_HTTP_STATUS = {408, 500, 502, 503, 504}
+MAX_API_RESPONSE_BYTES = 1_048_576
 
 
 class CIPending(PlatformError):
-    pass
+    priority = 0
 
 
 class CIFailed(CIPending):
-    pass
+    priority = 1
+
+
+class CIUnavailable(CIPending):
+    priority = 2
 
 
 @dataclass(frozen=True)
@@ -93,7 +102,8 @@ def plan(tracked, workspace, tasks):
     return frozen
 
 
-def _request(config, path, *, query=None, payload=None):
+def _request(config, path, *, query=None, payload=None, ci_read=False):
+    ci_read = ci_read and payload is None
     url = f"{config.api_url}/repos/{config.repository}{path}"
     if query:
         url += "?" + urlencode(query)
@@ -110,12 +120,32 @@ def _request(config, path, *, query=None, payload=None):
     try:
         request = Request(url, headers=headers, data=data)
         with build_opener(NoRedirect).open(request, timeout=8) as response:
-            raw = response.read(1_048_577)
-        if len(raw) > 1_048_576:
+            declared_size = response.length if ci_read else None
+            if declared_size is not None and declared_size > MAX_API_RESPONSE_BYTES:
+                raise ValueError("response exceeds limit")
+            raw = response.read(MAX_API_RESPONSE_BYTES + 1)
+            if declared_size is not None and len(raw) < declared_size:
+                raise IncompleteRead(raw, declared_size - len(raw))
+        if len(raw) > MAX_API_RESPONSE_BYTES:
             raise ValueError("response exceeds limit")
         return json.loads(raw)
-    except (OSError, ValueError, URLError) as error:
+    except (OSError, ValueError, IncompleteRead) as error:
+        if isinstance(error, HTTPError):
+            error.close()
+        if ci_read and _temporary_ci_error(error):
+            raise CIUnavailable(f"托管 CI 核验暂不可用 · {config.repository}", 502) from error
+        if isinstance(error, IncompleteRead):
+            raise
         raise PlatformError("远程 PR 或 CI 服务未返回可验证回执", 502) from error
+
+
+def _temporary_ci_error(error):
+    if isinstance(error, HTTPError):
+        return error.code in TRANSIENT_CI_HTTP_STATUS
+    reason = error.reason if isinstance(error, URLError) else error
+    return (isinstance(reason, (ConnectionError, TimeoutError, IncompleteRead))
+            or isinstance(reason, gaierror) and reason.errno == EAI_AGAIN
+            or isinstance(reason, OSError) and reason.errno in {EHOSTUNREACH, ENETDOWN, ENETUNREACH})
 
 
 def _read_ref(binding, ref, *, write=False):
@@ -327,7 +357,7 @@ def verify_bundle(tracked, workspace, run, tasks, policy, delivery, current, *, 
         except CIPending as error:
             if observations is None:
                 raise
-            if pending is None or isinstance(error, CIFailed) and not isinstance(pending, CIFailed):
+            if pending is None or error.priority > pending.priority:
                 pending = error
         else:
             receipts.append({**target, "runs": checks})
@@ -337,31 +367,37 @@ def verify_bundle(tracked, workspace, run, tasks, policy, delivery, current, *, 
     return {"group": expected, "repositories": receipts, "at": now()}
 
 
-def _latest_ci(config, target, workflow, known):
+def _latest_ci(config, target, workflow, known, *, ci_read):
     page = _request(config, f"/actions/workflows/{workflow}/runs", query={
-        "branch": target["branch"], "head_sha": target["commit"], "event": "push", "per_page": 100})
+        "branch": target["branch"], "head_sha": target["commit"], "event": "push", "per_page": 100}, ci_read=ci_read)
     runs = page.get("workflow_runs") if isinstance(page, dict) else None
-    if not isinstance(runs, list) or type(page.get("total_count", len(runs))) is not int:
+    if (not isinstance(runs, list) or any(not isinstance(row, dict) for row in runs)
+            or type(page.get("total_count", len(runs))) is not int):
         raise PlatformError("远程 CI 回执格式不合法", 409)
     if page.get("total_count", len(runs)) > len(runs):
         raise PlatformError("远程 CI 匹配记录过多，无法确定最近一次尝试", 409)
-    matching = [row for row in runs if isinstance(row, dict) and type(row.get("workflow_id")) is int and row["workflow_id"] == workflow
-                and row.get("head_sha") == target["commit"] and row.get("head_branch") == target["branch"]
-                and row.get("event") == "push" and _matches_repo(row.get("repository"), config.repository)
-                and _matches_repo(row.get("head_repository"), config.repository)
-                and type(row.get("id")) is int and row["id"] > 0
-                and type(row.get("run_attempt")) is int and row["run_attempt"] > 0]
+    scoped = [row for row in runs if row.get("head_sha") == target["commit"]
+              and row.get("head_branch") == target["branch"] and row.get("event") == "push"
+              and _matches_repo(row.get("repository"), config.repository)
+              and _matches_repo(row.get("head_repository"), config.repository)]
+    if any(type(row.get("workflow_id")) is not int or row["workflow_id"] <= 0 for row in scoped):
+        raise PlatformError("远程 CI 回执格式不合法", 409)
+    matching = [row for row in scoped if row["workflow_id"] == workflow]
+    if any(type(row.get(field)) is not int or row[field] <= 0 for row in matching for field in ("id", "run_attempt")):
+        raise PlatformError("远程 CI 回执格式不合法", 409)
     if not matching:
         raise CIPending(f"等待固定候选提交的 CI · {config.repository} · {workflow}", 409)
     recent = max(matching, key=ci_order)
     if sum(ci_order(row) == ci_order(recent) for row in matching) != 1:
         raise PlatformError("同一 CI 运行轮次返回了多份回执", 409)
     status = recent.get("status")
+    if not isinstance(status, str):
+        raise PlatformError("远程 CI 回执状态不合法", 409)
     conclusion = recent.get("conclusion") if status == "completed" else None
     if known and (ci_order(recent) < ci_order(known) or ci_order(recent) == ci_order(known)
                   and known["status"] == "completed" and (status, conclusion) != ("completed", known["conclusion"])):
         raise CIPending(f"远程 CI 返回较早或冲突的回执，等待已确认轮次 · {config.repository} · {workflow}", 409)
-    if not isinstance(status, str) or status not in PENDING_STATES | {"completed"}:
+    if status not in PENDING_STATES | {"completed"}:
         raise PlatformError("远程 CI 回执状态不合法", 409)
     if status == "completed" and (not isinstance(conclusion, str) or conclusion not in FAILURE_CONCLUSIONS | {"success"}):
         raise PlatformError(f"固定候选提交的远程 CI 未通过 · {config.repository} · {workflow}", 409)
@@ -387,7 +423,9 @@ def ci_floor(checks):
 
 def verify_ci(config, target, current, *, observations=None, known=None):
     current()
-    pull = _request(config, f"/pulls/{target['pull']}")
+    # Only the running review/test dispatcher has a persisted retry budget.
+    ci_read = observations is not None
+    pull = _request(config, f"/pulls/{target['pull']}", ci_read=ci_read)
     if _verified_pull(config, pull, target) != target["pull"]:
         raise PlatformError("远程 PR 编号不一致", 409)
     result = []
@@ -395,11 +433,12 @@ def verify_ci(config, target, current, *, observations=None, known=None):
     for workflow in config.workflows:
         current()
         try:
-            receipt = _latest_ci(config, target, workflow, (known or {}).get(workflow))
+            receipt = _latest_ci(config, target, workflow, (known or {}).get(workflow), ci_read=ci_read)
         except CIPending as error:
             if observations is None:
                 raise
-            pending = pending or error
+            if pending is None or error.priority > pending.priority:
+                pending = error
             continue
         if observations is not None:
             observations.append({**target, "receipt": receipt})
@@ -408,9 +447,11 @@ def verify_ci(config, target, current, *, observations=None, known=None):
             if observations is None:
                 raise pending
         elif receipt["conclusion"] in FAILURE_CONCLUSIONS:
-            pending = CIFailed(f"固定候选提交的远程 CI 未通过，等待同组重跑 · {config.repository} · {workflow}", 409)
+            failure = CIFailed(f"固定候选提交的远程 CI 未通过，等待同组重跑 · {config.repository} · {workflow}", 409)
             if observations is None:
-                raise pending
+                raise failure
+            if pending is None or failure.priority >= pending.priority:
+                pending = failure
         else:
             result.append(receipt)
     if pending:

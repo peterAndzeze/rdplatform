@@ -3,7 +3,9 @@ import json
 import os
 from dataclasses import replace
 from hashlib import sha256
+from http.client import HTTPResponse
 from http.server import ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 import subprocess
 import sys
@@ -13,10 +15,10 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from rdplatform import access, maintenance, pr_review_automation, remote_pr
+from rdplatform import access, maintenance, pr_review_automation, remote_pr, workflow
 from rdplatform.checks import isolated_command, isolation_available
 from rdplatform.domain import Actor, PlatformError
 from rdplatform.git_workspace import GitWorkspace
@@ -27,6 +29,26 @@ from tests.test_remote_git import GitHTTP
 
 
 class RemoteCIReceiptTests(unittest.TestCase):
+    def test_ci_retries_truncated_transport_but_rejects_complete_invalid_payloads(self):
+        config = remote_pr.Publication("http://127.0.0.1:8080", "team/engine", "ai-rd", (19,), None, None)
+        cases = [
+            (b"Content-Length: 9\r\n\r\n{}", True),
+            (b"Transfer-Encoding: chunked\r\n\r\n9\r\n{}", True),
+            (b"Content-Length: 1\r\n\r\n{", False),
+            (b"Content-Length: 1048577\r\n\r\n{}", False),
+        ]
+        for payload, temporary in cases:
+            with self.subTest(payload=payload):
+                connection = Mock()
+                connection.makefile.return_value = BytesIO(b"HTTP/1.1 200 OK\r\n" + payload)
+                response = HTTPResponse(connection)
+                response.begin()
+                with patch.object(remote_pr, "build_opener") as opener:
+                    opener.return_value.open.return_value = response
+                    with self.assertRaises(PlatformError) as error:
+                        remote_pr._request(config, "/pulls/4", ci_read=True)
+                self.assertEqual(isinstance(error.exception, remote_pr.CIUnavailable), temporary)
+
     def test_ci_requires_exact_repository_branch_commit_and_trusted_workflow(self):
         context = {"repository": "team/engine", "branch": "ai-rd/eng/test", "commit": "b" * 40,
                    "base": "a" * 40, "target": "main", "pull": 4}
@@ -44,6 +66,19 @@ class RemoteCIReceiptTests(unittest.TestCase):
             evidence = remote_pr.verify_ci(config, context, lambda: None)
         self.assertEqual(evidence[0]["head_sha"], context["commit"])
         self.assertEqual(evidence[0]["id"], 51)
+
+        for invalid in (None, {**current, "id": None}, {**current, "run_attempt": True},
+                        {**current, "workflow_id": "19"}):
+            with self.subTest(invalid=invalid), patch.object(remote_pr, "_request",
+                    side_effect=[pull, {"workflow_runs": [stale, {**current, "workflow_id": 20}, invalid]}]):
+                with self.assertRaisesRegex(PlatformError, "回执格式不合法") as error:
+                    remote_pr.verify_ci(config, context, lambda: None, observations=[])
+                self.assertNotIsInstance(error.exception, remote_pr.CIPending)
+
+        with patch.object(remote_pr, "_request", side_effect=[pull, {"workflow_runs": [{**current, "status": []}]}]):
+            with self.assertRaisesRegex(PlatformError, "回执状态不合法") as error:
+                remote_pr.verify_ci(config, context, lambda: None, observations=[], known={19: current})
+            self.assertNotIsInstance(error.exception, remote_pr.CIPending)
 
         with patch.object(remote_pr, "_request", side_effect=[pull, {"workflow_runs": [current, {
                 **current, "run_attempt": 2, "conclusion": "failure"}]}]):
@@ -73,6 +108,13 @@ class ForgeHTTP(GitHTTP):
         owner, name, endpoint = url.path.removeprefix("/api/repos/").split("/", 2)
         repo = f"{owner}/{name}"
         query = parse_qs(url.query)
+        if self.command == "GET" and (repo, endpoint) in self.server.ci_faults:
+            self.server.ci_fault_reads.append((repo, endpoint))
+            status = self.server.ci_faults[repo, endpoint]
+            if status is not None:
+                return self.write_json(status, {})
+            self.close_connection = True
+            return
         if endpoint == "pulls" and self.command == "GET":
             if callback := self.server.on_pull_lookup:
                 self.server.on_pull_lookup = None
@@ -126,6 +168,8 @@ class Forge(ThreadingHTTPServer):
         self.ci_attempt = 1
         self.ci_output = {}
         self.ci_reads = []
+        self.ci_faults = {}
+        self.ci_fault_reads = []
 
     def git(self, repo, *args):
         return GitWorkspace.git(self.directory / (repo + ".git"), *args)
@@ -983,6 +1027,121 @@ class RemotePublicationTests(unittest.TestCase):
         self.assertEqual(self.platform.receive_improvement_event(scope, "workflow_run", late), "accepted")
         board = self.platform.view(self.owner)["runs"][self.run]["improvement"]
         self.assertEqual(board["summary"]["open"], 0)
+
+    def test_hosted_ci_read_outage_recovers_after_dispatcher_restart(self):
+        real_runs = self.forge.workflow_runs
+
+        def workflow_runs(repo, query):
+            rows = real_runs(repo, query)
+            if repo == "team/one" and self.forge.ci_attempt == 1:
+                return [{**row, "conclusion": "failure"} for row in rows]
+            return rows
+
+        self.forge.workflow_runs = workflow_runs
+        self.launch()
+        failed = self.drain()
+        checkpoint = failed["workflow"]["stages"][2]
+        self.assertEqual(checkpoint["status"], "waiting_ci", failed["workflow"]["stages"])
+        group = failed["commit_group"]
+        self.forge.ci_faults["team/one", "pulls/1"] = 503
+        with patch("rdplatform.workflow.time", return_value=checkpoint["retry_at"] + 1):
+            offline = self.drain()
+        checkpoint = offline["workflow"]["stages"][2]
+        self.assertEqual(checkpoint["status"], "waiting_ci")
+        self.assertEqual(offline["improvement"]["ci_attempts"], failed["improvement"]["ci_attempts"])
+        self.assertFalse(offline["test_deployment_eligible"])
+        target = failed["remote_delivery"]["repositories"][0]
+        scope = {"workspace": self.owner.workspace, "project": self.project, "repo": target["repo"],
+                 "remote_repository": target["repository"]}
+        notice = {"repository": {"full_name": target["repository"]}, "action": "completed", "workflow_run": {
+            "head_repository": {"full_name": target["repository"]}, "head_sha": target["commit"], "head_branch": target["branch"],
+            "id": 101, "workflow_id": 7, "run_attempt": 2, "status": "completed", "event": "push", "conclusion": "success"}}
+        self.assertEqual(self.platform.receive_improvement_event(scope, "workflow_run", notice), "observed")
+        self.assertEqual(self.platform.receive_improvement_event(scope, "workflow_run", notice), "duplicate")
+        with patch("rdplatform.workflow.time", return_value=checkpoint["retry_at"] - 1):
+            self.assertFalse(self.platform.dispatch.tick())
+        self.platform.dispatch = workflow.Dispatcher(self.platform.store, self.platform.tracked, self.platform.development)
+        self.forge.ci_faults.clear()
+        self.forge.ci_faults["team/one", "actions/workflows/7/runs"] = None
+        retried_at = checkpoint["retry_at"] + 1
+        with patch("rdplatform.workflow.time", return_value=retried_at):
+            offline = self.drain()
+        checkpoint = offline["workflow"]["stages"][2]
+        self.assertEqual(checkpoint["status"], "waiting_ci")
+        self.assertEqual(checkpoint["retry_at"], retried_at + 15)
+        self.assertEqual(self.forge.ci_fault_reads, [("team/one", "pulls/1"), ("team/one", "actions/workflows/7/runs")])
+
+        self.forge.ci_faults.clear()
+        self.forge.ci_attempt = 2
+        with patch("rdplatform.workflow.time", return_value=checkpoint["retry_at"] + 1):
+            recovered = self.drain()
+        self.assertEqual(recovered["workflow"]["status"], "completed")
+        self.assertEqual(recovered["commit_group"], group)
+        self.assertEqual(recovered["remote_delivery"], failed["remote_delivery"])
+        attempts = recovered["improvement"]["ci_attempts"]["attempts"]
+        self.assertEqual([(row["run_attempt"], row["conclusion"], row["group"]) for row in attempts if row["repo"] == "one"],
+                         [(2, "success", group["id"]), (1, "failure", group["id"])])
+        self.assertEqual(next(row for row in attempts if row["repo"] == "one")["channels"], ["actions_api", "webhook"])
+        self.assertEqual(recovered["improvement"]["summary"]["open"], 0)
+        self.assertEqual([len(rows) for rows in self.forge.pulls.values()], [1, 1])
+
+    def test_hosted_ci_outage_has_four_automatic_rechecks(self):
+        real_runs = self.forge.workflow_runs
+
+        def workflow_runs(repo, query):
+            rows = real_runs(repo, query)
+            if repo == "team/two" and self.forge.ci_attempt == 1:
+                return [{**row, "conclusion": "failure"} for row in rows]
+            return rows
+
+        self.forge.workflow_runs = workflow_runs
+        self.forge.ci_faults["team/one", "actions/workflows/7/runs"] = 503
+        self.launch()
+        run = self.drain()
+        self.assertEqual(run["improvement"]["ci_attempts"]["attempts"][0]["conclusion"], "failure")
+        for delay in (15, 30, 60):
+            checkpoint = run["workflow"]["stages"][2]
+            self.assertEqual(checkpoint["status"], "waiting_ci")
+            before = checkpoint["retry_at"]
+            with patch("rdplatform.workflow.time", return_value=before - 1):
+                self.assertFalse(self.platform.dispatch.tick())
+            with patch("rdplatform.workflow.time", return_value=before):
+                run = self.drain()
+            self.assertEqual(run["workflow"]["stages"][2]["retry_at"], before + delay)
+        checkpoint = run["workflow"]["stages"][2]
+        with patch("rdplatform.workflow.time", return_value=checkpoint["retry_at"]):
+            blocked = self.drain()
+        self.assertEqual(blocked["workflow"]["status"], "blocked")
+        self.assertEqual(len(self.forge.ci_fault_reads), 5)
+        self.forge.ci_faults.clear()
+        self.assertEqual(self.drain()["workflow"]["status"], "blocked")
+        self.forge.ci_attempt = 2
+        self.op("retry_workflow", run=self.run)
+        self.assertEqual(self.drain()["workflow"]["status"], "completed")
+
+    def test_hosted_ci_hard_read_error_blocks_even_if_another_repo_is_offline(self):
+        self.forge.ci_faults["team/one", "actions/workflows/7/runs"] = 503
+        self.forge.ci_faults["team/two", "pulls/1"] = 403
+        self.launch()
+        blocked = self.drain()
+        self.assertEqual(blocked["workflow"]["status"], "blocked")
+        self.assertEqual(self.forge.ci_fault_reads, [("team/one", "actions/workflows/7/runs"), ("team/two", "pulls/1")])
+        self.assertNotIn("retry_at", blocked["workflow"]["stages"][2])
+
+    def test_hosted_ci_outage_does_not_resume_after_revocation(self):
+        self.forge.ci_faults["team/one", "pulls/1"] = 503
+        self.launch()
+        waiting = self.drain()
+        checkpoint = waiting["workflow"]["stages"][2]
+        self.assertEqual(checkpoint["status"], "waiting_ci")
+        self.revoke_and_restore()
+        self.forge.ci_faults.clear()
+        with patch("rdplatform.workflow.time", return_value=checkpoint["retry_at"] + 1):
+            blocked = self.drain()
+        self.assertEqual(blocked["workflow"]["status"], "blocked")
+        self.assertTrue(blocked["workflow"]["remote_authorization_expired"])
+        self.assertNotIn("remote_ci", blocked["workflow"]["stages"][2])
+        self.assertFalse(blocked["test_deployment_eligible"])
 
     def queue_test_deployment(self):
         self.launch()

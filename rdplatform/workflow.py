@@ -30,6 +30,7 @@ QUEUED_WARNING_SECONDS = 30
 QUEUE_WATCH_SECONDS = 5
 CI_RECHECK_SECONDS = 5
 CI_FAILURE_RECHECK_SECONDS = 30
+CI_UNAVAILABLE_RECHECK_DELAYS = (5, 15, 30, 60)
 STAGES = (
     ("product", "产品", "冻结本轮需求版本和验收范围"),
     ("development", "业务系统开发", "接手研发任务，等待绑定仓库的实际提交"),
@@ -164,6 +165,7 @@ def retry(run, state, actor, development=None, *, checkpoint=None, use_precheck_
             run.pop("integration_review", None)
         step.setdefault("attempts", []).append(attempt)
     step.pop("completed_at", None)
+    step.pop("ci_read_failures", None)
     step.pop("model_checkpoint", None)
     step.pop("resume_model_checkpoint", None)
     step.update(status="waiting_retry", detail="已请求岗位重试", queued_at=now())
@@ -858,6 +860,7 @@ class Dispatcher:
                 return False
             step = self._job_step(run, job)
             lease = step.pop("lease")
+            step.pop("ci_read_failures", None)
             employee = _actor(step["assignee"], job.workspace)
             if job.stage == "development":
                 if step.get("resume_model_checkpoint") and not checkpoint_authorized(db, state, run, step):
@@ -1147,8 +1150,21 @@ class Dispatcher:
             improvement_events.note_remote_ci(state, run, observations)
             step = self._job_step(run, job)
             step.pop("lease")
-            delay = CI_FAILURE_RECHECK_SECONDS if isinstance(pending, remote_pr.CIFailed) else CI_RECHECK_SECONDS
-            step.update(status="waiting_ci", detail=str(pending), retry_at=time() + delay)
+            detail = str(pending)
+            if isinstance(pending, remote_pr.CIUnavailable):
+                failures = step.get("ci_read_failures", 0) + 1
+                step["ci_read_failures"] = failures
+                if failures > len(CI_UNAVAILABLE_RECHECK_DELAYS):
+                    finish = self._finish_review if job.stage == "review" else self._finish_tests
+                    finish(db, state, run, step, None, f"{detail}，自动复查次数已用尽", _actor(step["assignee"], job.workspace))
+                    self.store.save(db, job.workspace, state)
+                    return
+                delay = CI_UNAVAILABLE_RECHECK_DELAYS[failures - 1]
+                detail = f"{detail}，等待第 {failures} 次自动复查（共 {len(CI_UNAVAILABLE_RECHECK_DELAYS)} 次）"
+            else:
+                step.pop("ci_read_failures", None)
+                delay = CI_FAILURE_RECHECK_SECONDS if isinstance(pending, remote_pr.CIFailed) else CI_RECHECK_SECONDS
+            step.update(status="waiting_ci", detail=detail, retry_at=time() + delay)
             self.store.save(db, job.workspace, state)
 
     def _execute_job(self, job, slot, *, ci_observations=None):

@@ -954,7 +954,7 @@ def _workflow_event(state, run, evidence, *, via="webhook"):
                 _resolve_event(board, event, recovery)
         if not authoritative:
             for step in run["workflow"]["stages"]:
-                if step["status"] == "waiting_ci":
+                if step["status"] == "waiting_ci" and not step.get("ci_read_failures"):
                     step["retry_at"] = 0
         return "observed"
     fresh = _insert(state, run, "workflow_run", key, "diagnosis", repo, evidence)
