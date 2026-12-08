@@ -491,3 +491,49 @@ def verify_ci(config, target, current, *, observations=None, known=None):
     if pending:
         raise pending
     return result
+
+
+def subscription_pull(config, target):
+    """Read lifecycle metadata without using it as a release decision."""
+    pull = _request(config, f"/pulls/{target['pull']}", ci_read=True)
+    if not isinstance(pull, dict):
+        raise PlatformError("订阅的远程 PR 回执格式不合法", 409)
+    head, base = pull.get("head"), pull.get("base")
+    stamp, status, merged = (pull.get(key) for key in ("updated_at", "state", "merged"))
+    if (type(pull.get("number")) is not int or pull["number"] != target["pull"]
+            or not isinstance(status, str) or status not in ("open", "closed") or type(merged) is not bool
+            or merged and status != "closed"
+            or not isinstance(stamp, str) or re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", stamp) is None
+            or any(not isinstance(side, dict) or not _matches_repo(side.get("repo"), config.repository)
+                   or not isinstance(side.get("ref"), str) or not isinstance(side.get("sha"), str)
+                   or GIT_OBJECT_ID.fullmatch(side["sha"]) is None for side in (head, base))):
+        raise PlatformError("订阅的 PR 编号、仓库或回执格式不符", 409)
+    retargeted = base["ref"] != target["target"]
+    moved = (retargeted or (head["ref"], head["sha"]) != (target["branch"], target["commit"])
+             or not merged and base["sha"] != target["base"])
+    state = "changed" if moved else "merged" if merged else status
+    public = {"repo": target["repo"], "pull": target["pull"], "state": state, "updated_at": stamp, "merged": merged}
+    lifecycle = {"pull": target["pull"], "head": head["sha"], "branch": head["ref"], "base": base["sha"],
+                 "updated_at": stamp, "action": "closed" if status == "closed" else "synchronize",
+                 "merged": merged, "retargeted": retargeted}
+    return public, lifecycle
+
+
+def subscription_ci(config, target, current, observations, known):
+    """Collect the authorized CI stream even when its native delivery has finished."""
+    unavailable = False
+    for workflow in config.workflows:
+        current()
+        previous = known.get(workflow)
+        try:
+            latest = _latest_ci(config, target, workflow, previous, ci_read=True)
+        except CIUnavailable:
+            unavailable = True
+            continue
+        except CIPending:
+            continue
+        observations.extend({**target, "receipt": historical, "backfill": True}
+                            for historical in _backfill_ci(config, target, latest, previous, current))
+        observations.append({**target, "receipt": latest})
+    if unavailable:
+        raise CIUnavailable("至少一个托管工作流暂不可读", 502)

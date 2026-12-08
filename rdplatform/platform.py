@@ -20,7 +20,7 @@ from .domain import (
 from .git_workspace import GitWorkspace, segment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
-from . import native_recovery, recovery_improvements, requirement_design, requirement_intake
+from . import github_subscriptions, native_recovery, recovery_improvements, requirement_design, requirement_intake
 from . import workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
@@ -49,7 +49,8 @@ OWNER = {
     "approve_precheck_skill", "rollback_precheck_skill",
     precheck_exploration.REQUEST, precheck_exploration.PREVIEW, requirement_design.APPROVE,
 } | model_approvals.OWNER_ACTIONS | delivery_knowledge.OWNER_ACTIONS | template_improvements.OWNER_ACTIONS | {
-    pr_review_automation.SET_POLICY, conversation_events.SET_POLICY, conversation_events.SET_SEMANTIC_POLICY}
+    pr_review_automation.SET_POLICY, conversation_events.SET_POLICY, conversation_events.SET_SEMANTIC_POLICY,
+    github_subscriptions.SET}
 DELIVERY = {
     "start_delivery", "observe_receipt", "run_model", "handoff", "validate", "deploy", "retry_release",
     "preview_case", "preview_case_context",
@@ -59,6 +60,7 @@ DELIVERY = {
 ENVIRONMENT_OPERATIONS = {
     "preview_case": ("test", "test"), "validate": ("test", "test"), "tracked_validate": ("test", "test"),
     delivery_trace.FEEDBACK: ("test", "read"), delivery_friction.REVIEW: ("test", "read"),
+    github_subscriptions.SET: ("test", "read"),
     **dict.fromkeys(delivery_knowledge.ACTIONS | improvement_events.ACTIONS | recovery_improvements.ACTIONS | template_improvements.ACTIONS
                     | {pr_review_automation.RETRY}, ("test", "read")),
     "prepare_handoff": ("test", "read"), "accept_handoff": ("test", "read"),
@@ -215,6 +217,7 @@ class Platform:
         self.repair_exploration = repair_exploration.Worker(self)
         self.precheck_exploration = precheck_exploration.Worker(self)
         self.pr_review_automation = pr_review_automation.Worker(self)
+        self.github_subscriptions = github_subscriptions.GithubSubscriptions(self.store, self.tracked)
 
     def view(self, actor):
         with self.store.transaction(write=False) as db:
@@ -310,6 +313,8 @@ class Platform:
                 visible_workflows.append(stored)
                 run["workflow"] = workflow.public(run["workflow"])
             if run.get("kind") == "tracked" and access.allowed(state, actor, project, environment="test"):
+                if subscription := self.github_subscriptions.public(state, key):
+                    run["github_subscription"] = subscription
                 run["trace"] = delivery_trace.public(state, stored)
                 run["friction"] = delivery_friction.public(state, stored)
                 run["knowledge_evolution"] = delivery_knowledge.public(state, stored)
@@ -535,6 +540,9 @@ class Platform:
                 elif action == conversation_events.SET_SEMANTIC_POLICY:
                     result = conversation_events.set_semantic_policy(state, actor, payload, self.conversation_sources)
                     self._reconcile_conversation_improvements(state, payload["project"])
+                elif action == github_subscriptions.SET:
+                    run = self.tracked.find(state, payload.get("run"), current=False)
+                    result = self.github_subscriptions.set(db, state, run, actor, payload)
                 elif action == pr_review_automation.RETRY:
                     run = self.tracked.find(state, payload.get("run"))
                     result = pr_review_automation.retry(state, run, payload)

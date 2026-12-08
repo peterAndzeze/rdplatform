@@ -43,6 +43,8 @@ const labels = {
   flow_waiting_retry: ["等待重试", "warning"], flow_superseded: ["历史轮次", ""],
   dispatch_client_online: ["在线", "success"], dispatch_client_working: ["执行中", "info"], dispatch_client_offline: ["离线", "danger"],
   dispatch_client_paused: ["暂停接单", "warning"], dispatch_client_draining: ["处理完当前任务后暂停", "warning"],
+  github_subscription_active: ["订阅中", "success"], github_subscription_retrying: ["等待重试", "warning"],
+  github_subscription_stopped: ["已停止", ""],
   template_conflict: ["冲突待处理", "warning"],
   test_deploy_queued: ["等待部署", "info"], test_deploy_installing: ["安装制品中", "info"],
   test_deploy_accepting: ["测试环境验收中", "info"], test_deploy_rolling_back: ["自动回滚中", "warning"],
@@ -707,18 +709,63 @@ function integrationCard(run) {
       <details class="details"><summary>联调输出</summary>${pre(receipt.output)}</details>` : "<p>待执行</p>"}</div>`).join("")}`);
 }
 
+function canManageGitHubSubscription(run) {
+  return isOwner() && !!run?.remote_delivery && run.status !== "superseded" &&
+    data.requirements[run.requirement]?.active === run.version;
+}
+
+function githubSubscriptionTime(value) {
+  const date = new Date(typeof value === "number" ? value * 1000 : value);
+  return value != null && Number.isFinite(date.getTime()) ? esc(time(date)) : "";
+}
+
+function githubSubscriptionDetail(run) {
+  const subscription = run.github_subscription;
+  const manage = canManageGitHubSubscription(run);
+  if (!subscription && !manage) return "";
+  const subscribed = subscription && subscription.status !== "stopped";
+  const summaries = [["上次检查", subscription?.last_checked], ["上次成功", subscription?.last_success],
+    ["下次检查", subscribed ? subscription.next_poll : null]]
+    .map(([label, value]) => [label, githubSubscriptionTime(value)])
+    .filter(([, formatted]) => formatted)
+    .map(([label, formatted]) => `${label} ${formatted}`);
+  if (subscription?.status === "retrying" && subscription.failures > 0) {
+    summaries.push(`连续失败 ${esc(subscription.failures)} 次`);
+  }
+  const control = subscribed
+    ? btn("停止订阅", "set_github_subscription", {run: run.key, enabled: false}, "small", manage)
+    : btn("启用 GitHub 订阅", "ui:enable_github_subscription", {run: run.key}, "small", manage);
+  return `<div class="rail-item"><h3>GitHub 订阅</h3>
+    ${subscription ? `<p>${badge("github_subscription_" + subscription.status)} · ${subscription.public ? "公开仓库匿名读取" : "使用仓库凭据"}</p>` : ""}
+    ${summaries.length ? `<p class="micro">${summaries.join(" · ")}</p>` : ""}
+    ${control ? `<div class="actions">${control}</div>` : ""}</div>`;
+}
+
 function remoteDeliveryCard(run) {
   const workflow = run.workflow;
   if (!workflow?.development?.remote_pr) return "";
   const delivery = run.remote_delivery;
   const events = workflow.stages.find((step) => step.id === "development")?.remote_events ?? [];
   const checks = workflow.stages.filter((step) => step.remote_ci);
+  const pullStates = new Map((run.github_subscription?.repositories ?? []).map((row) => [row.repo, row]));
+  const columns = ["仓库", "PR", "候选分支", "提交"];
+  if (pullStates.size) columns.push("当前 PR 状态");
   return card("远程 PR 与 CI", `
     ${delivery ? `
       <p class="mono group-id">${esc(delivery.group.id)}</p>
-      ${table(["仓库", "PR", "候选分支", "提交"], delivery.repositories.map((repo) =>
-        [esc(repo.repository), esc("#" + repo.pull), `<code>${esc(repo.branch)}</code>`, shortVersion(repo.commit)]))}
+      ${table(columns, delivery.repositories.map((repo) => {
+        const cells = [esc(repo.repository), esc("#" + repo.pull), `<code>${esc(repo.branch)}</code>`, shortVersion(repo.commit)];
+        if (pullStates.size) {
+          const observed = pullStates.get(repo.repo);
+          const state = observed?.pull === repo.pull ? observed : null;
+          const label = state?.merged ? "已合并" : ({open: "已打开", closed: "已关闭"}[state?.state] ?? "待核对");
+          const stamp = githubSubscriptionTime(state?.updated_at);
+          cells.push(`${label}${stamp ? `<small>${stamp}</small>` : ""}`);
+        }
+        return cells;
+      }))}
     ` : ""}
+    ${githubSubscriptionDetail(run)}
     ${events.length ? `
       <details class="details"><summary>远端写入记录</summary>
       ${table(["动作", "仓库", "提交", "结果"], events.map((item) => [
@@ -2154,6 +2201,7 @@ async function action(name, payload, button) {
       record_conversation_outcome: "返工结果已保存", review_template_followup: "同套件失败复核已保存",
       review_native_recovery: "岗位中断复核已保存", record_native_recovery_followup: "后续独立交付回执已登记",
       set_pr_review_automation: "本机研判策略已保存", retry_pr_review_automation: "评论已重新排队",
+      set_github_subscription: payload.enabled ? "GitHub 订阅已启用" : "GitHub 订阅已停止",
       set_conversation_source: "会话来源授权已保存",
       set_conversation_semantic_policy: "本机语义研判授权已保存",
       propose_delivery_knowledge: "知识候选已保存", evaluate_delivery_knowledge: "独立校验已完成",
@@ -2206,6 +2254,7 @@ async function action(name, payload, button) {
       "request_model_approval", "approve_model_approval", "reject_model_approval", "revoke_model_approval",
       "deploy", "retry_release", "deploy_test", "request_preproduction", "approve_preproduction", "reject_preproduction",
       "retry_workflow", "switch_development_model", "review_delivery_friction", "set_pr_review_automation", "set_conversation_source",
+      "set_github_subscription",
       "set_conversation_semantic_policy", "record_conversation_outcome", "review_template_followup",
       "review_native_recovery", "record_native_recovery_followup",
       "retry_pr_review_automation"].includes(name)
@@ -2236,6 +2285,14 @@ app.addEventListener("click", async (event) => {
   if (handleMaintenanceDialog(name, payload, data, {esc, btn, dialog, notify})) return;
   if (accessDialog(name, payload, data, {esc, dialog})) return;
   if (modelDialog(name, payload)) return;
+  if (name === "ui:enable_github_subscription") {
+    if (!canManageGitHubSubscription(data.runs[payload.run])) return;
+    dialog("启用 GitHub 订阅", "set_github_subscription",
+      `<p>平台会在后台持续读取这组固定提交的 PR 状态和 CI 回执。</p>
+       <label class="checkbox"><input type="checkbox" name="public">公开仓库使用匿名读取</label>`,
+      {run: payload.run, enabled: true}, "确认启用");
+    return;
+  }
   if (name === "ui:record_delivery_feedback") {
     const trace = data.runs[payload.run]?.trace;
     if (!trace || !canEdit()) return;
@@ -2459,6 +2516,7 @@ app.addEventListener("submit", async (event) => {
   if (deploy) payload.deploy_to_test = deploy.checked;
   const publish = form.querySelector('input[type="checkbox"][name="publish_pull_requests"]');
   if (publish) payload.publish_pull_requests = publish.checked;
+  if (form.dataset.verb === "set_github_subscription") payload.public = fields.has("public");
   if (form.dataset.verb === "set_template_reference") {
     payload.mode = payload.reference_version ? "pinned" : "following";
     if (payload.mode === "following") delete payload.reference_version;

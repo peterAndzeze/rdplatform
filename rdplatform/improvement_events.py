@@ -1139,7 +1139,8 @@ def _pull_lifecycle(state, run, repo, evidence):
                    if row["repo"] == repo and row["pull"] == evidence["pull"]), None)
     if not target:
         return "ignored"
-    changed = evidence["head"] != target["commit"] or evidence["branch"] != target["branch"]
+    changed = (evidence["head"] != target["commit"] or evidence["branch"] != target["branch"]
+               or evidence.get("retargeted", False))
     invalid = changed or (not evidence["merged"] and (
         evidence["action"] == "closed" or evidence["base"] != target["base"]))
     board = _board(state, run, create=True)
@@ -1163,6 +1164,10 @@ def _pull_lifecycle(state, run, repo, evidence):
             "updated_at": stamp, "body_sha256": None, "head_changed": True,
             "pr_change": evidence["action"]})
     return "observed"
+
+
+def note_subscribed_pull(state, run, repo, evidence):
+    return _pull_lifecycle(state, run, repo, evidence)
 
 
 def _accept_remote(state, run, repo, event_type, evidence, kind, *, stage):
