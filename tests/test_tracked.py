@@ -659,8 +659,15 @@ class TrackedDeliveryTests(unittest.TestCase):
         project = self.op("create_project", name="另一个项目", mode="new", repos="project-local")
         req = self.op("create_requirement", project=project["id"], title="另一需求", source="背景")
         self.op("confirm", requirement=req["id"], version=1)
-        with self.assertRaisesRegex(PlatformError, "登记已有业务"):
-            self.op("start_delivery", requirement=req["id"], version=1)
+        run = self.op("start_delivery", requirement=req["id"], version=1)
+        task, = run["tasks"]
+        self.assertEqual(task["base"], project["repos"][0]["baseline"])
+        self.assertNotEqual(task["base"], self.base)
+        binding = self.system.tracked.binding_for_task(self.actor.workspace, task)
+        self.assertNotEqual(binding.path, self.repo)
+        unrelated = self.commit("print('only in the existing project')\n")
+        with self.assertRaises(PlatformError):
+            self.op("tracked_commit", run=run["key"], repo=task["repo"], commit=unrelated)
 
     def test_native_handoff_pins_and_preserves_delivery_evidence(self):
         checked = self.commit("print('checked for handoff')\n")

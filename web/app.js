@@ -6,7 +6,8 @@ import {caseRequirement, requirementImpact} from "./case-requirement.js";
 import {knowledgeEvolutionCard, knowledgeEvolutionDialog, knowledgeEvolutionIndex, knowledgeReferences} from "./knowledge-evolution.js";
 import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowledge.js";
 import {maintenanceCard, handleMaintenanceDialog, showMaintenanceToken} from "./maintenance.js";
-import {frozenRequirementDesign, requirementDesignDependencies, requirementDesignMessages, requirementDesignPanel} from "./requirement-design.js";
+import {frozenRequirementDesign, projectDeliverySetup, requirementDesignDependencies, requirementDesignMessages,
+  requirementDesignPanel} from "./requirement-design.js";
 import {accessDialog, approvedTestRelease, grantPayload, projectAccessCard,
   repositoryWritePermission, runPermission, testApprovalCard, testApprovalRequest, updateRepositoryAccess} from "./access.js";
 import {renderWorkbench, workbenchRoute} from "./workbench.js";
@@ -330,8 +331,8 @@ function requirements() {
   const isCase = req.sample && (rev.number === 1 || rev.number === 2 && data.case_catalog);
   const project = data.projects[req.project];
   const run = Object.values(data.runs).find((item) => item.requirement === req.id && item.version === rev.number);
-  const canTrack = !req.sample && req.active === rev.number && project?.mode === "existing" && project.repos.every(
-    (repo) => (data.tracked_repositories ?? []).includes(repo.name) && repo.binding_status !== "Git 来源已变化");
+  const setup = projectDeliverySetup(project, data.tracked_repositories);
+  const canTrack = !req.sample && setup.ready;
   const canStartCase = isCase && repositoryWritePermission(data, req.project, ["store-order", "stock-service"]);
   const canStart = canEdit() && req.active === rev.number && (canStartCase || canTrack);
   const start = run ? link(run.kind === "tracked" ? "打开真实交付" : "查看交付详情",
@@ -343,8 +344,13 @@ function requirements() {
     (req.sample && rev.number === 1 && req.revisions.length === 1
       ? btn("添加过期券规则", "demo_revision") : "") : "";
   const confirm = latest.status === "draft" && rev.number === latest.number ?
-    btn(`确认 v${rev.number}`, "confirm", {requirement: req.id, version: rev.number}, "primary", canEdit()) : "";
-  const design = btn("需求核对与设计", "preview_requirement_design", {requirement: req.id, version: rev.number, impact: true}, "", !req.sample);
+    btn(`确认 v${rev.number}`, "confirm", {requirement: req.id, version: rev.number}, "primary",
+      canEdit() && project?.delivery_repositories_accessible !== false) : "";
+  const design = btn("需求核对与设计", "preview_requirement_design", {requirement: req.id, version: rev.number, impact: true}, "",
+    !req.sample && project?.delivery_repositories_accessible !== false);
+  const setupMessage = !req.sample && !run && canEdit() && !setup.ready &&
+    (req.active === rev.number || project?.delivery_repositories_accessible === false)
+    ? `<p class="micro">${esc(setup.message)}</p>` : "";
   const versions = req.revisions.map((item) => link(`v${item.number} · ${labels[item.status][0]}`,
     `requirements/${routeKey}/${item.number}`, rev.number === item.number ? "chosen small" : "small")).join("");
   const generic = card("原始需求", rev.sections.map((section) =>
@@ -360,16 +366,19 @@ function requirements() {
     `<div class="stack">
       ${card("需求版本", `<div class="actions">${versions}</div><div class="actions lead">
         ${isCase && rev.number === 2 ? link("对比 v1 和 v2", anchor + "/versions") +
-          link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${confirm}${design}${start}</div>`,
+          link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${confirm}${design}${start}</div>${setupMessage}`,
         badge(rev.status), req.active ? `当前已确认版本 v${req.active}` : "等待产品确认")}
       <div class="requirement-summary"><div>${isCase ? caseRequirement(data, req, rev, run, route, casePreview, caseControls) : generic}</div>${list}</div>
     </div>`;
 }
 
 function projects() {
-  const rows = Object.values(data.projects).flatMap((project) => project.repos.map((repo) => {
+  const rows = Object.values(data.projects).flatMap((project) => project.repos.map((repo, index) => {
     const snapshot = project.onboarding?.repos.find((item) => item.name === repo.name);
-    return [esc(project.name), project.mode === "new" ? "从模板创建" : "接入已有业务", esc(repo.name),
+    const intake = btn("新建需求", "ui:create", {project: project.id}, "small", index === 0 && canEdit());
+    return [`<span>${esc(project.name)}</span>${intake ? `<div class="actions">${intake}</div>` : ""}`,
+      project.mode === "new" ? "从模板创建" : "接入已有业务",
+      `${esc(repo.name)}${repo.binding_status ? `<small>${esc(repo.binding_status)}</small>` : ""}`,
       esc(snapshot?.branch || repo.branch), `<code class="mono">${esc(snapshot?.baseline?.slice(0, 12) || repo.baseline)}</code>`,
       esc(snapshot?.gaps.join("、") || (project.id === "P-01" ? "历史需求和部署回执待归档" : "历史证据待登记"))];
   }));
@@ -599,11 +608,16 @@ function workflowCard(run) {
   if (!workflow) {
     const owner = isOwner() && run.status !== "superseded";
     const eligible = owner && modelDevelopmentAction(run);
+    const project = data.projects[data.requirements[run.requirement]?.project];
+    const missingGrants = owner && project?.mode === "new" && !Object.keys(data.access?.grants?.[project.id]?.employee ?? {}).length;
+    const employeeSetup = missingGrants ? `<p>此项目还没有 AI 员工的仓库授权。</p>
+      ${data.agents.length ? btn("配置项目权限", "ui:manage_project_access", {project: project.id}, "small") :
+        link("配置 AI 员工", "employees", "small")}` : "";
     const defaultModel = eligibleModels("local").find((item) => item.id === data.default_development_model);
     const readiness = eligible ? `<p class="lead">${defaultModel
       ? `默认开发模型 · ${esc(defaultModel.label)}（本机）。本地模型不可用时暂停开发。`
       : "本地默认模型尚未配置。"}</p>` : "";
-    return card("岗位接力", empty("启用后，平台会按产品、业务系统开发、研发、测试的顺序派发和接单。") + readiness,
+    return card("岗位接力", empty("启用后，平台会按产品、业务系统开发、研发、测试的顺序派发和接单。") + employeeSetup + readiness,
       `<div class="actions">${btn("启动岗位接力", "start_workflow", {run: run.key, ...templateLaunchPreview(run)}, "", owner)}
       ${btn("启动模型开发", "ui:model_development", {run: run.key}, "primary", eligible && !!defaultModel)}</div>`);
   }
@@ -1094,8 +1108,8 @@ function trackedDetails(run) {
     isCurrent && runPermission(data, run, "test", "test") && !run.workflow &&
     run.tasks.every((task) => task.change));
   const rows = run.tasks.map((task) => [
-    esc(task.repo), `<span class="mono">${esc(task.base.slice(0, 12))}</span>`,
-    task.change ? `<span class="mono">${esc(task.change.commit.slice(0, 12))}</span>
+    esc(task.repo), shortVersion(task.base),
+    task.change ? `${shortVersion(task.change.commit)}
        <small>${task.change.file_count} 个变更文件</small>` : "等待登记",
     badge(task.status),
     btn("登记提交", "ui:tracked_commit", {run: run.key, repo: task.repo}, "small",
@@ -1110,10 +1124,12 @@ function trackedDetails(run) {
     `<details class="details"><summary>${esc(task.repo)} · Git 差异</summary>
       ${pre(task.change.diff)}
       ${task.change.diff_truncated ? '<p class="micro">仅展示前 24,000 个字符。</p>' : ""}</details>`).join("");
-  return heading("交付中心", req.title, validate + btn("回到交付列表", "ui:close_tracked")) +
+  const source = data.projects[req.project]?.mode === "new" ? "托管 Git 仓库" : "已登记 Git 仓库";
+  return heading("交付中心", req.title, validate + link("查看本轮需求", `requirements/${encodeURIComponent(req.id)}/${run.version}`) +
+    btn("回到交付列表", "ui:close_tracked")) +
     `<div class="stack">
       ${card(`${run.id} · 需求 v${run.version}`, table(["仓库", "开发基线", "关联提交", "状态", "操作"], rows), badge(run.status),
-        "已登记本地仓库 · 测试在固定提交的独立快照上执行")}
+        `${source} · 测试在固定提交的独立快照上执行`)}
       ${readTest ? frozenRequirementDesign(run, {esc, card, table, time}) : ""}
       ${deliveryTraceCard(run)}
       ${deliveryFrictionCard(run)}
@@ -1948,13 +1964,13 @@ function requirementDesignDialog(view, editedItem, message) {
   const project = data.projects[req?.project];
   const approved = plan?.status === "approved";
   const run = Object.values(data.runs).find(item => item.requirement === requirement && item.version === version);
-  const canStart = approved && canEdit() && req?.active === version && project?.mode === "existing" &&
-    plan.tasks.every(({repo}) => (data.tracked_repositories ?? []).includes(repo) &&
-      project.repos.some(item => item.name === repo && item.binding_status !== "Git 来源已变化"));
+  const setup = approved && projectDeliverySetup(project, data.tracked_repositories, plan.tasks.map(({repo}) => repo));
+  const current = approved && canEdit() && req?.active === version;
+  const canStart = current && setup.ready;
   const delivery = approved && run ? link("打开真实交付", `delivery/${encodeURIComponent(run.key)}`, "primary") :
     btn("按设计启动真实交付", "start_delivery", {requirement, version, design_sha256: plan?.sha256}, "primary", canStart);
   evidenceDialog("需求核对与设计", requirementDesignPanel(view, editedItem, message, {esc, btn, badge, empty, table, time}) +
-    (delivery ? `<div class="actions">${delivery}</div>` : ""));
+    (delivery ? `<div class="actions">${delivery}</div>` : current ? `<p class="micro">${esc(setup.message)}</p>` : ""));
 }
 
 function modelScopeFields(run, frozen) {
@@ -2439,6 +2455,10 @@ app.addEventListener("click", async (event) => {
   if (name === "ui:create") {
     requirementIntake = null;
     editRequirementIntake({project: payload.project});
+  }
+  if (name === "ui:manage_project_access") {
+    accessSelection = {project: payload.project, kind: "employee"};
+    location.hash = "settings";
   }
   if (name === "ui:edit_requirement_intake" && requirementIntake) editRequirementIntake(requirementIntake);
   if (name === "ui:apply_requirement_intake" && requirementIntake) {

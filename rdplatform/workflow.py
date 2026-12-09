@@ -17,6 +17,7 @@ from . import (
     recovery_improvements, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
+from .deployments import managed_bindings
 from .development import model_descriptor
 from .dispatch_clients import ClientCancelled, ClientInterrupted, ClientStalled, report_progress
 from .domain import Actor, DEFAULT_EMPLOYEES, PlatformError, activity, now
@@ -737,6 +738,7 @@ class Dispatcher:
         lease = stage.get("lease")
         if (workflow["status"] != "active" or workflow["round"] != job.round
                 or run.get("evidence_revision", 0) != job.evidence_revision
+                or managed_bindings(run.get("tasks", ())) != managed_bindings(job.snapshot.get("tasks", ()))
                 or not lease or lease["token"] != job.lease or (not allow_expired and lease["until"] <= time())
                 or not _assignment_authorized(state, run, stage, lease)):
             return None
@@ -1226,7 +1228,7 @@ class Dispatcher:
         if set(by_repo) != {task["repo"] for task in tasks}:
             raise PlatformError("候选回执与本轮远程仓库不一致", 409)
         for task in tasks:
-            binding = self.tracked._repository(job.workspace, task["repo"])
+            binding = self.tracked.binding_for_task(job.workspace, task)
             receipts.append(remote_pr.publish_repository(binding, job.workspace, job.run, task, by_repo[task["repo"]],
                 lambda: self._remote_current(job), lambda action, target: self._remote_write(job, action, target)))
         return {**outcome, "remote_delivery": remote_pr.bundled(job.workspace, job.run, tasks, receipts)}

@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from . import access, release_access, remote_pr
 from .checks import isolation_available
-from .deployments import IN_FLIGHT, TestDeployments, _digest
+from .deployments import IN_FLIGHT, TestDeployments, _digest, managed_bindings
 from .domain import PlatformError, activity, now
 from .git_workspace import segment
 
@@ -40,13 +40,16 @@ def _test_source(state, run):
         verification = remote_pr.deployment_verification(source, evidence)
     except PlatformError:
         return None, {}
-    if not verification:
-        return source, {}
-    sources = {task["repo"]: task["git_source"] for task in run["tasks"] if task.get("git_source")}
-    if sources != source.get("git_sources"):
+    managed = managed_bindings(run.get("tasks", ()))
+    if managed != source.get("managed_repos", {}):
         return None, {}
-    return source, {"remote_evidence": evidence, "git_sources": sources,
-                    "test_remote_verification_sha256": verification}
+    metadata = {"managed_repos": managed} if managed else {}
+    if verification:
+        sources = {task["repo"]: task["git_source"] for task in run["tasks"] if task.get("git_source")}
+        if sources != source.get("git_sources"):
+            return None, {}
+        metadata.update(remote_evidence=evidence, git_sources=sources, test_remote_verification_sha256=verification)
+    return source, metadata
 
 
 def expire_requests(state, project):
@@ -74,7 +77,7 @@ def _matches_source(record, source, remote):
             and record["group"] == source["group"] and record["test_versions"] == _versions(source["installed"])
             and record["test_acceptance_at"] == source["acceptance"]["at"]
             and all(record.get(key) == remote.get(key)
-                    for key in ("remote_evidence", "git_sources", "test_remote_verification_sha256")))
+                    for key in ("remote_evidence", "git_sources", "test_remote_verification_sha256", "managed_repos")))
 
 
 def public_release(record):
@@ -111,6 +114,8 @@ class PreproductionDeployments(TestDeployments):
                 continue
             current = previous["id"] in (env["active"], env["healthy"])
             if previous["status"] in IN_FLIGHT or (current and previous["status"] == "passed"):
+                if previous.get("managed_repos") != remote.get("managed_repos"):
+                    raise PlatformError("已晋级版本绑定的受管仓库已变化，请核对测试部署证据", 409)
                 return previous
             if previous["status"] == WAITING:
                 if not _matches_source(previous, source, remote):

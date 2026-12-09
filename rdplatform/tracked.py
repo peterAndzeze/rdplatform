@@ -11,14 +11,16 @@ import sys
 import tempfile
 import zipfile
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from time import monotonic
+from types import MappingProxyType
 
 from .checks import isolated_command
 from .coordination import commit_group
-from . import remote_git
+from . import managed_template, remote_git
 
 if os.name == "nt":
     import msvcrt
@@ -41,6 +43,7 @@ class RepoBinding:
     protected_paths: tuple[str, ...] = ()
     remote: remote_git.Remote | None = None
     precheck_compatibility: tuple[str, ...] = ()
+    managed_repo: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,11 +107,48 @@ def default_bindings():
 
 
 class TrackedDelivery:
-    def __init__(self, repos, locks, integrations=None):
+    def __init__(self, repos, locks, integrations=None, *, managed_git=None):
         self.repos = repos
         self.integrations = integrations if integrations is not None else {}
+        self.managed_git = managed_git
+        self._development_scope = None
         self.locks = locks
         self.locks.mkdir(mode=0o700, exist_ok=True)
+
+    def scoped_for_development(self, workspace, tasks):
+        tasks = tuple(tasks)
+        if not any(task.get("managed_repo") is not None for task in tasks):
+            return self
+        rows = self._tasks_by_repo(tasks)
+        if any(not task.get("managed_repo") for task in rows.values()):
+            raise PlatformError("固定开发范围不可混用托管和其他仓库", 409)
+        fixed = {}
+        for repo, task in rows.items():
+            task = self._development_task(workspace, task)
+            fixed[repo] = MappingProxyType({field: task.get(field) for field in (
+                "repo", "base", "managed_repo", "git_source")})
+        scoped = copy(self)
+        scoped.repos = MappingProxyType({})
+        scoped._development_scope = workspace, MappingProxyType(fixed)
+        return scoped
+
+    def _development_task(self, workspace, task):
+        if self._development_scope is None:
+            return task
+        scoped_workspace, rows = self._development_scope
+        fixed = rows.get(task["repo"]) if workspace == scoped_workspace else None
+        if fixed is None or any(field in task and task[field] != fixed[field]
+                                for field in ("base", "managed_repo", "git_source")):
+            raise PlatformError("仓库超出固定开发范围", 409)
+        return fixed
+
+    def _development_tasks(self, workspace, tasks):
+        if self._development_scope is None:
+            return tasks
+        scoped_workspace, rows = self._development_scope
+        if workspace != scoped_workspace:
+            raise PlatformError("工作空间超出固定开发范围", 409)
+        return rows.values() if tasks is None else [self._development_task(workspace, task) for task in tasks]
 
     @contextmanager
     def validation_slot(self, workspace, key):
@@ -149,6 +189,8 @@ class TrackedDelivery:
                 yield binding, commit
 
     def _repository(self, workspace, repo):
+        if self._development_scope is not None:
+            return self.binding_for_task(workspace, {"repo": repo})
         binding = self.repos.get((workspace, repo))
         if binding is None:
             raise PlatformError("此仓库需要先由管理员登记到本地执行范围")
@@ -164,8 +206,48 @@ class TrackedDelivery:
         return binding
 
     @staticmethod
+    def managed_task(project, repo):
+        return {"repo": repo["name"], "base": repo["baseline"],
+                "managed_repo": GitWorkspace.managed_key(project, repo["name"])}
+
+    def binding_for_task(self, workspace, task):
+        task = self._development_task(workspace, task)
+        key = task.get("managed_repo")
+        if key is None:
+            return self._repository(workspace, task["repo"])
+        try:
+            if (not self.managed_git or not isinstance(key, str)
+                    or GitWorkspace.managed_key(key[:10], task["repo"]) != key or task.get("git_source") is not None):
+                raise ValueError("invalid managed binding")
+            path = self.managed_git.directory(workspace, key)
+            metadata = path / ".git"
+            if metadata.is_symlink() or not metadata.is_dir():
+                raise ValueError("missing managed repository")
+            actual = GitWorkspace.git(path, "rev-parse", "--show-toplevel", local_only=True).stdout.strip()
+            if Path(actual) != path:
+                raise ValueError("unexpected managed repository root")
+            binding = RepoBinding(path, (), managed_repo=key)
+            base = self._check_commit(binding, task.get("base"), self._head(binding))
+            _, marker = self.original_file(binding, base, "contract.txt", maximum=256, local_only=True)
+            if marker != f"{key}\n项目基线\n".encode():
+                raise ValueError("unrecognized managed repository baseline")
+        except (OSError, subprocess.SubprocessError, ValueError, PlatformError) as error:
+            raise PlatformError("托管模板仓库或交付基线与登记不一致", 409) from error
+        check_files = (managed_template.SERVICE_CHECK, managed_template.INTEGRATION_CHECK)
+        paths = self._git(binding, "ls-tree", "--name-only", base, "--", *check_files, local_only=True).stdout.splitlines()
+        if not paths:
+            return binding
+        if set(paths) != set(check_files) or any(
+            self.original_file(binding, base, item, local_only=True)[1] != managed_template.STARTER_FILES[item].encode()
+            for item in check_files
+        ):
+            raise PlatformError("托管模板的受保护检查脚本与可信模板不一致", 409)
+        return RepoBinding(path, (sys.executable, "-I", "-B", managed_template.SERVICE_CHECK),
+                           managed_template.CHECK_SUITE, managed_template.PROTECTED_PATHS, managed_repo=key)
+
+    @staticmethod
     def _git(binding, *args, check=True, local_only=False):
-        return GitWorkspace.git(binding.path, *args, check=check, local_only=local_only)
+        return GitWorkspace.git(binding.path, *args, check=check, local_only=local_only or bool(binding.managed_repo))
 
     def _check_commit(self, binding, value, ceiling):
         if not isinstance(value, str) or len(value) != len(ceiling) or not GIT_OBJECT_ID.fullmatch(value):
@@ -180,15 +262,18 @@ class TrackedDelivery:
     def _head(self, binding):
         if binding.remote:
             return remote_git.current(binding.path)
-        return self._git(binding, "rev-parse", "--verify", "HEAD").stdout.strip()
+        ref = "refs/heads/main" if binding.managed_repo else "HEAD"
+        return self._git(binding, "rev-parse", "--verify", ref).stdout.strip()
 
     @staticmethod
     def require_source(binding, task):
         source = binding.remote.source() if binding.remote else None
-        if task.get("git_source") != source:
+        if task.get("git_source") != source or task.get("managed_repo") != binding.managed_repo:
             raise PlatformError("交付固定的 Git 来源已变化", 409)
 
     def start(self, state, req, payload, *, repositories=None):
+        if {"managed_repo", "managed_repos"} & payload.keys():
+            raise PlatformError("托管仓库范围由当前项目确定", 400)
         version = req["active"]
         if version is None or type(payload.get("version")) is not int or payload["version"] != version:
             raise PlatformError("请使用当前已确认的需求版本启动交付")
@@ -196,8 +281,8 @@ class TrackedDelivery:
         if key in state["runs"]:
             return state["runs"][key]
         project = entity(state["projects"], req["project"], "项目")
-        if project["mode"] != "existing":
-            raise PlatformError("只有登记已有业务的项目可以使用本地仓库交付")
+        if project["mode"] not in ("new", "existing"):
+            raise PlatformError("当前项目没有可启动的 Git 交付范围")
         registered = {item["name"]: item for item in project["repos"]}
         names = list(registered) if repositories is None else repositories
         if not names or len(names) != len(set(names)) or set(names) - registered.keys():
@@ -208,12 +293,17 @@ class TrackedDelivery:
         tasks = []
         for index, repo in enumerate(names, 1):
             project_repo = registered[repo]
-            binding = self._repository(state["workspace"], repo)
-            self.require_source(binding, project_repo)
-            head = self._head(binding)
-            base = self._check_commit(binding, baselines.get(repo, head), head)
-            tasks.append({"id": f"T-{index:02}", "repo": repo, "base": base, "status": "pending",
-                          "change": None, **({"git_source": binding.remote.source()} if binding.remote else {})})
+            if project["mode"] == "new":
+                frozen = self.managed_task(project["id"], project_repo)
+                frozen["base"] = baselines.get(repo, frozen["base"])
+                self.binding_for_task(state["workspace"], frozen)
+            else:
+                binding = self._repository(state["workspace"], repo)
+                self.require_source(binding, project_repo)
+                head = self._head(binding)
+                base = self._check_commit(binding, baselines.get(repo, head), head)
+                frozen = {"repo": repo, "base": base, **({"git_source": binding.remote.source()} if binding.remote else {})}
+            tasks.append({"id": f"T-{index:02}", **frozen, "status": "pending", "change": None})
         run = {"id": f"D-{req['id'].removeprefix('REQ-')}", "key": key, "kind": "tracked",
                "requirement": req["id"], "version": version, "status": "tracked_started",
                "tasks": tasks, "validation": None, "validation_history": [],
@@ -238,7 +328,7 @@ class TrackedDelivery:
         task = next((item for item in run["tasks"] if item["repo"] == repo), None)
         if task is None:
             raise PlatformError("当前交付未绑定这个仓库", 404)
-        binding = self._repository(state["workspace"], repo)
+        binding = self.binding_for_task(state["workspace"], task)
         self.require_source(binding, task)
         tip = self._head(binding)
         commit = self._check_commit(binding, payload.get("commit"), tip)
@@ -260,13 +350,14 @@ class TrackedDelivery:
         for task in run["tasks"]:
             repo = task["repo"]
             receipt = by_repo[repo]
-            binding = self._repository(state["workspace"], repo)
+            binding = self.binding_for_task(state["workspace"], task)
             self.require_source(binding, task)
             commit, base = receipt["commit"], task["base"]
             if (receipt["base"] != base or receipt["check"]["returncode"] != 0
                     or len(commit) != len(base) or not GIT_OBJECT_ID.fullmatch(commit)
                     or self._git(binding, "rev-parse", f"{commit}^").stdout.strip() != base):
                 raise PlatformError("候选提交与冻结基线或检查回执不一致")
+            self._require_managed_protection(binding, task, commit)
             ref = f"refs/ai-rd/{state['workspace']}/{run['key']}/{commit}"
             existing = self._git(binding, "rev-parse", "--verify", ref, check=False)
             if not existing.returncode and existing.stdout.strip() != commit:
@@ -289,13 +380,18 @@ class TrackedDelivery:
             run["commit_group"] = commit_group(state["workspace"], run["key"], run["tasks"])
 
     def discard_unpublished(self, workspace, run, publication):
-        recorded = {(task["repo"], task["change"].get("candidate_ref"))
-                    for task in run["tasks"] if task.get("change")}
+        tasks = {task["repo"]: task for task in run["tasks"]}
         for receipt in publication["repositories"]:
             repo, commit = receipt["repo"], receipt["commit"]
             ref = f"refs/ai-rd/{workspace}/{run['key']}/{commit}"
-            binding = self.repos.get((workspace, repo))
-            if (repo, ref) in recorded or not binding:
+            task = tasks.get(repo, {})
+            if (task.get("change") or {}).get("candidate_ref") == ref:
+                continue
+            try:
+                binding = self.binding_for_task(workspace, task) if task.get("managed_repo") else self.repos.get((workspace, repo))
+            except PlatformError:
+                continue
+            if not binding:
                 continue
             marker = "HEAD" if binding.remote else ".git"
             if not (binding.path / marker).exists():
@@ -333,13 +429,25 @@ class TrackedDelivery:
         tree = self._git(binding, "--literal-pathspecs", "ls-tree", "-z", commit, "--", *entries).stdout if entries else ""
         return sha256(tree.encode()).hexdigest()
 
+    def _require_managed_protection(self, binding, task, commit):
+        if not binding.managed_repo:
+            return
+        if not binding.test_command:
+            raise PlatformError("旧模板基线尚未配置可信的仓库检查", 409)
+        base = task["base"]
+        if (not isinstance(commit, str) or not GIT_OBJECT_ID.fullmatch(commit) or len(commit) != len(base)
+                or self._git(binding, "merge-base", "--is-ancestor", base, commit, check=False).returncode):
+            raise PlatformError("托管候选提交不属于当前交付固定基线", 409)
+        if self._check_entry_sha256(binding, base) != self._check_entry_sha256(binding, commit):
+            raise PlatformError("候选提交修改了受保护的托管模板检查或标识", 409)
+
     def verify(self, workspace, run, *, lock_fds=(), is_current=None):
         bindings = []
         for task in run["tasks"]:
             self._require_current(is_current)
             if not task["change"]:
                 raise PlatformError("请先关联所有仓库的提交")
-            binding = self._repository(workspace, task["repo"])
+            binding = self.binding_for_task(workspace, task)
             self._require_test_input(binding, task)
             if not binding.test_command:
                 raise PlatformError("该仓库尚未配置本地测试方案")
@@ -353,9 +461,10 @@ class TrackedDelivery:
             self._require_test_input(binding, task)
             dependency_names = plan.get(task["repo"], {}).get("requires", [])
             dependencies = {name: commits[name] for name in dependency_names}
+            managed = {"tasks": run["tasks"]} if binding.managed_repo else {}
             code, log, elapsed_ms = self.check_candidate(
                 workspace, task["repo"], commit, dependencies, lock_fds,
-                isolated=bool(binding.remote or task["change"].get("candidate_ref")))
+                isolated=bool(binding.managed_repo or binding.remote or task["change"].get("candidate_ref")), **managed)
             self._require_current(is_current)
             self._require_test_input(binding, task)
             output = log.encode("utf-8")
@@ -370,22 +479,48 @@ class TrackedDelivery:
             })
         return results
 
-    def check_candidate(self, workspace, repo, commit, dependencies, lock_fds, *, isolated=True):
-        binding = self._repository(workspace, repo)
+    @staticmethod
+    def _tasks_by_repo(tasks):
+        rows = {}
+        for task in tasks:
+            repo = segment(task["repo"])
+            if repo in rows:
+                raise PlatformError("固定提交组包含重复的仓库标识", 409)
+            rows[repo] = task
+        managed = [task["managed_repo"] for task in rows.values() if task.get("managed_repo")]
+        if managed and (len(managed) != len(rows) or any(not isinstance(key, str) for key in managed)
+                        or len({key[:10] for key in managed}) != 1):
+            raise PlatformError("固定提交组不可混用不同项目或托管范围的仓库", 409)
+        return rows
+
+    def check_candidate(self, workspace, repo, commit, dependencies, lock_fds, *, isolated=True, tasks=None):
+        tasks = self._development_tasks(workspace, tasks)
+        scoped = self._tasks_by_repo(tasks) if tasks is not None else None
+        if scoped is not None and (repo not in scoped or dependencies.keys() - scoped.keys() or repo in dependencies):
+            raise PlatformError("候选提交及依赖必须属于当前交付的仓库范围", 409)
+        task = scoped[repo] if scoped is not None else {"repo": repo}
+        binding = self.binding_for_task(workspace, task)
+        self._require_managed_protection(binding, task, commit)
+        isolated = isolated or bool(binding.managed_repo)
         if not dependencies:
             with self.snapshot(binding, commit) as target:
                 return self.check_snapshot(binding, target, lock_fds, isolated=isolated)
-        with self.group_snapshot(workspace, {**dependencies, repo: commit}) as root:
+        with self.group_snapshot(workspace, {**dependencies, repo: commit}, tasks=scoped.values() if scoped is not None else None) as root:
             return self.check_snapshot(binding, root / repo, lock_fds, isolated=isolated, boundary=root,
                                        manifest=root / "manifest.json")
 
     def integration_config(self, workspace, tasks):
-        key = workspace, frozenset(task["repo"] for task in tasks)
-        preset = self.integrations.get(key)
+        rows = self._tasks_by_repo(tasks)
+        if any(task.get("managed_repo") for task in rows.values()):
+            if not 2 <= len(rows) <= 8 or any(not self.binding_for_task(workspace, task).test_command for task in rows.values()):
+                raise PlatformError("托管跨仓交付需每个仓库具有可信的模板检查", 409)
+            preset = IntegrationBinding(min(rows), managed_template.INTEGRATION_CHECK, managed_template.INTEGRATION_SUITE)
+        else:
+            preset = self.integrations.get((workspace, frozenset(rows)))
         if not preset:
             raise PlatformError("服务器尚未配置此仓库组的跨仓联调脚本", 400)
-        task = next(task for task in tasks if task["repo"] == preset.repository)
-        binding = self._repository(workspace, preset.repository)
+        task = rows[preset.repository]
+        binding = self.binding_for_task(workspace, task)
         self.require_source(binding, task)
         _, source = self.original_file(binding, task["base"], preset.script)
         return {"repo": preset.repository, "base": task["base"], "script": preset.script,
@@ -400,16 +535,17 @@ class TrackedDelivery:
         config = self.integration_config(workspace, tasks)
         if run.get("integration") != config:
             raise PlatformError("固定联调脚本或预设已变化")
-        binding = self._repository(workspace, config["repo"])
+        binding = self.binding_for_task(workspace, next(task for task in tasks if task["repo"] == config["repo"]))
         _, script = self.original_file(binding, config["base"], config["script"])
         if sha256(script).hexdigest() != config["sha256"]:
             raise PlatformError("联调脚本与冻结版本不一致")
         for task in tasks:
             self._require_current(is_current)
-            self._require_test_input(self._repository(workspace, task["repo"]), task)
+            self._require_test_input(self.binding_for_task(workspace, task), task)
         repo_commits = {item["repo"]: item["commit"] for item in expected["commits"]}
         self._require_current(is_current)
-        with self.group_snapshot(workspace, repo_commits, group=expected["id"]) as root:
+        managed = {"tasks": tasks} if binding.managed_repo else {}
+        with self.group_snapshot(workspace, repo_commits, group=expected["id"], **managed) as root:
             driver = root / "_integration_driver.py"
             driver.write_bytes(script)
             command = (sys.executable, "-B", str(driver), str(root / "manifest.json"))
@@ -418,7 +554,7 @@ class TrackedDelivery:
             code, output, elapsed = self.check_snapshot(check, root, lock_fds, isolated=True)
         for task in tasks:
             self._require_current(is_current)
-            self._require_test_input(self._repository(workspace, task["repo"]), task)
+            self._require_test_input(self.binding_for_task(workspace, task), task)
         receipt = {"group": expected["id"], "commits": expected["commits"], "suite": config["suite"],
                 "script_sha256": config["sha256"], "passed": code == 0, "returncode": code,
                 "output": output, "elapsed_ms": elapsed, "at": now()}
@@ -446,6 +582,7 @@ class TrackedDelivery:
     def _require_test_input(self, binding, task):
         self.require_source(binding, task)
         change = task["change"]
+        self._require_managed_protection(binding, task, change["commit"])
         ref = change.get("candidate_ref")
         if ref:
             result = self._git(binding, "rev-parse", "--verify", ref, check=False)
@@ -469,13 +606,20 @@ class TrackedDelivery:
             yield target
 
     @contextmanager
-    def group_snapshot(self, workspace, commits, *, group=None):
+    def group_snapshot(self, workspace, commits, *, group=None, tasks=None):
+        tasks = self._development_tasks(workspace, tasks)
+        scoped = self._tasks_by_repo(tasks) if tasks is not None else None
+        if not commits or (scoped is not None and commits.keys() - scoped.keys()):
+            raise PlatformError("快照仓库必须属于当前交付的仓库范围", 409)
         with tempfile.TemporaryDirectory(prefix="rd-git-group-", ignore_cleanup_errors=True) as scratch:
             root = Path(scratch).resolve()
             target = root / "source"
             manifest = {"group": group, "repositories": {}}
             for repo, commit in commits.items():
-                binding = self._repository(workspace, repo)
+                segment(repo)
+                task = scoped[repo] if scoped is not None else {"repo": repo}
+                binding = self.binding_for_task(workspace, task)
+                self._require_managed_protection(binding, task, commit)
                 self._extract(binding, commit, root / f"{repo}.zip", target / repo)
                 manifest["repositories"][repo] = {"path": repo, "commit": commit}
             (target / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
@@ -551,7 +695,8 @@ class TrackedDelivery:
         blob = f"{base}:{path}"
         if maximum is not None and int(self._git(binding, "cat-file", "-s", blob, local_only=local_only).stdout) > maximum:
             raise PlatformError("单仓文件超过模型输入上限", 400)
-        return fields[0], GitWorkspace.git(binding.path, "cat-file", "blob", blob, binary=True, local_only=local_only).stdout
+        return fields[0], GitWorkspace.git(binding.path, "cat-file", "blob", blob, binary=True,
+                                           local_only=local_only or bool(binding.managed_repo)).stdout
 
     def commit_candidate(self, binding, base, root, changed, key):
         index = root.parent / "candidate.index"
@@ -582,7 +727,7 @@ class TrackedDelivery:
             raise PlatformError("固定预检草稿不存在或已变化", 409)
 
     def checked_checkpoint_candidate(self, workspace, key, task, receipt, paths, *, pin=False):
-        binding = self._repository(workspace, task["repo"])
+        binding = self.binding_for_task(workspace, task)
         self.require_source(binding, task)
         commit, base = receipt["commit"], task["base"]
         if (len(commit) != len(base) or not GIT_OBJECT_ID.fullmatch(commit) or receipt["base"] != base or receipt["check"]["returncode"] != 0

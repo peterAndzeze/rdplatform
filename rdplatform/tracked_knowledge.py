@@ -48,7 +48,7 @@ def _excerpt(content, terms):
 def _fixed(tracked, workspace, run, task):
     change = task["change"]
     repo, base, commit = task["repo"], task["base"], change["commit"]
-    binding = tracked._repository(workspace, repo)
+    binding = tracked.binding_for_task(workspace, task)
     tracked.require_source(binding, task)
     if change.get("repo") != repo or change.get("base") != base or base == commit:
         raise PlatformError("登记的代码变更与交付基线不一致")

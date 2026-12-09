@@ -287,7 +287,7 @@ def _drive(clone, workspace, run_key, checkpoint_digest, model_calls, source_cur
         paths = {entry["repo"]: set(entry["paths"]) for entry in flow["development"]["repositories"]}
         for task in run["tasks"]:
             repo = task["repo"]
-            binding = clone.tracked._repository(workspace, repo)
+            binding = clone.tracked.binding_for_task(workspace, task)
             clone.tracked._require_test_input(binding, task)
             commit = task["change"]["commit"]
             git = GitWorkspace.git
@@ -342,7 +342,7 @@ def run_pair(platform, actor, run_key, target_dir, *, arm_order=ARMS, frozen_run
             raise PlatformError("期望值修复对照需要保留已验证的诊断修复版本 v2", 409)
         workspace, project = actor.workspace, capture["project"]
         source_run = capture["state"]["runs"][run_key]
-        existing = {(workspace, task["repo"]): platform.tracked._repository(workspace, task["repo"])
+        existing = {(workspace, task["repo"]): platform.tracked.binding_for_task(workspace, task)
                     for task in source_run["tasks"]}
         originals = [binding.path.resolve() for binding in existing.values()]
         if any(target.is_relative_to(root) for root in [platform.store.path.parent.resolve(), *originals]):
@@ -363,7 +363,9 @@ def run_pair(platform, actor, run_key, target_dir, *, arm_order=ARMS, frozen_run
         platform.development.check_current_scope(workspace, source_run["tasks"], source_run["workflow"]["development"],
                                                  repair=True)
         integration_key = workspace, frozenset(access.repositories(source_run))
-        integration = {integration_key: platform.tracked.integrations[integration_key]}
+        integration = {}
+        if not any(task.get("managed_repo") for task in source_run["tasks"]):
+            integration[integration_key] = platform.tracked.integrations[integration_key]
         checkpoint = capture["checkpoint"]
         checkpoint["checks_sha256"] = repair_skills._digest({
             name: [binding.test_command, binding.suite, binding.protected_paths]
@@ -383,9 +385,14 @@ def run_pair(platform, actor, run_key, target_dir, *, arm_order=ARMS, frozen_run
         runners = {}
         for arm in order:
             root = target / arm
-            bindings = {(workspace, task["repo"]): _repo_copy(existing[(workspace, task["repo"])], task,
-                                                              root / "repos" / segment(task["repo"]))
-                        for task in source_run["tasks"]}
+            bindings = {}
+            managed_git = GitWorkspace(root / "state")
+            for task in source_run["tasks"]:
+                key = workspace, task["repo"]
+                if managed := task.get("managed_repo"):
+                    _repo_copy(existing[key], task, managed_git.directory(workspace, managed))
+                else:
+                    bindings[key] = _repo_copy(existing[key], task, root / "repos" / segment(task["repo"]))
             runners[arm] = _arm(capture, arm, root, bindings, integration, authorize_source)
         report = {"schema": 1, "workspace": workspace, "project": project, "run": run_key,
                   "checkpoint": checkpoint, "execution_policy": development.REPAIR_EXECUTION_POLICY,

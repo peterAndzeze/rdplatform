@@ -181,7 +181,7 @@ def propose(state, run, actor, payload, tracked):
 
     git = []
     for task in run["tasks"]:
-        binding = tracked._repository(state["workspace"], task["repo"])
+        binding = tracked.binding_for_task(state["workspace"], task)
         tracked.require_source(binding, task)
         scanned = GitWorkspace.git(binding.path, "grep", "-q", "-I", "-F", "-e", fields["rule"],
                                    task["base"], check=False, local_only=True)

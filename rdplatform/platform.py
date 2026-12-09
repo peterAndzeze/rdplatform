@@ -2,7 +2,6 @@ import base64
 import binascii
 import difflib
 import io
-import hashlib
 import os
 import subprocess
 import zipfile
@@ -18,7 +17,8 @@ from .domain import (
     Actor, CASE_SOURCE, CASE_V2, PlatformError, activity, entity, now, project, revision, seed, text,
 )
 from .git_workspace import GitWorkspace, segment
-from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, promotions, release_access, release_skills, templates, workflow
+from .managed_development import ManagedDevelopment
+from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, native_recovery, recovery_improvements, requirement_design, requirement_intake
 from . import workbench
@@ -192,7 +192,7 @@ class Platform:
             repos = {**repos, **{key: RepoBinding(*config) for key, config in remotes.items()}}
         integrations = default_integrations() if integration_bindings is None and tracked_repos is None else integration_bindings
         integrations = {**(integrations or {}), **configured_integrations(repos)}
-        self.tracked = TrackedDelivery(repos, base / "test-locks", integrations)
+        self.tracked = TrackedDelivery(repos, base / "test-locks", integrations, managed_git=self.git)
         self.models = configured_models()
         self.conversation_sources = conversation_events.configured_sources()
         with self.store.transaction() as db:
@@ -202,7 +202,7 @@ class Platform:
                     for project in state.get("template_improvements", {}):
                         template_improvements.reconcile(state, project)
                     self.store.save(db, workspace, state)
-        self.development = development.Development(
+        self.development = ManagedDevelopment(
             self.tracked, self.models, development_proposal, precheck_proposal=precheck_proposal,
             precheck_strategies=precheck_skills.with_execution_receipts(precheck_strategies))
         self.test_deployments = deployments.TestDeployments(
@@ -274,6 +274,21 @@ class Platform:
         remote_by_name = {item["repo"]: item for item in remote_repositories}
         workspace["remote_git_repositories"] = remote_repositories if owner else []
         for project_item in projects.values():
+            project_id = project_item["id"]
+            project_item["delivery_repositories_accessible"] = access.allowed(
+                state, actor, project_id, repos=access.project_repositories(state["projects"][project_id]))
+            if project_item["mode"] == "new":
+                project_item["repos"] = [dict(repo) for repo in project_item["repos"]]
+                for repo in project_item["repos"]:
+                    try:
+                        task = self.tracked.managed_task(project_id, repo)
+                        binding = self.tracked.binding_for_task(actor.workspace, task)
+                    except (OSError, subprocess.SubprocessError, PlatformError, ValueError):
+                        repo["binding_status"] = "托管 Git 基线待核对"
+                    else:
+                        repo["binding_status"] = "托管 Git 已绑定"
+                        if not binding.test_command:
+                            repo["check_status"] = "旧模板基线尚未配置可信检查"
             if project_item["mode"] == "existing":
                 project_item["repos"] = [dict(repo) for repo in project_item["repos"]]
                 for repo in project_item["repos"]:
@@ -851,7 +866,7 @@ class Platform:
         for repo in names:
             entry = {"name": repo, "branch": "main", "baseline": None, "gaps": []}
             if mode == "new":
-                entry["gaps"] = ["保存后初始化 Git 基线", "联调执行器与部署环境待配置"]
+                entry["gaps"] = ["保存后初始化 Git 基线", "部署环境待配置"]
             elif repo in self.tracked.names(workspace):
                 binding = self.tracked._repository(workspace, repo)
                 entry["baseline"] = self.tracked._head(binding)
@@ -895,9 +910,8 @@ class Platform:
         for repo, entry in zip(result["repos"], preview["repos"], strict=True):
             repo["branch"] = entry["branch"]
             if mode == "new":
-                slug = repo["name"]
-                suffix = hashlib.sha256(slug.encode()).hexdigest()[:10]
-                repo["baseline"] = self.git.ensure(state["workspace"], f"{identifier.lower()}-{slug[:36]}-{suffix}")
+                managed = self.git.managed_key(identifier, repo["name"])
+                repo["baseline"] = self.git.ensure(state["workspace"], managed, starter=managed_template.STARTER_FILES)
                 entry["baseline"] = repo["baseline"]
                 entry["gaps"].remove("保存后初始化 Git 基线")
             else:

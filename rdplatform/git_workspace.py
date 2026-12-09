@@ -45,6 +45,14 @@ class GitWorkspace:
         return path
 
     @staticmethod
+    def managed_key(project, repo):
+        if not isinstance(project, str) or not re.fullmatch(r"p-[0-9a-f]{8}", project.lower()):
+            raise ValueError("托管模板项目标识无效")
+        slug = segment(repo)
+        suffix = hashlib.sha256(slug.encode()).hexdigest()[:10]
+        return segment(f"{project.lower()}-{slug[:36]}-{suffix}")
+
+    @staticmethod
     def git(path, *args, check=True, index=None, data=None, binary=False, config=None, timeout=15,
             local_only=False, stdout_limit=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -88,14 +96,16 @@ class GitWorkspace:
                         git.kill()
         return subprocess.CompletedProcess(command, 0, data, b"")
 
-    def ensure(self, workspace, repo):
+    def ensure(self, workspace, repo, *, starter=None):
         path = self.directory(workspace, repo)
         path.mkdir(parents=True, exist_ok=True)
         if not (path / ".git").exists():
             self.git(path, "init", "--initial-branch=main")
         if self.git(path, "rev-parse", "--verify", "refs/heads/main", check=False).returncode:
             atomic_text(path / "contract.txt", f"{repo}\n项目基线\n")
-            self.git(path, "add", "contract.txt")
+            for filename, content in (starter or {}).items():
+                atomic_text(path / filename, content)
+            self.git(path, "add", "--", "contract.txt", *(starter or ()))
             self.git(path, "commit", "-m", "Initialize local service contract")
         return self.git(path, "rev-parse", "refs/heads/main").stdout.strip()
 

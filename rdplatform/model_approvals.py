@@ -41,16 +41,24 @@ def _repositories(run, configuration):
 
 
 def _plan(run, configuration):
-    bases = {task["repo"]: task["base"] for task in run["tasks"]}
-    return [{"repo": entry["repo"], "base": bases[entry["repo"]], "paths": sorted(entry["paths"]),
-             "requires": sorted(entry["requires"])} for entry in _repositories(run, configuration)]
+    tasks = {task["repo"]: task for task in run["tasks"]}
+    plan = []
+    for entry in _repositories(run, configuration):
+        task = tasks[entry["repo"]]
+        scope = {"repo": entry["repo"], "base": task["base"], "paths": sorted(entry["paths"]),
+                 "requires": sorted(entry["requires"])}
+        if managed := task.get("managed_repo"):
+            scope["managed_repo"] = managed
+        plan.append(scope)
+    return plan
 
 
 def _manifest(state, run, configuration, tracked):
     repositories = []
     total = 0
+    tasks = {task["repo"]: task for task in run["tasks"]}
     for entry in _plan(run, configuration):
-        binding = tracked._repository(state["workspace"], entry["repo"])
+        binding = tracked.binding_for_task(state["workspace"], tasks[entry["repo"]])
         files = []
         size = 0
         for path in entry.pop("paths"):
@@ -187,7 +195,7 @@ def require(db, state, run, configuration, models):
         raise PlatformError("私有仓库的外部模型调用需要通过源码范围审批", 403)
     approval = _record(run, configuration["model_approval"])
     _verify(db, state, run, approval, pinned)
-    expected = [{**{key: row[key] for key in ("repo", "base", "requires")},
+    expected = [{**{key: row[key] for key in ("repo", "base", "requires", "managed_repo") if key in row},
                  "paths": [item["path"] for item in row["files"]]} for row in approval["manifest"]["repositories"]]
     if expected != _plan(run, configuration):
         raise PlatformError("外部模型审批的文件范围、基线或依赖与当前任务不一致", 403)

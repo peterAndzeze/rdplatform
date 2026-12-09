@@ -18,6 +18,24 @@ export function requirementDesignDependencies(tasks = []) {
   return tasks.flatMap(({repo, requires}) => (requires ?? []).map(upstream => `${repo}:${upstream}`)).join("\n");
 }
 
+export function projectDeliverySetup(project, trackedRepositories = [], repositories = project?.repos.map(repo => repo.name) ?? []) {
+  if (!project || project.delivery_repositories_accessible === false) {
+    return {ready: false, message: "启动真实交付需要读取此项目的全部仓库。"};
+  }
+  if (!repositories.length) return {ready: false, message: "此项目还没有可交付的仓库。"};
+  const missing = repositories.filter(name => {
+    const repo = project.repos.find(candidate => candidate.name === name);
+    if (!repo) return true;
+    if (project.mode === "new") return repo.binding_status !== "托管 Git 已绑定";
+    return project.mode !== "existing" || repo.binding_status === "Git 来源已变化" || !trackedRepositories.includes(name);
+  });
+  if (!missing.length) return {ready: true, message: ""};
+  const names = missing.join("、");
+  return {ready: false, message: project.mode === "new"
+    ? `请负责人检查 ${names} 的托管 Git 基线后再启动真实交付。`
+    : `请负责人核对 ${names} 的 Git 绑定和分支同步状态后再启动真实交付。`};
+}
+
 function designTasks(tasks, {esc, table}) {
   return table(["仓库", "固定基线", "上游依赖", "关联条目"], tasks.map(({repo, baseline, requires, items}) => [
     esc(repo), baseline ? `<code class="mono">${esc(baseline)}</code>` : "—",

@@ -24,6 +24,19 @@ LOGGER = logging.getLogger(__name__)
 IN_FLIGHT = {"queued", "installing", "accepting", "rolling_back"}
 
 
+def managed_bindings(tasks):
+    return {task["repo"]: task["managed_repo"] for task in tasks if task.get("managed_repo")}
+
+
+def _release_task(release, entry):
+    repo = entry["repo"]
+    task = {**entry, "change": {**entry, "candidate_ref": release.get("candidate_refs", {}).get(repo)},
+            "git_source": release.get("git_sources", {}).get(repo)}
+    if managed := release.get("managed_repos", {}).get(repo):
+        task["managed_repo"] = managed
+    return task
+
+
 def release_eligible(run):
     group = run.get("commit_group")
     if run["status"] != "tracked_verified" or not group or len(group["commits"]) < 2:
@@ -115,11 +128,14 @@ class TestDeployments:
         approval = release_access.require_test(db, state, run, approval_id)
         environments = state.setdefault(self.state_key, {})
         env = environments.setdefault(project, {"active": None, "healthy": None, "releases": {}})
+        managed = managed_bindings(run["tasks"])
         for release in env["releases"].values():
             if release["group"]["id"] != group["id"]:
                 continue
             active = env["active"] == release["id"] or env["healthy"] == release["id"]
             if release["status"] in IN_FLIGHT or (active and release["status"] == "passed"):
+                if managed != release.get("managed_repos", {}):
+                    raise PlatformError("已有部署绑定的受管仓库已变化，请核对交付证据", 409)
                 return release
 
         rid = "TD-" + uuid4().hex
@@ -131,6 +147,8 @@ class TestDeployments:
         sources = {task["repo"]: task["git_source"] for task in run["tasks"] if task.get("git_source")}
         if sources:
             release["git_sources"] = deepcopy(sources)
+        if managed:
+            release["managed_repos"] = deepcopy(managed)
         if evidence:
             release["remote_evidence"] = deepcopy(evidence)
         if approval is not None:
@@ -163,6 +181,8 @@ class TestDeployments:
                                  for row in release["group"]["commits"]}}
         if evidence := release.get("remote_evidence"):
             manifest["remote_evidence_sha256"] = evidence["sha256"]
+        if managed := release.get("managed_repos"):
+            manifest["managed_repos"] = managed
         return manifest
 
     def _version_rows(self, destination, release):
@@ -215,16 +235,16 @@ class TestDeployments:
             archives = staging / "archives"
             source.mkdir(parents=True)
             archives.mkdir()
+            tasks = {entry["repo"]: _release_task(release, entry) for entry in release["group"]["commits"]}
             for entry in release["group"]["commits"]:
                 name = segment(entry["repo"])
-                binding = self.tracked._repository(workspace, name)
-                task = {"change": {**entry, "candidate_ref": release["candidate_refs"][name]},
-                        "git_source": release.get("git_sources", {}).get(name)}
+                task = tasks[name]
+                binding = self.tracked.binding_for_task(workspace, task)
                 self.tracked._require_test_input(binding, task)
                 self.tracked._extract(binding, entry["commit"], archives / f"{name}.zip", source / name)
                 self.tracked._require_test_input(binding, task)
             integration = release["integration"]
-            binding = self.tracked._repository(workspace, integration["repo"])
+            binding = self.tracked.binding_for_task(workspace, tasks[integration["repo"]])
             _, script = self.tracked.original_file(binding, integration["base"], integration["script"])
             (source / "_acceptance.py").write_bytes(script)
             if self.smoke:
@@ -277,6 +297,7 @@ class TestDeployments:
             return "当前交付与已排队的验收提交组不一致"
         sources = {task["repo"]: task["git_source"] for task in run["tasks"] if task.get("git_source")}
         if (sources != release.get("git_sources", {})
+                or managed_bindings(run["tasks"]) != release.get("managed_repos", {})
                 or remote_pr.deployment_evidence(run) != release.get("remote_evidence")):
             return "排队后的 Git 来源或远程 CI 证据已变化，请重新发起部署"
         executor = release.get("executor", {})
@@ -305,8 +326,7 @@ class TestDeployments:
                 if reason := self._authorization_error(db, state, project, active):
                     raise PlatformError(reason, 403)
 
-        tasks = [{"repo": row["repo"], "base": row["base"], "change": {"commit": row["commit"]},
-                  "git_source": release.get("git_sources", {}).get(row["repo"])} for row in release["group"]["commits"]]
+        tasks = [_release_task(release, row) for row in release["group"]["commits"]]
         checks = dict(evidence["checks"])
         if release.get("remote_preflight"):
             checks["preflight"] = release["remote_preflight"]

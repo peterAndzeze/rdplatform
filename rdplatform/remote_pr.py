@@ -99,7 +99,9 @@ def configure(value, git_url, target):
 def plan(tracked, workspace, tasks):
     frozen = {}
     for task in tasks:
-        binding = tracked._repository(workspace, task["repo"])
+        if task.get("managed_repo"):
+            raise PlatformError(f"该受管仓库未登记远程 PR 与 CI · {task['repo']}", 409)
+        binding = tracked.binding_for_task(workspace, task)
         tracked.require_source(binding, task)
         remote = binding.remote
         if not remote or not remote.publication:
@@ -393,7 +395,7 @@ def verify_bundle(tracked, workspace, run, tasks, policy, delivery, current, *, 
         target, scope = targets[repo], policy[repo]
         if target["branch"] != f"{scope['branch_prefix']}/{workspace}/{run}/{target['commit']}":
             raise PlatformError("远程 PR 回执超出本轮候选分支", 409)
-        config = tracked._repository(workspace, repo).remote.publication
+        config = tracked.binding_for_task(workspace, task).remote.publication
         try:
             checks = verify_ci(config, target, current, observations=observations, known=(known or {}).get(repo))
         except CIPending as error:

@@ -60,16 +60,36 @@ async function verify(page, url) {
   };
 
   await go("projects", "业务项目");
-  await reviewProject("从模板创建", "新业务模板验收", "new-store-api", "确认创建");
+  await reviewProject("从模板创建", "新业务模板验收", "new-store-api,new-stock-api", "确认创建");
   await reviewProject("接入已有业务", "三仓旧业务验收", "store-order,stock-service,promotion-service", "确认接入");
   const projects = Object.values((await read()).projects);
   const fresh = projects.find((item) => item.name === "新业务模板验收");
   const legacy = projects.find((item) => item.name === "三仓旧业务验收");
-  assert.match(fresh.onboarding.repos[0].baseline, /^[a-f0-9]{40}$/);
+  assert.equal(fresh.onboarding.repos.length, 2);
+  assert.ok(fresh.onboarding.repos.every((repo) => /^[a-f0-9]{40}$/.test(repo.baseline)));
   assert.equal(fresh.onboarding.template.id, "G-03");
   assert.equal(legacy.onboarding.repos.length, 3);
   assert.ok(legacy.onboarding.repos.every((repo) => /^[a-f0-9]{40}$/.test(repo.baseline) && repo.gaps.length));
-  results["AT-01"] = {template: fresh.onboarding.template.version, existing: legacy.onboarding.repos};
+  const firstTitle = "模板项目首轮真实交付";
+  const row = page.getByRole("row").filter({hasText: "新业务模板验收"}).filter({hasText: "new-store-api"});
+  await button("新建需求", row).click();
+  await dialog.getByLabel("需求标题").fill(firstTitle);
+  assert.equal(await dialog.getByLabel("业务项目").inputValue(), fresh.id);
+  await dialog.getByLabel("需求原文").fill("# 验收\n按新建的两仓基线启动真实交付。");
+  await button("核对需求", dialog).click();
+  await button("确认新建需求", dialog).click();
+  await heading(firstTitle).waitFor();
+  const firstReq = Object.values((await read()).requirements).find(item => item.title === firstTitle && item.project === fresh.id);
+  await button("确认 v1").click();
+  await check("当前已确认版本 v1");
+  await button("启动真实交付").click();
+  await heading("交付中心").waitFor();
+  const freshRun = Object.values((await read()).runs).find(run => run.requirement === firstReq.id);
+  assert.equal(freshRun.kind, "tracked");
+  assert.deepEqual(Object.fromEntries(freshRun.tasks.map(task => [task.repo, task.base])),
+    Object.fromEntries(fresh.onboarding.repos.map(repo => [repo.name, repo.baseline])));
+  results["AT-01"] = {template: fresh.onboarding.template.version, existing: legacy.onboarding.repos,
+    firstTrackedDelivery: freshRun.key, templateRepoCount: freshRun.tasks.length};
 
   await go("requirements/REQ-042/1", "门店订单部分取消");
   await button("启动 v1 交付").click();
@@ -165,10 +185,17 @@ async function verify(page, url) {
   await button("保存", dialog).click();
   await check("冲突待处理");
   await button("保留项目值").click();
+  await button("保留项目值").waitFor({state: "hidden"});
   await check("项目联调需核对券结果");
   await go("settings", "平台设置");
+  await page.locator("#skill-policy-project").selectOption("P-01");
+  const policySet = page.waitForResponse(response => response.url() === url + "api/actions" &&
+    response.request().postDataJSON()?.action === "set_policy");
   await button("允许自动启用").click();
-  await check("自动启用");
+  const policy = await policySet;
+  assert.equal(policy.status(), 200, await policy.text());
+  assert.deepEqual((await policy.json()).result, {auto_promote: true, project: "P-01"});
+  await button("切换为人工审批").waitFor();
   const state = await read();
   assert.equal(state.skill_policies["P-01"], true);
   assert.equal(state.skill_policies[fresh.id], false);
