@@ -92,7 +92,21 @@ async function verify(page, url) {
     firstTrackedDelivery: freshRun.key, templateRepoCount: freshRun.tasks.length};
 
   await go("requirements/REQ-042/1", "门店订单部分取消");
-  await button("启动 v1 交付").click();
+  let releaseWorkspaceRefresh;
+  const heldWorkspaceRefresh = new Promise(resolve => { releaseWorkspaceRefresh = resolve; });
+  const workspaceEndpoint = url + "api/workspace";
+  await page.route(workspaceEndpoint, async (route) => {
+    await heldWorkspaceRefresh;
+    await route.continue();
+  }, {times: 1});
+  const workspaceRefresh = page.waitForRequest(workspaceEndpoint);
+  try {
+    await button("启动 v1 交付").click();
+    await workspaceRefresh;
+    assert.equal(new URL(page.url()).hash, "#requirements/REQ-042/1");
+  } finally {
+    releaseWorkspaceRefresh();
+  }
   await heading("交付中心").waitFor();
   await go("requirements/REQ-042/1", "门店订单部分取消");
   await button("添加过期券规则").click();

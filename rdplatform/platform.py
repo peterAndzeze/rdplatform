@@ -18,7 +18,7 @@ from .domain import (
 )
 from .git_workspace import GitWorkspace, segment
 from .managed_development import ManagedDevelopment
-from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_template, promotions, release_access, release_skills, templates, workflow
+from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, native_recovery, recovery_improvements, requirement_design, requirement_intake
 from . import workbench
@@ -38,7 +38,7 @@ EDITOR = {
     model_approvals.REQUEST,
     delivery_trace.FEEDBACK, delivery_friction.REVIEW,
 } | delivery_knowledge.EDITOR_ACTIONS | improvement_events.ACTIONS | recovery_improvements.ACTIONS | template_improvements.EDITOR_ACTIONS | {
-    pr_review_automation.RETRY, requirement_design.PREVIEW, requirement_design.REVIEW, requirement_design.SAVE}
+    pr_review_automation.RETRY, requirement_design.PREVIEW, requirement_design.REVIEW, requirement_design.SAVE} | set(managed_baselines.OPERATIONS)
 OWNER = {
     "preview_project", "create_project", "sync_git_repository", "promote_skill", "rollback_skill",
     "publish_template", "set_policy", "model_probe", "start_workflow", "retry_workflow", "configure_employees",
@@ -58,6 +58,7 @@ DELIVERY = {
 
 
 ENVIRONMENT_OPERATIONS = {
+    **managed_baselines.OPERATIONS,
     "preview_case": ("test", "test"), "validate": ("test", "test"), "tracked_validate": ("test", "test"),
     delivery_trace.FEEDBACK: ("test", "read"), delivery_friction.REVIEW: ("test", "read"),
     github_subscriptions.SET: ("test", "read"),
@@ -208,6 +209,7 @@ class Platform:
         self.test_deployments = deployments.TestDeployments(
             self.store, self.tracked, base / "test-environments", deployments.configured_smoke(),
             on_healthy_change=promotions.expire_requests)
+        self.managed_baselines = managed_baselines.ManagedBaselines(self.tracked, self.test_deployments)
         self.preproduction = promotions.PreproductionDeployments(
             self.store, self.tracked, base / "preproduction-environments", self.test_deployments,
             deployments.configured_smoke("AI_RD_PREPRODUCTION_SMOKE_SCRIPT"))
@@ -278,6 +280,7 @@ class Platform:
             project_item["delivery_repositories_accessible"] = access.allowed(
                 state, actor, project_id, repos=access.project_repositories(state["projects"][project_id]))
             if project_item["mode"] == "new":
+                project_item.setdefault("baseline_generation", 0)
                 project_item["repos"] = [dict(repo) for repo in project_item["repos"]]
                 for repo in project_item["repos"]:
                     try:
@@ -328,6 +331,8 @@ class Platform:
                 visible_workflows.append(stored)
                 run["workflow"] = workflow.public(run["workflow"])
             if run.get("kind") == "tracked" and access.allowed(state, actor, project, environment="test"):
+                if baseline := self.managed_baselines.view(db, state, stored, actor):
+                    run["managed_baseline"] = baseline
                 if subscription := self.github_subscriptions.public(state, key):
                     run["github_subscription"] = subscription
                 run["trace"] = delivery_trace.public(state, stored)
@@ -525,6 +530,9 @@ class Platform:
                     result = model_approvals.public(db, state, run, record, self.models)
                 elif action == "set_test_approval_policy":
                     result = release_access.set_test_policy(state, actor, payload)
+                elif action in managed_baselines.OPERATIONS:
+                    run = self.tracked.find(state, payload.get("run"), current=False)
+                    result = self.managed_baselines.apply(db, state, run, actor, action, payload)
                 elif action in {"request_test_approval", "approve_test_approval", "reject_test_approval"}:
                     run = entity(state["runs"], payload.get("run"), "交付")
                     if action == "request_test_approval":

@@ -227,7 +227,7 @@ class TrackedDelivery:
             if Path(actual) != path:
                 raise ValueError("unexpected managed repository root")
             binding = RepoBinding(path, (), managed_repo=key)
-            base = self._check_commit(binding, task.get("base"), self._head(binding))
+            base = self._managed_base(binding, task.get("base"))
             _, marker = self.original_file(binding, base, "contract.txt", maximum=256, local_only=True)
             if marker != f"{key}\n项目基线\n".encode():
                 raise ValueError("unrecognized managed repository baseline")
@@ -244,6 +244,45 @@ class TrackedDelivery:
             raise PlatformError("托管模板的受保护检查脚本与可信模板不一致", 409)
         return RepoBinding(path, (sys.executable, "-I", "-B", managed_template.SERVICE_CHECK),
                            managed_template.CHECK_SUITE, managed_template.PROTECTED_PATHS, managed_repo=key)
+
+    @staticmethod
+    def _managed_baseline_ref(commit):
+        return f"refs/ai-rd-baselines/{commit}"
+
+    def _managed_base(self, binding, base):
+        initial = self._head(binding)
+        if not isinstance(base, str) or len(base) != len(initial) or not GIT_OBJECT_ID.fullmatch(base):
+            raise PlatformError("请提供完整的 Git 提交标识", 400)
+        if base == initial:
+            return base
+        ref = self._managed_baseline_ref(base)
+        pinned = self._git(binding, "rev-parse", "--verify", ref, check=False)
+        if (pinned.returncode == 0 and pinned.stdout.strip() == base
+                and self._git(binding, "symbolic-ref", "--quiet", ref, check=False).returncode == 1):
+            return self._check_commit(binding, base, base)
+        return self._check_commit(binding, base, initial)
+
+    def managed_baseline_candidate(self, workspace, run, task):
+        binding = self.binding_for_task(workspace, task)
+        if not binding.managed_repo:
+            raise PlatformError("交付仓库不是托管模板仓库", 409)
+        change = task["change"]
+        commit, base = change["commit"], task["base"]
+        if change.get("candidate_ref") != f"refs/ai-rd/{workspace}/{run}/{commit}":
+            raise PlatformError("托管基线需要平台登记的原始候选引用", 409)
+        self._require_test_input(binding, task)
+        if self._git(binding, "rev-list", "--parents", "-n", "1", commit).stdout.split() != [commit, base]:
+            raise PlatformError("托管基线候选必须直接继承交付的固定基线", 409)
+        return binding, commit
+
+    def pin_managed_baseline(self, binding, commit):
+        ref = self._managed_baseline_ref(commit)
+        symbolic = self._git(binding, "symbolic-ref", "--quiet", ref, check=False)
+        pinned = self._git(binding, "rev-parse", "--verify", ref, check=False)
+        if symbolic.returncode != 1 or (pinned.returncode == 0 and pinned.stdout.strip() != commit):
+            raise PlatformError("固定的托管基线 Git 引用已变化", 409)
+        if pinned.returncode:
+            self._git(binding, "update-ref", "--no-deref", ref, commit, "0" * len(commit))
 
     @staticmethod
     def _git(binding, *args, check=True, local_only=False):
@@ -295,7 +334,8 @@ class TrackedDelivery:
             project_repo = registered[repo]
             if project["mode"] == "new":
                 frozen = self.managed_task(project["id"], project_repo)
-                frozen["base"] = baselines.get(repo, frozen["base"])
+                if baselines.get(repo, frozen["base"]) != frozen["base"]:
+                    raise PlatformError("新交付须使用项目当前生效的托管 Git 基线", 409)
                 self.binding_for_task(state["workspace"], frozen)
             else:
                 binding = self._repository(state["workspace"], repo)
@@ -308,6 +348,8 @@ class TrackedDelivery:
                "requirement": req["id"], "version": version, "status": "tracked_started",
                "tasks": tasks, "validation": None, "validation_history": [],
                "evidence_revision": 0, "code_revision": 0, "created": now()}
+        if project["mode"] == "new":
+            run["managed_baseline_generation"] = project.get("baseline_generation", 0)
         run["knowledge_snapshot"] = delivery_knowledge.freeze(state, run)
         state["runs"][key] = run
         activity(state, "真实 Git 交付已启动", f"{req['title']} · v{version} · 基线已固定", key)

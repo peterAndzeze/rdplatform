@@ -215,3 +215,90 @@ export function testApprovalCard(data, run, ui) {
   const status = run.test_approval_required ? badge(label(current) ?? "待申请") : badge("直接发布");
   return card("测试发布审批", history.join("") || ui.empty("当前需求版本暂无测试发布申请。"), status);
 }
+
+const managedBaselineStatuses = {pending: "待独立审批", approved: "已更新项目基线", rejected: "已驳回",
+  obsolete: "申请已失效", failed: "更新失败"};
+
+export const managedBaselineActions = {
+  request_managed_baseline: "申请采用托管基线",
+  approve_managed_baseline: "批准基线更新",
+  reject_managed_baseline: "驳回基线更新",
+};
+
+function managedBaselinePermissions({eligible, can_request, can_decide, deployment, request}, actor) {
+  const actorId = actor?.id;
+  return {
+    requestable: !!actorId && eligible === true && can_request === true && !!deployment,
+    reviewable: !!actorId && can_decide === true && request?.status === "pending" && !!request.requested_by?.id &&
+      request.requested_by.id !== actorId,
+  };
+}
+
+function baselineRepositoryTable(repositories, {esc, table}, approved = false) {
+  return table(["仓库", "原 Git 基线", approved ? "已采用的 Git 基线" : "拟采用的 Git 提交"], repositories.map(({repo, base, commit}) => [
+    esc(repo), `<code class="mono">${esc(base)}</code>`, `<code class="mono">${esc(commit)}</code>`,
+  ]));
+}
+
+export function managedBaselineFollowers(run, runs) {
+  const request = run.managed_baseline?.request;
+  if (request?.status !== "approved") return [];
+  return Object.values(runs).filter(({managed_baseline: baseline}) =>
+    baseline?.source_run === run.key && baseline?.source_request === request.id);
+}
+
+export function managedBaselineCard(run, data, ui) {
+  const baseline = run.managed_baseline;
+  if (!baseline) return "";
+  const {card, esc, btn, badge, time, link} = ui;
+  const {request, source_run: source, source_request: sourceRequest, generation} = baseline;
+  const {requestable, reviewable} = managedBaselinePermissions(baseline, data.actor);
+  const self = request?.requested_by?.id === data.actor?.id;
+  const linkedSource = source && sourceRequest && Object.hasOwn(data.runs, source);
+  const followers = managedBaselineFollowers(run, data.runs);
+  const controls = btn(managedBaselineActions.request_managed_baseline, "ui:request_managed_baseline",
+    {run: run.key, deployment: baseline.deployment}, "primary small", requestable);
+  const review = reviewable ? `<div class="actions">${["approve", "reject"].map((decision) => {
+    const action = `${decision}_managed_baseline`;
+    return btn(managedBaselineActions[action], `ui:${action}`, {run: run.key, baseline_request: request.id},
+      decision === "approve" ? "primary small" : "small");
+  }).join("")}</div>` : "";
+  const people = request ? [
+    ["申请人", request.requested_by, request.requested_at],
+    ["审批人", request.decided_by, request.decided_at],
+  ].filter(([, user]) => user).map(([role, user, at]) =>
+    `<p class="micro body-text">${role} · ${esc(user.name || user.id)}${at ? ` · ${esc(time(at))}` : ""}</p>`).join("") : "";
+  const history = request ? `<div class="rail-item" data-baseline-request="${esc(request.id)}">
+    <p>${badge(managedBaselineStatuses[request.status] ?? request.status)} · <code class="mono">${esc(request.id)}</code></p>
+    <p class="micro">申请基线代次 ${esc(request.generation)} · 测试部署 <code class="mono">${esc(request.deployment)}</code></p>
+    <p class="micro">固定提交组 <code class="mono">${esc(request.group)}</code></p>${people}
+    ${baselineRepositoryTable(request.repositories, ui, request.status === "approved")}
+    ${request.status === "pending" && self ? '<p class="micro">请由另一位已登记且具备审批权限的成员处理。</p>' : ""}${review}</div>` : "";
+  const lineage = linkedSource || followers.length ? `<div class="rail-item actions">
+    ${linkedSource ? `${link("查看来源交付", `delivery/${encodeURIComponent(source)}`, "small")}
+      <span class="micro">来源审批 <code class="mono">${esc(sourceRequest)}</code></span>` : ""}
+    ${followers.map(item => link("查看继承基线的交付", `delivery/${encodeURIComponent(item.key)}`, "small")).join("")}</div>` : "";
+  const reason = baseline.reason && (!request || request.status === "pending")
+    ? `<p class="body-text">${esc(baseline.reason)}</p>` : "";
+  return card("托管 Git 基线更新", `<p class="micro">当前项目基线代次 ${esc(generation)}</p>${reason}${history}${lineage}`,
+    controls);
+}
+
+export function managedBaselineDialog(action, payload, run, actor, ui) {
+  if (!run?.managed_baseline || !Object.hasOwn(managedBaselineActions, action)) return;
+  const baseline = run.managed_baseline;
+  const {requestable, reviewable} = managedBaselinePermissions(baseline, actor);
+  const title = managedBaselineActions[action];
+  if (action === "request_managed_baseline") {
+    if (!requestable || payload.deployment !== baseline.deployment) return;
+    return ui.dialog(title, action,
+      `<p>请另一位已登记且具备审批权限的成员审核整组通过测试部署验收的提交。部署编号 <code class="mono">${ui.esc(baseline.deployment)}</code></p>`,
+      {run: run.key, deployment: baseline.deployment}, "提交申请");
+  }
+  if (!reviewable || payload.baseline_request !== baseline.request.id) return;
+  const approving = action === "approve_managed_baseline";
+  return ui.dialog(title, action,
+    `<p>${approving ? "审核原基线与拟采用提交。批准后，后续交付使用更新后的项目基线。" : "确认驳回这一组托管基线更新申请。"}</p>
+      ${baselineRepositoryTable(baseline.request.repositories, ui)}`,
+    {run: run.key, baseline_request: baseline.request.id}, approving ? "批准并更新基线" : "确认驳回");
+}

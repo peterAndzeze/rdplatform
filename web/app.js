@@ -8,7 +8,8 @@ import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowle
 import {maintenanceCard, handleMaintenanceDialog, showMaintenanceToken} from "./maintenance.js";
 import {frozenRequirementDesign, projectDeliverySetup, requirementDesignDependencies, requirementDesignMessages,
   requirementDesignPanel} from "./requirement-design.js";
-import {accessDialog, approvedTestRelease, grantPayload, projectAccessCard,
+import {accessDialog, approvedTestRelease, grantPayload, managedBaselineActions, managedBaselineCard, managedBaselineDialog,
+  managedBaselineFollowers, projectAccessCard,
   repositoryWritePermission, runPermission, testApprovalCard, testApprovalRequest, updateRepositoryAccess} from "./access.js";
 import {renderWorkbench, workbenchRoute} from "./workbench.js";
 
@@ -375,11 +376,12 @@ function requirements() {
 function projects() {
   const rows = Object.values(data.projects).flatMap((project) => project.repos.map((repo, index) => {
     const snapshot = project.onboarding?.repos.find((item) => item.name === repo.name);
+    const baseline = project.mode === "new" ? repo.baseline : snapshot?.baseline ?? repo.baseline;
     const intake = btn("新建需求", "ui:create", {project: project.id}, "small", index === 0 && canEdit());
     return [`<span>${esc(project.name)}</span>${intake ? `<div class="actions">${intake}</div>` : ""}`,
       project.mode === "new" ? "从模板创建" : "接入已有业务",
       `${esc(repo.name)}${repo.binding_status ? `<small>${esc(repo.binding_status)}</small>` : ""}`,
-      esc(snapshot?.branch || repo.branch), `<code class="mono">${esc(snapshot?.baseline?.slice(0, 12) || repo.baseline)}</code>`,
+      esc(snapshot?.branch || repo.branch), /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(baseline) ? shortVersion(baseline) : esc(baseline),
       esc(snapshot?.gaps.join("、") || (project.id === "P-01" ? "历史需求和部署回执待归档" : "历史证据待登记"))];
   }));
   const remotes = data.remote_git_repositories ?? [];
@@ -1144,6 +1146,7 @@ function trackedDetails(run) {
       ${readTest ? workflowCard(run) + repairCard(run) + developmentCard(run) + integrationCard(run) + remoteDeliveryCard(run) : ""}
       ${modelApprovalsCard(run)}
       ${testDeploymentCard(run)}
+      ${readTest ? managedBaselineCard(run, data, caseUI()) : ""}
       ${preproductionCard(run)}
       <div class="grid-two">${card("实际代码差异", change || empty("登记 Git 提交后可查看实际代码差异。"))}
       ${readTest ? card("本地测试回执", evidence || empty(run.validation_error || "登记提交后可运行仓库预设测试。")) : ""}</div>
@@ -2179,23 +2182,25 @@ async function action(name, payload, button) {
       notify(result.result.passed ? "试跑通过，提交组合已固定" : "试跑未通过");
       return;
     }
+    let destination;
     if (name === "create_requirement") {
       selectedRequirement = result.id;
       selectedVersion = null;
-      location.hash = "requirements/" + encodeURIComponent(result.id);
+      destination = "requirements/" + encodeURIComponent(result.id);
     }
     if (name === "confirm") selectedVersion = result.number;
     if (currentPage() === "requirements" && ["demo_revision", "revise"].includes(name)) {
       const id = name === "demo_revision" ? "REQ-042" : payload.requirement;
-      location.hash = `requirements/${encodeURIComponent(id)}/${result.number}/${name === "demo_revision" ? "versions" : "overview"}`;
+      destination = `requirements/${encodeURIComponent(id)}/${result.number}/${name === "demo_revision" ? "versions" : "overview"}`;
     }
     if (name === "start_delivery") {
       selectedRun = result.key;
       if (result.kind === "tracked" || currentPage() === "requirements") {
-        location.hash = `delivery/${encodeURIComponent(result.key)}${result.kind !== "tracked" && result.version === 2 ? "/AC-03" : ""}`;
+        destination = `delivery/${encodeURIComponent(result.key)}${result.kind !== "tracked" && result.version === 2 ? "/AC-03" : ""}`;
       }
     }
     data = await api("/api/workspace");
+    if (destination) location.hash = destination;
     if (name === "apply_requirement_intake") {
       requirementIntake = null;
       selectedRequirement = result.requirement;
@@ -2230,6 +2235,8 @@ async function action(name, payload, button) {
       set_access_grant: "项目授权已保存", revoke_access_grant: "项目授权已撤销",
       set_test_approval_policy: "测试发布审批策略已保存", request_test_approval: "测试发布申请已提交",
       approve_test_approval: "测试发布已批准", reject_test_approval: "测试发布已驳回",
+      request_managed_baseline: "基线更新申请已提交", approve_managed_baseline: "托管 Git 基线已更新",
+      reject_managed_baseline: "基线更新申请已驳回",
       request_model_approval: "外部模型审批申请已提交", approve_model_approval: "外部模型已批准",
       reject_model_approval: "外部模型申请已驳回", revoke_model_approval: "外部模型授权已撤销",
       approve_repair_skill: "联调修复 Skill 已启用", rollback_repair_skill: "联调修复 Skill 已回退",
@@ -2275,10 +2282,12 @@ async function action(name, payload, button) {
       "set_conversation_semantic_policy", "record_conversation_outcome", "review_template_followup",
       "review_native_recovery", "record_native_recovery_followup",
       "retry_pr_review_automation"].includes(name)
+      || Object.hasOwn(managedBaselineActions, name)
       || name.endsWith("_delivery_knowledge") || name.endsWith("_delivery_improvement") || name.endsWith("_template_improvement")
       || (name === "start_workflow" && (payload.template_version != null || payload.development_model != null));
     if ([403, 404].includes(error.status) || refreshOnConflict && error.status === 409) {
       try {
+        if (Object.hasOwn(managedBaselineActions, name)) document.getElementById("dialog")?.close();
         data = await api("/api/workspace");
         if (currentPage() === "knowledge") await loadKnowledge();
         else render();
@@ -2299,6 +2308,10 @@ app.addEventListener("click", async (event) => {
   const name = target.dataset.action;
   const payload = JSON.parse(target.dataset.payload || "{}");
   if (!name.startsWith("ui:")) return action(name, payload, target);
+  const requestedAction = name.slice(3);
+  if (Object.hasOwn(managedBaselineActions, requestedAction)) {
+    return managedBaselineDialog(requestedAction, payload, data.runs[payload.run], data.actor, {...caseUI(), dialog});
+  }
   if (handleMaintenanceDialog(name, payload, data, {esc, btn, dialog, notify})) return;
   if (accessDialog(name, payload, data, {esc, dialog})) return;
   if (modelDialog(name, payload)) return;
@@ -2647,7 +2660,7 @@ function visibleWorkflowRuns(workspace) {
   if (!run) return [];
   return run.kind === "tracked"
     ? [run, run.commit_group ? testEnvironment(workspace, run) : null, preproductionEnvironment(workspace, run),
-        precheckEventLinks(workspace, run)]
+        precheckEventLinks(workspace, run), managedBaselineFollowers(run, workspace.runs).map(item => item.key)]
     : [run];
 }
 
