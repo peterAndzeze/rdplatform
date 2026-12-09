@@ -60,6 +60,13 @@ DECLINED_ACTION = re.compile(
     r"|\b(?:no need to|do not|don't)\s+(?:(?:now|continue)\s+)?(?:resume|rerun|fix)\b",
     re.IGNORECASE,
 )
+DECLINED_REOPEN = re.compile(
+    r"(?:不必|无须|无需|不用|不需要|不要|别|不再|不能|不应|禁止|请勿)"
+    r"(?:\s|现在|立刻|立即|马上|再|去|接着|继续)*"
+    r"(?:重开|重启|重跑|复跑|翻出|翻旧账|开启|打开|启动|再提|恢复|处理"
+    r"|重新(?:开启|打开|启动|处理|跑|做|立项|开|启|处))"
+    r"[^，,。！？!?；;\n]*?(?=但是|不过|而是|同时|但|[，,。！？!?；;\n]|$)"
+)
 REMAINING_RESUME = re.compile(
     r"^\s*(?:(?:请|麻烦|帮我)\s*)?(?:接着|继续)(?:完成|处理|推进|执行|做完|做)?\s*"
     r"(?:未完[\u3400-\u9fff]{0,2}的|(?:剩余|剩下|余下|尚未完成|未完成|未完)的?"
@@ -73,7 +80,7 @@ PRIOR_RESULT_DEFECT = re.compile(
 CONDITIONAL_OR_DEFERRED = re.compile(
     r"如果|假如|假设|倘若|将来|未来|(?:等|待)(?:到)?(?:明天|以后|下次|下周)|延后|稍后|暂缓"
 )
-QUOTED = re.compile(r'「[^」]*」|『[^』]*』|“[^”]*”|"[^"\n]*"|`[^`]*`')
+QUOTED = re.compile(r'「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|"[^"\n]*"|`[^`]*`')
 MARKDOWN_QUOTE = re.compile(
     r"^[ \t]*>[^\n]*|^[ \t]*(?P<fence>```|~~~)[^\n]*(?:\n[\s\S]*?(?:^[ \t]*(?P=fence)[ \t]*$|\Z))?",
     re.MULTILINE,
@@ -86,10 +93,12 @@ HYPOTHETICAL = re.compile(
 )
 NEW_WORK = re.compile(r"新(?:的)?(?:任务|需求|工作|项目)|下一(?:项|个|轮|条)|另(?:一|个)(?:项)?(?:任务|需求)")
 RESOLVED = re.compile(r"(?:已经|现已|已)(?:恢复|通过|解决|跑通|完成|修复|修好|结束)|(?:恢复|通过|跑通)了")
+PAST_BLOCKER = re.compile(r"此前|先前|之前|当时|曾|(?:上|前)(?:一)?(?:次|轮|回|批|段)|历史|失败过|卡过|中断过")
+CURRENT_BLOCKER = re.compile(r"现在|目前|当前|至今|依然|仍|(?:又|再)(?:失败|中断|卡|未通过|没通过)")
 WORK_OBJECT = re.compile(r"联调|测试|检查|回归|验收|交付|构建|提交|回执|部署|流水线")
 WORK_REFERENCE = re.compile(
     r"这(?:次|轮|项|个(?:失败|问题|阻塞))|那(?:项|轮|次)(?:工作|任务|回归|检查|联调|测试|验收)?"
-    r"|(?:原(?:(?:来|先)的?)?|之前的)(?:需求|检查|失败|基线|步骤|任务|联调|测试|验收|回归)"
+    r"|(?:原(?:(?:来|先)的?)?|之前的)(?:需求|检查|失败|基线|步骤|任务|联调|测试|验收|回归|提交|交付|构建|部署|流水线|回执)"
     r"|同(?:一|组)|固定(?:检查|提交|基线)|(?:之前|先前)让你|^\s*(?:接着|继续)(?:开发工作|工作)\s*$"
 )
 HANDOFF_REFERENCE = re.compile(
@@ -111,6 +120,35 @@ HANDOFF_STATUS = re.compile(
 )
 HANDOFF_DEFERRED = re.compile(r"(?:明天|后天|下周|下次|改天|回头|到时候)(?:再|才|以后)|等(?:有空|通知)|以后再")
 HANDOFF_READ_ONLY = re.compile(r"只(?:是|需|要)?(?:记|看|汇报|同步|列出|留档)|仅(?:用于)?(?:记录|同步|归档|查看)")
+TASK_NAME_LEAD = re.compile(
+    r"^(?:\s+|请|麻烦|帮我|帮忙|先|接着|继续|重跑|复跑|修复|恢复|补齐|补上|接回|续跑|接上|把|将"
+    r"|处理|完成|解决|修好|排查|定位|跑完|跑通|做完|跟进"
+    r"|能不能|能否|能|可以|立即|立刻|马上|尽快|今早|今天|今日|现在|当前|此前|刚才|昨日|昨晚|上周"
+    r"|原来的|原先的|原本的|之前的|刚才的|(?:这|那|上|前|本)(?:一)?(?:轮|次|项|批|组|个|件)(?:的)?|同一组|同组|同一)*"
+)
+TASK_NAME = re.compile(r"([\u3400-\u9fffA-Za-z0-9_-]{2,12}?)(联调|回归|验收|测试|构建|部署|校验|检查|核对|复核)")
+NON_SPECIFIC_NAME = re.compile(r"(?:本机|本地|远程|跨仓|多仓|单仓|固定|全量|接口|端到端|集成|例行|接收|同范围)(?:的)?$")
+COMPOUND_NAME = re.compile(r"与|和|及|或|、|/|也叫|又称|简称|下称|[（(，,]\s*即")
+SCOPE_DESCRIPTOR = re.compile(r"(?:模块|服务|接口|子系统)$")
+ANAPHORIC_REFERENCE = re.compile(r"(?:这|那)(?:一)?(?:步|段|块)")
+ANAPHORIC_RESUME = re.compile(
+    r"往(?:下|前)(?:做|走|推|跑)|(?:接着|继续)(?:做|走|推|跑|办|处理|执行|修|补)|续(?:上|做|跑|下去)|(?:做|走|跑|推)下去"
+)
+BARE_REPAIR = re.compile(
+    r"\s*(?:(?:请|麻烦|帮我|帮忙)\s*)?(?:接着|继续|再)\s*"
+    r"(?:检查|验证|排查|复核|处理|修复|复跑|重跑|完成)(?:一下|一次|一遍)?(?:吧|即可)?[。！？!?]?\s*"
+)
+ANAPHORIC_DECLINED = re.compile(r"(?:不用|不必|无需|不要|别|暂不|先不)(?:现在|马上|再|急着)?\s*(?:接着|继续|往下|往前|续)")
+ANAPHORIC_OTHER_WORK = re.compile(r"另外|另一(?:个|项|轮|条)|别的|其[他它]|隔壁|换(?:成|到)|改(?:成|为)")
+ANAPHORIC_STATUS_PREFIX = re.compile(
+    r"^[\s，,]*(?:(?:请问|想确认|麻烦说下|麻烦看下|请告诉我)\s*)?"
+    r"(?:(?:现在|当前|目前|今天|今日|今早|此刻)\s*)?"
+    r"(?:(?:这|那)(?:一)?(?:步|段|块|次|轮|项)|它)?\s*(?:还有?|已经|已|到底|究竟)?\s*$"
+)
+RESULT_TIME_REFERENCE = re.compile(r"(?:(?:上|前)(?:一)?(?:次|回|轮|项|组|批|条|件)|刚才|此前|之前)的")
+RESULT_TIME_QUESTION = re.compile(
+    r"(?:什么时候|何时|多久)[^，,。！？!?；;]{0,24}(?:结果|结论|回执|反馈|答复)[^，,。！？!?；;]{0,6}[？?]\s*$"
+)
 DIRECT_STATUS = re.compile(
     r"^\s*(?:那)?(?:现在|刚才|目前)?\s*(?:是否|还|已经)?\s*(?:跑完|完成|恢复|通过|跑通)"
     r"|^\s*(?:怎么|为什么|为何|为啥)(?:还|仍|至今)?(?:没(?:有|能)?|未)(?:跑完|跑通|完成|恢复|通过|修好|解决)"
@@ -214,12 +252,14 @@ def _progress_segment(model, evidence, eligible, authorize):
     return segment
 
 
-def _current_work_clauses(user, spans):
-    def mask(quote):
-        return " " * len(quote[0])
+def _mask_span(match):
+    return " " * len(match[0])
 
-    unquoted = QUOTED.sub(mask, MARKDOWN_QUOTE.sub(mask, user))
+
+def _current_work_clauses(user, spans):
+    unquoted = QUOTED.sub(_mask_span, MARKDOWN_QUOTE.sub(_mask_span, user))
     clauses = []
+    completed = {}
     example = False
     for offset, original in spans:
         clause = unquoted[offset:offset + len(original)]
@@ -246,16 +286,61 @@ def _current_work_clauses(user, spans):
             questioned = any(status.start() < resolved.end() and resolved.start() < status.end()
                              for status in STATUS_QUESTION.finditer(clause))
             if not questioned:
+                completed[len(clauses)] = clause[:resolved.end()]
                 offset += resolved.end()
                 clause = clause[resolved.end():]
         offset += len(clause) - len(clause.lstrip())
         clauses.append((offset, clause.strip()))
-    return clauses
+    return clauses, completed
 
 
 def _work_link(failure, action):
     return bool(WORK_REFERENCE.search(action) or DIRECT_STATUS.match(action)
                 or set(WORK_OBJECT.findall(failure)) & set(WORK_OBJECT.findall(action)))
+
+
+def _named_task(text):
+    if COMPOUND_NAME.search(text):
+        return None
+    match = TASK_NAME.match(TASK_NAME_LEAD.sub("", text, count=1))
+    if not match or NON_SPECIFIC_NAME.fullmatch(match[1]) or USER_BLOCKER.search(match[1]):
+        return None
+    name = SCOPE_DESCRIPTOR.sub("", match[1])
+    return (name.casefold(), match[2]) if len(name) >= 2 else None
+
+
+def _different_named_work(failure, action):
+    fact = _named_task(failure)
+    if not fact:
+        return False
+    if action == failure:
+        blocker = _reports_halt(failure)
+        if not blocker:
+            return False
+        action = action[blocker.end():].removeprefix("了")
+    request = _named_task(action)
+    if not request or fact[1] != request[1]:
+        return False
+    return fact[0] not in request[0] and request[0] not in fact[0]
+
+
+def _matches_named_work(failures, action):
+    return not failures or any(not _different_named_work(failure, action) for failure in failures)
+
+
+def _reported_work(part):
+    asserted = DECLINED_REOPEN.sub(_mask_span, part)
+    return NEGATED_BLOCKER.sub(_mask_span, asserted)
+
+
+def _reports_halt(part):
+    reported = _reported_work(part)
+    return USER_BLOCKER.search(reported) or HANDOFF_HALT.search(reported)
+
+
+def _only_past_blockers(failures):
+    return bool(failures) and all(PAST_BLOCKER.search(part) and not HANDOFF_OBJECT.search(part)
+                                  and not CURRENT_BLOCKER.search(part) for part in failures)
 
 
 def _explicit_followup(part):
@@ -267,7 +352,7 @@ def _explicit_followup(part):
     return bool(repair and PRIOR_RESULT_DEFECT.search(part, repair.end()))
 
 
-def _paired_work(clauses):
+def _paired_work(clauses, completed):
     blocks = [re.split(r"[,，]", line) for line in clauses]
     actions = [[part for part in row if not DECLINED_ACTION.search(part)
                 and (STATUS_QUESTION.search(part) or REPAIR_REQUEST.search(part))] for row in blocks]
@@ -276,32 +361,49 @@ def _paired_work(clauses):
         if not CONDITIONAL_OR_DEFERRED.search(clause) and any(_explicit_followup(part) for part in blocks[index]):
             eligible.append(index + 1)
             continue
-        failure = [part for part in blocks[index] if USER_BLOCKER.search(NEGATED_BLOCKER.sub(" ", part))]
+        failure = [part for part in blocks[index] if USER_BLOCKER.search(_reported_work(part))]
         if not failure:
             continue
-        here = any(item in failure or _work_link(clause, item) for item in actions[index])
+        previous_completion = completed.get(index) or completed.get(index - 1)
+        past_only = previous_completion and _only_past_blockers(failure)
+
+        def same_work(item):
+            if past_only and _different_named_work(previous_completion, item):
+                return False
+            return any(not _different_named_work(part, item) and (item == part or _work_link(part, item))
+                       for part in failure)
+
+        here = any(same_work(item) for item in actions[index])
         following = index + 1
         after = following < len(clauses) and any(
-            FOLLOWUP_QUESTION.match(item) and _work_link(clause, item) for item in actions[following])
+            FOLLOWUP_QUESTION.match(item) and same_work(item) for item in actions[following])
         before = index > 0 and any(STATUS_QUESTION.search(item) and FOLLOWUP_QUESTION.match(item)
-                                   and _work_link(clause, item) for item in actions[index - 1])
+                                   and same_work(item) for item in actions[index - 1])
         if here or after or before:
             eligible.append(index + 1)
     return eligible
 
 
-def _handoff_followups(clauses):
+def _handoff_followups(clauses, completed):
     """Offer evidence for an explicitly referred-to existing task to Qwen."""
     eligible = []
     for index, clause in enumerate(clauses):
         if CONDITIONAL_OR_DEFERRED.search(clause) or HANDOFF_DEFERRED.search(clause) or NEGATED_BLOCKER.search(clause):
             continue
         prior = clauses[index - 1] if index else ""
-        actual_prior_halt = USER_BLOCKER.search(NEGATED_BLOCKER.sub(" ", prior)) or HANDOFF_HALT.search(prior)
+        actual_prior_halt = _reports_halt(prior)
         if not actual_prior_halt and NEGATED_BLOCKER.search(prior):
             continue
-        for part in re.split(r"[,，]", clause):
+        parts = re.split(r"[,，]", clause)
+        failures = [part for part in [*re.split(r"[,，]", prior), *parts] if _reports_halt(part)]
+        previous_completion = completed.get(index) or completed.get(index - 1)
+        past_only = previous_completion and _only_past_blockers(failures)
+        for part in parts:
             if DECLINED_ACTION.search(part) or NEGATED_BLOCKER.search(part) or HANDOFF_READ_ONLY.search(part):
+                continue
+            if not _matches_named_work(failures, part):
+                continue
+            if past_only and _different_named_work(previous_completion, part):
                 continue
             scoped = HANDOFF_OBJECT.search(part)
             request = HANDOFF_ACTION.search(part)
@@ -314,6 +416,56 @@ def _handoff_followups(clauses):
                 eligible.append(index + 1)
                 break
     return sorted(set(eligible))
+
+
+def _implicit_status(action, original):
+    status = STATUS_QUESTION.search(action)
+    if not status or not ANAPHORIC_STATUS_PREFIX.fullmatch(action[:status.start()]):
+        return False
+    return not any(ANAPHORIC_STATUS_PREFIX.fullmatch(original[quote.end():question.start()])
+                   for quote in QUOTED.finditer(original)
+                   for question in STATUS_QUESTION.finditer(original, quote.end()))
+
+
+def _anaphoric_followups(clauses, completed, spans):
+    """Offer a bounded continuation whose subject is supplied by an adjacent blocker."""
+    parts = [re.split(r"[,，]", clause) for clause in clauses]
+    asserted = [[_reported_work(phrase) for phrase in row] for row in parts]
+    anchors = [(index, position) for index, row in enumerate(asserted) for position, phrase in enumerate(row)
+               if HANDOFF_OBJECT.search(phrase) and USER_BLOCKER.search(phrase)
+               and not CONDITIONAL_OR_DEFERRED.search(phrase) and not DECLINED_ACTION.search(phrase)]
+    if len(anchors) != 1:
+        return []
+
+    index, position = anchors[0]
+
+    def request(action, original, *, same_sentence=False):
+        leading = " \t，,"
+        if action.strip() and any(original[quote.end():].lstrip(leading).startswith(action.lstrip(leading))
+                                  for quote in QUOTED.finditer(original)):
+            return False
+        if any(pattern.search(action) for pattern in (DECLINED_ACTION, ANAPHORIC_DECLINED, CONDITIONAL_OR_DEFERRED,
+                                                        HANDOFF_DEFERRED, HANDOFF_READ_ONLY, NEGATED_BLOCKER,
+                                                        ANAPHORIC_OTHER_WORK)):
+            return False
+        if same_sentence and (question := RESULT_TIME_QUESTION.search(action)):
+            if not HANDOFF_OBJECT.search(action[:question.start()]) and RESULT_TIME_REFERENCE.search(question[0]):
+                return True
+        if BARE_REPAIR.fullmatch(action):
+            return True
+        if HANDOFF_OBJECT.search(action):
+            return False
+        referred = HANDOFF_REFERENCE.search(action) or ANAPHORIC_REFERENCE.search(action)
+        return bool(_implicit_status(action, original)
+                    or FOLLOWUP_QUESTION.match(action) and REPAIR_REQUEST.search(action)
+                    or referred and ANAPHORIC_RESUME.search(action))
+
+    if request("，".join(parts[index][position + 1:]), spans[index][1], same_sentence=True):
+        return [index + 1]
+    following = index + 1
+    if following < len(clauses) and following not in completed and request(clauses[following], spans[following][1]):
+        return [index + 1, following + 1]
+    return []
 
 
 def _suggest(model, excerpts, blocked, authorize, *, progress_allowed=True):
@@ -346,9 +498,10 @@ def _suggest(model, excerpts, blocked, authorize, *, progress_allowed=True):
             or not 0 <= segment <= len(spans) or (category == "neutral") != (segment == 0)):
         raise ValueError("ungrounded semantic response")
     progress_check = None
-    retained = _current_work_clauses(excerpts["user"], spans)
+    retained, completed = _current_work_clauses(excerpts["user"], spans)
     clauses = [clause for _, clause in retained]
-    eligible = (_paired_work(clauses) or _handoff_followups(clauses)) if blocked and progress_allowed else []
+    eligible = (_paired_work(clauses, completed) or _handoff_followups(clauses, completed)
+                or _anaphoric_followups(clauses, completed, spans)) if blocked and progress_allowed else []
     if eligible and category in {"progress", "neutral", "context"}:
         intent_evidence = {**evidence, "user_segments": [
             {"number": index, "text": line} for index, line in enumerate(clauses, 1) if line.strip()]}

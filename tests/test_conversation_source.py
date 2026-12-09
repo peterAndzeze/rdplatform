@@ -276,6 +276,37 @@ class ConversationSourceTests(unittest.TestCase):
                 self.assertEqual(result["category"], expected)
                 self.assertEqual(chat.call_count, calls)
 
+    def test_explicitly_different_names_do_not_pair_as_the_same_work(self):
+        rows = (
+            ("库存联调失败了。请继续这轮支付联调。", False),
+            ("库存联调未通过，请继续修复支付联调。", False),
+            ("库存联调失败了，麻烦立刻复跑支付联调。", False),
+            ("退款回归中断了，请接着复跑登录回归。", False),
+            ("退款回归中断了请复跑登录回归。", False),
+            ("库存联调没有中断但失败了请重跑支付联调。", False),
+            ("库存校验昨晚搁在最后一步。麻烦把前一轮支付校验补齐。", False),
+            ("这轮储值测试失败了。那轮会员测试有结果了吗？", False),
+            ("仓库回归没通过。今早请接着把那轮仓库回归跑完。", True),
+            ("库存联调未通过。请继续这轮联调。", True),
+            ("库存联调失败。请立即重跑原联调。", True),
+            ("库存联调没有中断但失败了请重跑库存联调。", True),
+            ("门店库存联调失败。请继续这轮库存联调。", True),
+            ("支付模块联调失败。请继续这轮支付接口联调。", True),
+            ("仓储联调（即库存联调）失败。请继续这轮库存联调。", True),
+            ("库存联调未通过，支付联调也失败了，请继续修复支付联调。", True),
+            ("库存校验昨晚搁在最后一步。麻烦把前一轮库存校验补齐。", True),
+        )
+        for user, expected in rows:
+            with self.subTest(user=user), patch("rdplatform.model_transport.chat", side_effect=[
+                self.model_result({"category": "progress", "segment": 1}), self.model_result({"segment": 1}),
+            ]) as chat:
+                result = conversation_semantics._suggest(
+                    {"provider": "local", "model": "Qwen"}, {"user": user, "assistant": "已登记检查状态。"},
+                    True, nullcontext,
+                )
+                self.assertEqual(result["category"], "progress" if expected else "neutral")
+                self.assertEqual(chat.call_count, 2 if expected else 1)
+
     def test_confirmed_citation_starts_after_excluded_example_in_same_sentence(self):
         user = "例如：演练失败，实际情况：本轮联调没有通过，请修复原联调。"
         actual = user.index("实际情况")
