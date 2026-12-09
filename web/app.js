@@ -6,7 +6,8 @@ import {caseRequirement, requirementImpact} from "./case-requirement.js";
 import {knowledgeEvolutionCard, knowledgeEvolutionDialog, knowledgeEvolutionIndex, knowledgeReferences} from "./knowledge-evolution.js";
 import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowledge.js";
 import {maintenanceCard, handleMaintenanceDialog, showMaintenanceToken} from "./maintenance.js";
-import {frozenRequirementDesign, projectDeliverySetup, requirementDesignDependencies, requirementDesignMessages,
+import {frozenRequirementDesign, githubIssueActions, githubIssueDialog, githubIssueEvidence, githubIssuesBoard,
+  projectDeliverySetup, requirementDesignDependencies, requirementDesignMessages,
   requirementDesignPanel} from "./requirement-design.js";
 import {accessDialog, approvedTestRelease, grantPayload, managedBaselineActions, managedBaselineCard, managedBaselineDialog,
   managedBaselineFollowers, projectAccessCard,
@@ -315,12 +316,13 @@ function requirements() {
   const [, requested, version, ...route] = pathParts();
   const req = requirement();
   const actions = link("业务项目", "projects") +
+    (data.github_issues?.can_manage && data.github_issues.sources.length ? link("GitHub Issues", "projects/github-issues") : "") +
     btn("新建需求", "ui:create", {}, "primary", canEdit() && !!Object.keys(data.projects).length);
   if (requested && !Object.hasOwn(data.requirements, requested)) {
     return heading("需求中心", "需求不存在或超出当前范围", actions) + empty("可从需求中心选择当前空间的其他需求。");
   }
-  if (!req) return heading("需求中心", entry("requirements")[2], actions) + card("需求列表",
-    empty("接入业务项目后，可以上传 Markdown、TXT、Word 或粘贴原文。"));
+  if (!req) return heading("需求中心", entry("requirements")[2], actions) + `<div class="stack">${card("需求列表",
+    empty("接入业务项目后，可以上传 Markdown、TXT、Word 或粘贴原文。"))}${githubIssuesBoard(data, caseUI())}</div>`;
   if (version && !req.revisions.some((item) => item.number === Number(version))) {
     return heading(req.title, "需求版本不可用", link("返回需求概览", "requirements/" + encodeURIComponent(req.id))) +
       empty("此版本未录入当前工作空间。");
@@ -369,6 +371,7 @@ function requirements() {
         ${isCase && rev.number === 2 ? link("对比 v1 和 v2", anchor + "/versions") +
           link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${confirm}${design}${start}</div>${setupMessage}`,
         badge(rev.status), req.active ? `当前已确认版本 v${req.active}` : "等待产品确认")}
+      ${githubIssueEvidence(data, req.id, caseUI(), rev.number)}
       <div class="requirement-summary"><div>${isCase ? caseRequirement(data, req, rev, run, route, casePreview, caseControls) : generic}</div>${list}</div>
     </div>`;
 }
@@ -389,10 +392,12 @@ function projects() {
     esc(repo), esc(branch), commit ? shortVersion(commit) : "待同步",
     btn(commit ? "同步远程分支" : "首次同步", "sync_git_repository", {repo}, "small"),
   ]);
+  const issues = githubIssuesBoard(data, caseUI());
   return heading("业务项目", "管理仓库基线、模板与历史数据缺口。", link("返回需求中心", "requirements") +
     btn("从模板创建", "ui:project", {mode: "new"}, "primary", canEdit()) +
     btn("接入已有业务", "ui:project", {mode: "existing"}, "", canEdit())) +
     (remoteRows.length ? card("远程 Git 仓库", table(["仓库", "分支", "当前同步提交", "操作"], remoteRows)) : "") +
+    (issues ? `<div id="projects/github-issues" tabindex="-1">${issues}</div>` : "") +
     card("业务基线", rows.length ? table(["项目", "接入方式", "仓库", "分支", "基线", "证据缺口"], rows)
       : empty("当前工作空间还没有业务项目。"));
 }
@@ -1132,6 +1137,7 @@ function trackedDetails(run) {
     `<div class="stack">
       ${card(`${run.id} · 需求 v${run.version}`, table(["仓库", "开发基线", "关联提交", "状态", "操作"], rows), badge(run.status),
         `${source} · 测试在固定提交的独立快照上执行`)}
+      ${githubIssueEvidence(data, req.id, caseUI(), run.version)}
       ${readTest ? frozenRequirementDesign(run, {esc, card, table, time}) : ""}
       ${deliveryTraceCard(run)}
       ${deliveryFrictionCard(run)}
@@ -1912,9 +1918,9 @@ function render({followCapabilityLink = false} = {}) {
   const activeElement = document.activeElement;
   const restoreProjectFocus = activeElement?.id === "workbench-project";
   const workbenchFilter = activeElement?.dataset.workbenchFilter;
-  const detailRows = "[data-improvement-child], [data-template-change], [data-precheck-evaluation], [data-precheck-skill]";
+  const detailRows = "[data-improvement-child], [data-template-change], [data-precheck-evaluation], [data-precheck-skill], [data-issue-diff]";
   const detailId = element => element.dataset.improvementChild ?? element.dataset.templateChange ??
-    element.dataset.precheckEvaluation ?? element.dataset.precheckSkill;
+    element.dataset.precheckEvaluation ?? element.dataset.precheckSkill ?? element.dataset.issueDiff;
   const expanded = new Set([...app.querySelectorAll(detailRows)].filter(element => element.open).map(detailId));
   const page = currentPage();
   const view = {home: dashboard, requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings}[page];
@@ -1938,7 +1944,7 @@ function render({followCapabilityLink = false} = {}) {
   const focusedWorkItemControl = restoreProjectFocus ? document.getElementById("workbench-project") :
     workbenchFilter ? app.querySelector(`[data-workbench-filter="${CSS.escape(workbenchFilter)}"]`) : null;
   focusedWorkItemControl?.focus({preventScroll: true});
-  if (followCapabilityLink && page === "capability") {
+  if (followCapabilityLink && (page === "capability" || location.hash === "#projects/github-issues")) {
     const target = document.getElementById(location.hash.slice(1));
     target?.focus({preventScroll: true});
     target?.scrollIntoView({block: "nearest"});
@@ -2110,7 +2116,9 @@ let requirementIntake = null;
 
 function editRequirementIntake(draft = {}) {
   dialog("新建需求", "preview_requirement_intake",
-    `<label>需求标题<input name="title" value="${esc(draft.title)}" required maxlength="150"></label>
+    `${btn("从 GitHub Issue 导入", "ui:open_github_issues", {}, "small",
+      data.github_issues?.can_manage && data.github_issues.sources.length > 0)}
+    <label>需求标题<input name="title" value="${esc(draft.title)}" required maxlength="150"></label>
     <label>业务项目<select name="project" required>${Object.values(data.projects).map(({id, name}) =>
       `<option value="${esc(id)}"${id === draft.project ? " selected" : ""}>${esc(name)}</option>`).join("")}</select></label>
     <label>需求文档<input type="file" name="document" accept=".md,.txt,.docx"></label>
@@ -2207,6 +2215,13 @@ async function action(name, payload, button) {
       selectedVersion = result.version;
       location.hash = `requirements/${encodeURIComponent(result.requirement)}/${encodeURIComponent(result.version)}/overview`;
     }
+    if (name === "import_github_issue") {
+      const issue = data.github_issues?.subscriptions.find(row => row.source === payload.source && row.issue === payload.issue);
+      if (issue?.requirement && Object.hasOwn(data.requirements, issue.requirement)) {
+        const version = issue.requirement_version ? `/${encodeURIComponent(issue.requirement_version)}` : "";
+        location.hash = `requirements/${encodeURIComponent(issue.requirement)}${version}`;
+      }
+    }
     if (name === "replay_release_skill") location.hash = "capability/" + encodeURIComponent(result.project);
     if (["approve_precheck_skill", "rollback_precheck_skill"].includes(name)) {
       location.hash = "capability/" + encodeURIComponent(payload.project);
@@ -2224,6 +2239,8 @@ async function action(name, payload, button) {
       review_native_recovery: "岗位中断复核已保存", record_native_recovery_followup: "后续独立交付回执已登记",
       set_pr_review_automation: "本机研判策略已保存", retry_pr_review_automation: "评论已重新排队",
       set_github_subscription: payload.enabled ? "GitHub 订阅已启用" : "GitHub 订阅已停止",
+      subscribe_github_issue: "GitHub Issue 订阅已启用", unsubscribe_github_issue: "GitHub Issue 订阅已停止",
+      import_github_issue: "GitHub Issue 已导入需求草稿",
       set_conversation_source: "会话来源授权已保存",
       set_conversation_semantic_policy: "本机语义研判授权已保存",
       propose_delivery_knowledge: "知识候选已保存", evaluate_delivery_knowledge: "独立校验已完成",
@@ -2282,12 +2299,12 @@ async function action(name, payload, button) {
       "set_conversation_semantic_policy", "record_conversation_outcome", "review_template_followup",
       "review_native_recovery", "record_native_recovery_followup",
       "retry_pr_review_automation"].includes(name)
-      || Object.hasOwn(managedBaselineActions, name)
+      || Object.hasOwn(managedBaselineActions, name) || githubIssueActions.has(name)
       || name.endsWith("_delivery_knowledge") || name.endsWith("_delivery_improvement") || name.endsWith("_template_improvement")
       || (name === "start_workflow" && (payload.template_version != null || payload.development_model != null));
     if ([403, 404].includes(error.status) || refreshOnConflict && error.status === 409) {
       try {
-        if (Object.hasOwn(managedBaselineActions, name)) document.getElementById("dialog")?.close();
+        if (Object.hasOwn(managedBaselineActions, name) || githubIssueActions.has(name)) document.getElementById("dialog")?.close();
         data = await api("/api/workspace");
         if (currentPage() === "knowledge") await loadKnowledge();
         else render();
@@ -2309,6 +2326,12 @@ app.addEventListener("click", async (event) => {
   const payload = JSON.parse(target.dataset.payload || "{}");
   if (!name.startsWith("ui:")) return action(name, payload, target);
   const requestedAction = name.slice(3);
+  if (name === "ui:open_github_issues") {
+    document.getElementById("dialog")?.close();
+    location.hash = "projects/github-issues";
+    return;
+  }
+  if (githubIssueActions.has(requestedAction)) return githubIssueDialog(name, payload, data, {...caseUI(), dialog});
   if (Object.hasOwn(managedBaselineActions, requestedAction)) {
     return managedBaselineDialog(requestedAction, payload, data.runs[payload.run], data.actor, {...caseUI(), dialog});
   }
@@ -2535,6 +2558,7 @@ app.addEventListener("submit", async (event) => {
       note: fields.get("note")}, form.querySelector("button[type=submit]"));
   }
   const payload = {...stored, ...Object.fromEntries(fields)};
+  if (form.dataset.verb === "subscribe_github_issue") payload.issue = Number(payload.issue);
   if (form.dataset.verb === "review_template_followup" && payload.resolution === "dismiss") delete payload.recovery;
   if (form.dataset.verb === "record_native_recovery_followup") {
     const option = form.elements.trace?.selectedOptions[0];
@@ -2648,6 +2672,8 @@ function visibleWorkflowRuns(workspace) {
       projectTemplate(templateProject, workspace)];
   }
   const page = currentPage();
+  const issues = workspace.github_issues;
+  if (page === "projects" || page === "requirements") return issues?.sources.length || issues?.subscriptions.length ? [issues] : [];
   if (!["delivery", "release", "home"].includes(page)) return [];
   if (page === "home") {
     const {mode, clients} = workspace.native_dispatch ?? {};
@@ -2660,7 +2686,8 @@ function visibleWorkflowRuns(workspace) {
   if (!run) return [];
   return run.kind === "tracked"
     ? [run, run.commit_group ? testEnvironment(workspace, run) : null, preproductionEnvironment(workspace, run),
-        precheckEventLinks(workspace, run), managedBaselineFollowers(run, workspace.runs).map(item => item.key)]
+        precheckEventLinks(workspace, run), managedBaselineFollowers(run, workspace.runs).map(item => item.key),
+        issues?.subscriptions.filter(row => row.requirement === run.requirement)]
     : [run];
 }
 

@@ -374,6 +374,8 @@ def _run(args):
         review_worker.start()
         github_worker = threading.Thread(target=platform.github_subscriptions.serve, args=(stopped,), daemon=True)
         github_worker.start()
+        issue_worker = threading.Thread(target=platform.issue_workflow.serve, args=(stopped,), daemon=True)
+        issue_worker.start()
         print(f"Local: http://127.0.0.1:{server.server_port}/", flush=True)
         try:
             server.serve_forever()
@@ -390,6 +392,7 @@ def _run(args):
             precheck_worker.join(timeout=1)
             review_worker.join(timeout=1)
             github_worker.join(timeout=1)
+            issue_worker.join(timeout=1)
 
 
 if __name__ == "__main__":

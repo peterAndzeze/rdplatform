@@ -20,7 +20,7 @@ from .git_workspace import GitWorkspace, segment
 from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
-from . import github_subscriptions, native_recovery, recovery_improvements, requirement_design, requirement_intake
+from . import github_subscriptions, issue_workflow, native_recovery, recovery_improvements, requirement_design, requirement_intake
 from . import workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
@@ -50,7 +50,7 @@ OWNER = {
     precheck_exploration.REQUEST, precheck_exploration.PREVIEW, requirement_design.APPROVE,
 } | model_approvals.OWNER_ACTIONS | delivery_knowledge.OWNER_ACTIONS | template_improvements.OWNER_ACTIONS | {
     pr_review_automation.SET_POLICY, conversation_events.SET_POLICY, conversation_events.SET_SEMANTIC_POLICY,
-    github_subscriptions.SET}
+    github_subscriptions.SET} | issue_workflow.ACTIONS
 DELIVERY = {
     "start_delivery", "observe_receipt", "run_model", "handoff", "validate", "deploy", "retry_release",
     "preview_case", "preview_case_context",
@@ -220,6 +220,7 @@ class Platform:
         self.precheck_exploration = precheck_exploration.Worker(self)
         self.pr_review_automation = pr_review_automation.Worker(self)
         self.github_subscriptions = github_subscriptions.GithubSubscriptions(self.store, self.tracked)
+        self.issue_workflow = issue_workflow.IssueWorkflow(self)
 
     def view(self, actor):
         with self.store.transaction(write=False) as db:
@@ -398,6 +399,7 @@ class Platform:
         workspace["template_runtime_sha256"] = {key: snapshot["sha256"] for key, snapshot in runtime_templates.items()}
         workspace["pr_review_policies"] = {key: pr_review_automation.public_policy(state, key) for key in projects
                 if access.allowed(state, actor, key, repos=access.project_repositories(state["projects"][key]), environment="test")}
+        workspace["github_issues"] = self.issue_workflow.view(db, state, actor)
         if actor.role == "owner":
             workspace["conversation_sources"] = {key: rules for key in projects if (
                 rules := conversation_events.policies(state, key, self.conversation_sources))}
@@ -568,6 +570,8 @@ class Platform:
                 elif action == github_subscriptions.SET:
                     run = self.tracked.find(state, payload.get("run"), current=False)
                     result = self.github_subscriptions.set(db, state, run, actor, payload)
+                elif action in issue_workflow.ACTIONS:
+                    result = self.issue_workflow.apply(db, state, actor, action, payload)
                 elif action == pr_review_automation.RETRY:
                     run = self.tracked.find(state, payload.get("run"))
                     result = pr_review_automation.retry(state, run, payload)

@@ -36,6 +36,131 @@ export function projectDeliverySetup(project, trackedRepositories = [], reposito
     : `请负责人核对 ${names} 的 Git 绑定和分支同步状态后再启动真实交付。`};
 }
 
+export const githubIssueActions = new Set(["subscribe_github_issue", "unsubscribe_github_issue", "import_github_issue"]);
+
+const githubIssueStatuses = {
+  waiting: "等待首次读取", available: "待核对导入", imported: "已导入", update_pending: "远端更新待核对",
+  stopped: "已停止订阅", retrying: "读取失败，等待重试",
+};
+
+function issueSources(data, project) {
+  return (data.github_issues?.sources ?? []).filter((source) => Object.hasOwn(data.projects, source.project) &&
+    (!project || source.project === project));
+}
+
+function issueSubscriptions(data, project) {
+  return (data.github_issues?.subscriptions ?? []).filter((row) => Object.hasOwn(data.projects, row.project) &&
+    (!project || row.project === project));
+}
+
+function issueSource(row, data) {
+  return issueSources(data, row.project).find(source => source.alias === row.source);
+}
+
+function issueLinkUrl(row, source, comment = false) {
+  const value = comment ? row.writeback?.url : row.url;
+  if (!source || typeof value !== "string") return "";
+  try {
+    const url = new URL(value);
+    if (url.origin !== "https://github.com" || url.username || url.password || url.search ||
+      url.pathname.toLowerCase() !== `/${source.repository}/issues/${row.issue}`.toLowerCase()) return "";
+    if (comment ? !/^#issuecomment-[1-9]\d*$/.test(url.hash) : url.hash) return "";
+    return url.href;
+  } catch {
+    return "";
+  }
+}
+
+function issueDetails(row, data, {esc, time}) {
+  const source = issueSource(row, data);
+  const issue = issueLinkUrl(row, source);
+  const comment = issueLinkUrl(row, source, true);
+  const stage = {confirmed: "需求确认", deployed: "测试部署"}[row.writeback?.stage];
+  const written = row.writeback?.status === "posted";
+  return `<div class="actions"><span class="mono">${esc(source?.repository ?? row.source)} #${esc(row.issue)}</span>
+    ${issue ? `<a href="${esc(issue)}" target="_blank" rel="noopener noreferrer">查看 GitHub Issue</a>` : ""}</div>
+    ${row.revision ? `<p class="micro">当前 Issue 版本 <code class="mono">${esc(row.revision)}</code></p>` : ""}
+    ${row.imported_revision ? `<p class="micro">已导入 Issue 版本 <code class="mono">${esc(row.imported_revision)}</code></p>` : ""}
+    ${stage ? `<div class="actions"><p class="micro"><span>${stage}${written ? "已回写" : "待回写"}</span>
+      ${written && row.writeback.id ? ` · 回写 #${esc(row.writeback.id)}` : ""}
+      ${row.writeback.at ? ` · ${esc(time(row.writeback.at))}` : ""}</p>
+      ${written && comment ? `<a href="${esc(comment)}" target="_blank" rel="noopener noreferrer">查看 GitHub 回写</a>` : ""}</div>` : ""}`;
+}
+
+function issueImportable(row) {
+  return row.enabled === true && row.can_import === true && row.status === "available" && !row.requirement &&
+    !!row.revision && typeof row.snapshot?.body === "string";
+}
+
+export function githubIssuesBoard(data, ui, project) {
+  const {esc, time, card, btn, badge, empty, link, pre} = ui;
+  const sources = issueSources(data, project);
+  const rows = issueSubscriptions(data, project);
+  const canManage = data.github_issues?.can_manage === true;
+  if (!rows.length && (!canManage || !sources.length)) return "";
+  const controls = btn("订阅 GitHub Issue", "ui:subscribe_github_issue", project ? {project} : {}, "primary small",
+    canManage && sources.length > 0);
+  return card("GitHub Issues", rows.map(row => {
+    const payload = {source: row.source, issue: row.issue};
+    const scopedSource = sources.some(source => source.alias === row.source && source.project === row.project);
+    const req = data.requirements[row.requirement];
+    const status = row.status === "waiting" && row.revision ? "等待重新读取" : githubIssueStatuses[row.status];
+    const importedRoute = row.requirement_version ? `/${encodeURIComponent(row.requirement_version)}` : "";
+    const requirement = req?.project === row.project ? `<span class="micro">${req.active
+      ? `需求已确认 v${esc(req.active)}` : "需求待确认"}</span>${link("查看已导入的需求", `requirements/${encodeURIComponent(req.id)}${importedRoute}`, "small")}` : "";
+    const comparison = canManage && row.status === "update_pending" && row.imported_snapshot && row.snapshot
+      ? `<details class="details" data-issue-diff="${esc(`${row.source}#${row.issue}`)}"><summary>核对 Issue 版本差异</summary>
+        <h4>已导入 · ${esc(row.imported_snapshot.title)}</h4>${pre(row.imported_snapshot.body)}
+        <h4>远端当前 · ${esc(row.snapshot.title)}</h4>${pre(row.snapshot.body)}</details>` : "";
+    return `<div class="rail-item" data-github-issue="${esc(`${row.source}#${row.issue}`)}">
+      <div class="actions"><h3>${esc(row.title || `Issue #${row.issue}`)}</h3>${badge(status)}</div>
+      ${issueDetails(row, data, ui)}
+      ${row.last_checked ? `<p class="micro">上次读取 · ${esc(time(row.last_checked))}</p>` : ""}
+      ${row.status === "retrying" && Number.isFinite(row.next_poll) ? `<p class="micro">下次重试 · ${esc(time(row.next_poll * 1000))}</p>` : ""}
+      ${row.error ? `<p class="body-text">${esc(row.error)}</p>` : ""}${comparison}
+      <div class="actions">${requirement}
+        ${btn("核对并导入", "ui:import_github_issue", {...payload, revision: row.revision}, "primary small",
+          canManage && scopedSource && issueImportable(row))}
+        ${btn(row.enabled ? "停止订阅" : "恢复订阅", row.enabled ? "ui:unsubscribe_github_issue" : "subscribe_github_issue",
+          payload, "small", canManage && scopedSource)}</div></div>`;
+  }).join("") || empty("选择已配置的仓库和 Issue 编号，订阅读取最新内容。"), controls);
+}
+
+export function githubIssueEvidence(data, requirement, ui, version) {
+  const req = data.requirements[requirement];
+  if (!req) return "";
+  const rows = issueSubscriptions(data, req.project).filter(row => row.requirement === requirement);
+  return rows.length ? ui.card("GitHub Issue 来源", rows.map(row => `<div class="rail-item">
+    ${row.requirement_version && row.requirement_version !== version
+      ? `<p class="micro">此 Issue 的回写记录对应导入的需求 v${ui.esc(row.requirement_version)}。</p>` : ""}
+    ${ui.badge(githubIssueStatuses[row.status])}${issueDetails(row, data, ui)}</div>`).join("")) : "";
+}
+
+export function githubIssueDialog(name, payload, data, ui) {
+  if (data.github_issues?.can_manage !== true || !name.startsWith("ui:")) return;
+  const action = name.slice(3);
+  const {dialog, esc, pre} = ui;
+  if (action === "subscribe_github_issue") {
+    const sources = issueSources(data, payload.project);
+    if (!sources.length) return;
+    return dialog("订阅 GitHub Issue", action, `<label>Issue 来源<select name="source" required>
+      ${sources.map(({alias, project, repository}) => `<option value="${esc(alias)}">${esc(repository)} · ${esc(data.projects[project].name)}</option>`).join("")}
+      </select></label><label>Issue 编号<input name="issue" inputmode="numeric" pattern="[1-9][0-9]*" maxlength="10" required></label>`,
+      {}, "开始订阅");
+  }
+  const row = issueSubscriptions(data).find(item => item.source === payload.source && item.issue === payload.issue);
+  if (!row || !issueSource(row, data)) return;
+  const target = {source: row.source, issue: row.issue};
+  if (action === "unsubscribe_github_issue" && row.enabled) {
+    return dialog("停止订阅", action, `<p>停止读取 Issue #${esc(row.issue)}，保留已导入的需求与回写记录。</p>`, target, "确认停止");
+  }
+  if (action === "import_github_issue" && issueImportable(row) && row.revision === payload.revision) {
+    return dialog("核对 GitHub Issue", action,
+      `<h3>${esc(row.snapshot.title)}</h3>${issueDetails(row, data, ui)}${pre(row.snapshot.body)}`,
+      {...target, revision: row.revision}, "导入为需求草稿");
+  }
+}
+
 function designTasks(tasks, {esc, table}) {
   return table(["仓库", "固定基线", "上游依赖", "关联条目"], tasks.map(({repo, baseline, requires, items}) => [
     esc(repo), baseline ? `<code class="mono">${esc(baseline)}</code>` : "—",
