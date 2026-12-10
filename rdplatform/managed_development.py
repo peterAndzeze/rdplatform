@@ -1,10 +1,13 @@
 """Bind managed repositories for the duration of an existing development operation."""
 
+import json
 import re
 from contextlib import nullcontext
-from copy import copy
+from copy import copy, deepcopy
 
+from . import development, model_handoff_context, model_transport, quality_scan
 from .development import Development
+from .domain import PlatformError
 from .models import is_local
 
 
@@ -35,6 +38,45 @@ def _legacy_repository_headings(source, aliases):
     return "".join(lines)
 
 
+def propose_quality(model, requirement, base, files, *, authorize=None):
+    if not is_local(model) or model.get("runtime") != "managed-qwen":
+        raise PlatformError("质量门禁回执仅用于已授权的本机 Qwen 重试", 403)
+    scoped = development._local_requirement(requirement)
+    anchors = {part for part in re.findall(r"\x60([^\x60\n]+)\x60", scoped["source"]) if 10 <= len(part) <= 240}
+    exact = {path: sorted(anchor for anchor in anchors if source.count(anchor) == 1)
+             for path, source in files.items()}
+    schema = deepcopy(development.SCHEMA)
+    edits = schema["properties"]["edits"]["items"]["properties"]
+    edits["path"]["enum"] = list(files)
+    if len(files) == 1 and (single := next(iter(exact.values()))):
+        edits["old"]["enum"] = single
+    if dependencies := scoped.get("checked_dependencies"):
+        scoped = {**scoped, "checked_dependencies": {
+            repo: {**row, "files": {path: development._local_source_excerpt(source, anchors)
+                                  for path, source in row["files"].items()}}
+            for repo, row in dependencies.items()}}
+    if any(item["rule"] == "unreviewed-delivery-placeholder"
+           for item in scoped["quality_gate_feedback"]["findings"]):
+        sentences = re.split(r"(?<=[。！？])|(?<=[.!?])(?=\s)", scoped["source"])
+        scoped = {**scoped, "source": "".join(sentence for sentence in sentences
+                                             if quality_scan.PLACEHOLDER not in sentence)}
+    data = {"git_baseline": base, "requirement": scoped, "exact_source_anchors": exact,
+            "files": {path: development._local_source_excerpt(source, anchors) for path, source in files.items()},
+            "quality_gate_phase": "REMEDIATION: implement the final acceptance behavior. "
+                                  "Any first-candidate exercise in the specification is already complete."}
+    body = {"model": model["model"], "temperature": 0, "max_tokens": 2400,
+            "messages": [{"role": "system", "content": development.INSTRUCTION + development.LOCAL_INSTRUCTION + (
+                " Implement the same approved requirement from the original frozen Git baseline."
+                " The quality findings describe a rejected candidate. Copy old only from the target files."
+                " Do not reproduce rejected content or copy old from findings or an upstream repository."
+                " Ignore first-candidate examples that lead to an already reported failure."
+                " Satisfy the final approved business acceptance and quality rules within authorized files.")},
+                {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "source_edits", "schema": schema, "strict": True}}}
+    return development._local_repair_response(model_transport.chat(model, body, authorize=authorize, timeout=125))
+
+
 class ManagedDevelopment(Development):
     def _scoped(self, workspace, tasks):
         tracked = self.tracked.scoped_for_development(workspace, tasks)
@@ -55,6 +97,8 @@ class ManagedDevelopment(Development):
     def execute(self, workspace, snapshot, lock_fds, is_current=None, *, candidate_write=nullcontext, authorize_model=None):
         tasks = snapshot.get("tasks", ())
         scoped = self._scoped(workspace, tasks)
+        if scoped is self and snapshot.get("requirement", {}).get("quality_gate_feedback"):
+            scoped = copy(self)
         if scoped is not self:
             aliases = {task["repo"] for task in tasks}
             proposal = scoped.propose
@@ -62,6 +106,12 @@ class ManagedDevelopment(Development):
             def propose(model, requirement, base, files, **options):
                 if is_local(model) and requirement.get("repository") in aliases and isinstance(requirement.get("source"), str):
                     requirement = {**requirement, "source": _legacy_repository_headings(requirement["source"], aliases)}
+                if quality := requirement.get("quality_gate_feedback"):
+                    repo = requirement.get("repository")
+                    requirement = {**requirement, "quality_gate_feedback": {**quality, "findings": [
+                        row for row in quality["findings"] if row["repo"] == repo and row["path"] in files]}}
+                    if proposal in (development.propose, model_handoff_context.propose):
+                        return propose_quality(model, requirement, base, files, **options)
                 return proposal(model, requirement, base, files, **options)
 
             scoped.propose = propose

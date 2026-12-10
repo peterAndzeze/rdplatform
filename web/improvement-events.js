@@ -12,6 +12,7 @@ const sources = {
   knowledge_source_recheck: "知识来源待复核",
   template_source_recheck: "模板改进待复核",
   template_followup_failure: "模板生效后的同套件失败",
+  security_quality_gate: "安全与质量门禁失败",
   workflow_run: "远程 CI 失败",
 };
 
@@ -33,6 +34,79 @@ const failureLabels = {lease_expired: "上次执行中断", model_unavailable: "
   permission_missing: "缺少获准读取仓库和测试证据的研发员工",
   policy_changed: "自动研判策略已更新", source_changed: "原评论或冻结提交已变化",
   source_unavailable: "评论来源暂不可用", ambiguous_edit: "同一时刻收到不同正文，请核对原 PR", comment_limit: "评论正文超出研判范围", manual_retry: "人工重新排队"};
+
+const qualityGateStatuses = {pending: "待执行", failed: "阻塞", reviewed: "阻塞 · 已人工复核", retrying: "重新检查中", passed: "已通过"};
+
+function qualityGateRoute(run, gate) {
+  return `delivery/${encodeURIComponent(run.key)}/quality-gates${gate ? `/${encodeURIComponent(gate)}` : ""}`;
+}
+
+function qualityGateReview(review, {esc, time}) {
+  if (!review) return "";
+  return `<p class="micro">人工复核 · ${esc(review.actor.name || review.actor.id)} · ${esc(time(review.at))}</p>
+    <p class="body-text">${esc(review.reason)}</p>`;
+}
+
+function qualityGateReplacement(proof, run, {esc, link}) {
+  if (!proof) return "";
+  return `<div class="actions"><p class="micro">后续通过提交组 <code class="mono">${esc(proof.group)}</code></p>
+    ${link("查看后续通过回执", qualityGateRoute(run, proof.gate), "small")}</div>`;
+}
+
+function qualityGateReceipt(record, run, ui, controls = "") {
+  const {esc, time, table, badge} = ui;
+  const commits = (record.commits ?? []).map(({repo, commit}) => [esc(repo), `<code class="mono">${esc(commit)}</code>`]);
+  const checks = (record.checks ?? []).map(row => [esc(row.repo), badge(row.passed ? "verified" : "failed"),
+    esc(row.scanned_files), esc(row.binary_files), esc(row.scanned_bytes)]);
+  const findings = (record.findings ?? []).map(row => [esc(row.repo), `<code class="mono">${esc(row.path)}</code>${row.line > 0
+    ? ` · 第 ${esc(row.line)} 行` : ""}`, `<code class="mono">${esc(row.rule)}</code>`, esc(row.message)]);
+  return `<article class="rail-item" id="${esc(qualityGateRoute(run, record.id))}" tabindex="-1"
+      data-quality-gate="${esc(record.id)}">
+    <div class="actions"><h3>${record.passed ? "门禁检查通过" : "门禁检查失败"}</h3>${badge(record.passed ? "verified" : "failed")}</div>
+    <p class="micro">第 ${esc(record.round)} 轮 · ${esc(time(record.at))} · <code class="mono">${esc(record.id)}</code></p>
+    <p class="micro">固定提交组 <code class="mono">${esc(record.group)}</code></p>
+    ${commits.length ? table(["仓库", "固定 Git 提交"], commits) : ""}
+    ${checks.length ? `<h4>安全扫描</h4>${table(["仓库", "结果", "扫描文件", "跳过的二进制文件", "扫描字节"], checks)}` : ""}
+    ${findings.length ? `<h4>规则命中</h4>${table(["仓库", "文件位置", "规则", "发现"], findings)}` : ""}
+    ${record.findings_truncated ? '<p class="micro">回执仅保留部分发现。</p>' : ""}
+    ${qualityGateReview(record.review, ui)}${qualityGateReplacement(record.replacement, run, ui)}${controls}</article>`;
+}
+
+export function qualityGateCard(run, ui) {
+  const gate = run.quality_gate;
+  if (!gate) return "";
+  const {esc, card, badge, empty, btn, link} = ui;
+  const current = gate.current;
+  const payload = {run: run.key, gate: current?.id};
+  const actions = current ? btn("复核质量门禁", "ui:review_quality_gate", payload, "primary small", gate.can_review === true) +
+    btn("重试质量门禁", "retry_quality_gate", payload, "small", gate.can_retry === true) : "";
+  const history = (gate.history ?? []).filter(record => record.id !== current?.id);
+  return `<div id="${esc(qualityGateRoute(run))}" tabindex="-1">${card("交付质量门禁", `<div class="stack">
+    <p>冻结策略 <code class="mono">${esc(gate.policy)}</code></p>
+    ${run.validation?.length ? link("查看固定提交测试回执", `${qualityGateRoute(run)}/tests`, "small") : ""}
+    ${current ? qualityGateReceipt(current, run, ui, actions ? `<div class="actions">${actions}</div>` : "") :
+      empty("尚未产生固定提交组的门禁回执。")}
+    ${history.length ? `<h3>历史门禁回执</h3>${[...history].reverse().map(record => qualityGateReceipt(record, run, ui)).join("")}` : ""}
+    </div>`, badge(qualityGateStatuses[gate.status] ?? gate.status))}</div>`;
+}
+
+export function qualityGateReviewDialog(payload, run, ui) {
+  const board = run?.quality_gate;
+  if (board?.can_review !== true || !board.current || board.current.id !== payload.gate || board.current.passed) return;
+  const {dialog, esc} = ui;
+  return dialog("复核质量门禁", "review_quality_gate", `<p>核对失败提交组 <code class="mono">${esc(board.current.group)}</code>。</p>
+    <p>复核记录核对结果。门禁须经机器重新检查才能通过。</p>
+    <label>复核依据<textarea name="reason" class="compact" maxlength="400" required></textarea></label>`,
+    {run: run.key, gate: board.current.id}, "确认复核");
+}
+
+function qualityGateImprovementEvent(event, run, ui) {
+  const {esc, time, link} = ui;
+  return `<article class="rail-item">${evidenceDetails(event, esc)}
+    <p class="micro">${esc(time(event.at))} · ${esc(statuses[event.state])}</p>
+    ${link("查看失败门禁回执", qualityGateRoute(run, event.evidence.gate), "small")}
+    ${qualityGateReview(event.evidence.review, ui)}${qualityGateReplacement(event.resolved_by, run, ui)}</article>`;
+}
 
 function analysisDetails(analysis, esc) {
   if (!analysis) return "";
@@ -228,6 +302,7 @@ export function improvementCard(run, ui) {
     const canRecordOutcome = canEdit && conversation && Boolean(child.conversation_outcome_options);
     const events = child.events.map(event => {
       if (event.source === nativeRecoverySource) return nativeRecoveryEvent(event, run, ui);
+      if (event.source === "security_quality_gate") return qualityGateImprovementEvent(event, run, ui);
       const followup = event.source === "template_followup_failure";
       const source = run.knowledge_evolution?.pr_sources?.[event.id];
       const workflow = run.template_improvement?.sources?.[event.id];
@@ -282,7 +357,7 @@ export function improvementCard(run, ui) {
       ${decisions ? `<details class="details"><summary>处理记录</summary>${decisions}</details>` : ""}
       ${btn(conversation ? "复核会话反馈" : review ? analysis?.suggestion ? "复核分派建议" : "研判评论" : "标记已处理",
         review ? "ui:route_delivery_improvement" : "ui:resolve_delivery_improvement", payload, "small",
-        child.kind !== "native_recovery_review" && editable && (review || child.manual_resolution_available))}
+        !["native_recovery_review", "quality_gate_review"].includes(child.kind) && editable && (review || child.manual_resolution_available))}
       ${btn("登记返工结果", "ui:record_conversation_outcome", payload, "small", canRecordOutcome)}
       ${btn("重新排队", "retry_pr_review_automation", payload, "small", editable && analysis?.status === "handover" && analysis.reason !== "ambiguous_edit")}
     </details>`;

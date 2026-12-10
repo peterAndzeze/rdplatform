@@ -1,7 +1,7 @@
 import {templateImprovementCard, templateImprovementDialog, updateTemplateImprovementValue} from "./template-improvements.js";
 import {caseDelivery, caseRelease, caseReleaseControls, caseTask} from "./case-delivery.js";
 import {conversationOutcomeDialog, conversationSourcesCard, conversationTurnsCard, improvementCard, improvementDialog, nativeRecoveryDialog,
-  prReviewPolicyCard, prReviewPolicyDialog, templateFollowupReviewDialog} from "./improvement-events.js";
+  prReviewPolicyCard, prReviewPolicyDialog, qualityGateCard, qualityGateReviewDialog, templateFollowupReviewDialog} from "./improvement-events.js";
 import {caseRequirement, requirementImpact} from "./case-requirement.js";
 import {knowledgeEvolutionCard, knowledgeEvolutionDialog, knowledgeEvolutionIndex, knowledgeReferences} from "./knowledge-evolution.js";
 import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowledge.js";
@@ -1142,7 +1142,7 @@ function trackedDetails(run) {
       ${deliveryTraceCard(run)}
       ${deliveryFrictionCard(run)}
       ${conversationTurnsCard(run, {esc, card, table})}
-      ${improvementCard(run, {esc, btn, card, time, table, project: data.requirements[run.requirement]?.project,
+      ${improvementCard(run, {esc, btn, card, time, table, link, project: data.requirements[run.requirement]?.project,
         precheck: {...precheckEventLinks(data, run),
           available: isOwner() && isCurrent && !!data.precheck_evaluation_options?.[req.project]?.length},
         canEdit: canEdit(), repairLabels: {arms: repairArmLabels, outcomes: repairComparisonOutcomes,
@@ -1150,12 +1150,14 @@ function trackedDetails(run) {
       ${templateImprovementCard(run, {esc, btn, card, empty, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}
       ${knowledgeEvolutionCard(run, {esc, btn, card, empty, time, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}
       ${readTest ? workflowCard(run) + repairCard(run) + developmentCard(run) + integrationCard(run) + remoteDeliveryCard(run) : ""}
+      ${readTest ? qualityGateCard(run, caseUI()) : ""}
       ${modelApprovalsCard(run)}
       ${testDeploymentCard(run)}
       ${readTest ? managedBaselineCard(run, data, caseUI()) : ""}
       ${preproductionCard(run)}
       <div class="grid-two">${card("实际代码差异", change || empty("登记 Git 提交后可查看实际代码差异。"))}
-      ${readTest ? card("本地测试回执", evidence || empty(run.validation_error || "登记提交后可运行仓库预设测试。")) : ""}</div>
+      ${readTest ? `<div id="delivery/${esc(encodeURIComponent(run.key))}/quality-gates/tests" tabindex="-1">
+        ${card("本地测试回执", evidence || empty(run.validation_error || "登记提交后可运行仓库预设测试。"))}</div>` : ""}</div>
       ${handoffCard(run)}
       ${trackedLinks()}</div>`;
 }
@@ -1944,7 +1946,8 @@ function render({followCapabilityLink = false} = {}) {
   const focusedWorkItemControl = restoreProjectFocus ? document.getElementById("workbench-project") :
     workbenchFilter ? app.querySelector(`[data-workbench-filter="${CSS.escape(workbenchFilter)}"]`) : null;
   focusedWorkItemControl?.focus({preventScroll: true});
-  if (followCapabilityLink && (page === "capability" || location.hash === "#projects/github-issues")) {
+  if (followCapabilityLink && (page === "capability" || location.hash === "#projects/github-issues" ||
+      page === "delivery" && pathParts()[2] === "quality-gates")) {
     const target = document.getElementById(location.hash.slice(1));
     target?.focus({preventScroll: true});
     target?.scrollIntoView({block: "nearest"});
@@ -2241,6 +2244,7 @@ async function action(name, payload, button) {
       set_github_subscription: payload.enabled ? "GitHub 订阅已启用" : "GitHub 订阅已停止",
       subscribe_github_issue: "GitHub Issue 订阅已启用", unsubscribe_github_issue: "GitHub Issue 订阅已停止",
       import_github_issue: "GitHub Issue 已导入需求草稿",
+      review_quality_gate: "质量门禁复核已登记", retry_quality_gate: "已请求重新检查质量门禁",
       set_conversation_source: "会话来源授权已保存",
       set_conversation_semantic_policy: "本机语义研判授权已保存",
       propose_delivery_knowledge: "知识候选已保存", evaluate_delivery_knowledge: "独立校验已完成",
@@ -2297,7 +2301,7 @@ async function action(name, payload, button) {
       "retry_workflow", "switch_development_model", "review_delivery_friction", "set_pr_review_automation", "set_conversation_source",
       "set_github_subscription",
       "set_conversation_semantic_policy", "record_conversation_outcome", "review_template_followup",
-      "review_native_recovery", "record_native_recovery_followup",
+      "review_native_recovery", "record_native_recovery_followup", "review_quality_gate", "retry_quality_gate",
       "retry_pr_review_automation"].includes(name)
       || Object.hasOwn(managedBaselineActions, name) || githubIssueActions.has(name)
       || name.endsWith("_delivery_knowledge") || name.endsWith("_delivery_improvement") || name.endsWith("_template_improvement")
@@ -2332,6 +2336,9 @@ app.addEventListener("click", async (event) => {
     return;
   }
   if (githubIssueActions.has(requestedAction)) return githubIssueDialog(name, payload, data, {...caseUI(), dialog});
+  if (name === "ui:review_quality_gate") {
+    return qualityGateReviewDialog(payload, data.runs[payload.run], {...caseUI(), dialog});
+  }
   if (Object.hasOwn(managedBaselineActions, requestedAction)) {
     return managedBaselineDialog(requestedAction, payload, data.runs[payload.run], data.actor, {...caseUI(), dialog});
   }

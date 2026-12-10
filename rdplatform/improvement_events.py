@@ -21,6 +21,7 @@ RECORD_CONVERSATION_OUTCOME = "record_conversation_outcome"
 TEMPLATE_FOLLOWUP_FAILURE = "template_followup_failure"
 MODEL_PRECHECK = "local_model_precheck"
 NATIVE_ROLE_INTERRUPTION = "native_role_interruption"
+QUALITY_GATE_FAILURE = "security_quality_gate"
 PRECHECK_INPUT_FIELDS = ("request", "suite", "check_sha256", "draft_commit")
 ACTIONS = {RESOLVE, ROUTE, RECORD_CONVERSATION_OUTCOME}
 CI_ATTEMPT_KEY = ("repo", "group", "workflow_id", "id", "run_attempt")
@@ -33,6 +34,7 @@ KINDS = {
     "review": {"label": "评审评论待研判", "role": "研发"},
     "conversation_review": {"label": "会话反馈待复核", "role": "研发"},
     "native_recovery_review": {"label": "岗位中断待复核", "role": "研发"},
+    "quality_gate_review": {"label": "安全与质量门禁", "role": "测试"},
     "knowledge": {"label": "知识改进", "role": "产品"},
     "diagnosis": {"label": "执行诊断", "role": "测试"},
     "workflow": {"label": "流程与工具改进", "role": "研发"},
@@ -50,7 +52,8 @@ def _board(state, run, *, create=False):
 
 
 def _child(board, kind, repo, event_id):
-    key = _id(kind, repo, event_id if kind in {"review", "conversation_review", "native_recovery_review"} else "")
+    isolated = {"review", "conversation_review", "native_recovery_review", "quality_gate_review"}
+    key = _id(kind, repo, event_id if kind in isolated else "")
     return board["children"].setdefault(key, {"id": key, "kind": kind, "repo": repo,
                                                "revision": 0, "decisions": []})
 
@@ -282,7 +285,7 @@ def _verified_ci(event):
 
 
 def _manual_event(event):
-    return (event["state"] == "open" and event["source"] not in {TEMPLATE_FOLLOWUP_FAILURE, NATIVE_ROLE_INTERRUPTION}
+    return (event["state"] == "open" and event["source"] not in {TEMPLATE_FOLLOWUP_FAILURE, NATIVE_ROLE_INTERRUPTION, QUALITY_GATE_FAILURE}
             and not (_contract_event(event) or _verified_ci(event)))
 
 
@@ -312,6 +315,43 @@ def note_local_check(state, run, trace, integration, results):
         if receipt is integration and receipt.get("failure_kind") == "contract":
             evidence["receipt_sha256"] = repair_skills._digest(receipt)
         _insert(state, run, "local_validation", (trace["id"], repo), "diagnosis", repo, evidence)
+
+
+def _quality_evidence(receipt):
+    return {"gate": receipt["id"], "group": receipt["group"], "policy": receipt["policy"],
+            "suite": "安全与质量门禁", "commits": {row["repo"]: row["commit"] for row in receipt["commits"]}}
+
+
+def note_quality_failure(state, run, receipt):
+    if receipt["passed"] is False:
+        _insert(state, run, QUALITY_GATE_FAILURE, receipt["id"], "quality_gate_review", None,
+                _quality_evidence(receipt))
+
+
+def _quality_event(state, run, receipt):
+    board = _board(state, run)
+    if board:
+        return board, board["events"].get(_id(QUALITY_GATE_FAILURE, receipt["id"]))
+    return None, None
+
+
+def review_quality_failure(state, run, receipt, review):
+    board, event = _quality_event(state, run, receipt)
+    if event and event["state"] == "open" and "review" not in event["evidence"]:
+        event["evidence"]["review"] = dict(review)
+        board["children"][event["child"]]["revision"] += 1
+
+
+def finish_quality_failure(state, run, predecessor, passed):
+    board, event = _quality_event(state, run, predecessor)
+    if (not event or event["state"] != "open" or "review" not in event["evidence"]
+            or passed["passed"] is not True or passed["policy"] != predecessor["policy"]
+            or passed["group"] == predecessor["group"]):
+        return
+    proof = _quality_evidence(passed)
+    if proof["commits"].keys() != event["evidence"]["commits"].keys():
+        return
+    _resolve_event(board, event, proof)
 
 
 def contract_diagnosis(state, run, trace, failure):
@@ -717,6 +757,8 @@ def decide(state, run, actor, action, payload):
         raise PlatformError("改进任务不存在或超出当前交付范围", 404)
     if child["kind"] == "native_recovery_review":
         raise PlatformError("岗位中断须逐条核对恢复回执", 409)
+    if child["kind"] == "quality_gate_review":
+        raise PlatformError("安全与质量门禁须逐条复核并通过新提交的验证", 409)
     version = payload.get("revision")
     if type(version) is not int or version < 1:
         raise PlatformError("改进任务版本无效", 400)

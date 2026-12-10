@@ -12,7 +12,7 @@ from subprocess import SubprocessError
 from uuid import uuid4
 from zipfile import BadZipFile, LargeZipFile
 
-from . import access, release_access, remote_pr
+from . import access, quality_gates, release_access, remote_pr
 from .checks import isolation_available
 from .coordination import commit_group
 from .domain import PlatformError, activity, now
@@ -40,6 +40,8 @@ def _release_task(release, entry):
 def release_eligible(run):
     group = run.get("commit_group")
     if run["status"] != "tracked_verified" or not group or len(group["commits"]) < 2:
+        return False
+    if not quality_gates.deployment_passed(run):
         return False
     for key in ("integration_review", "integration_validation"):
         proof = run.get(key) or {}
@@ -104,6 +106,8 @@ class TestDeployments:
         if not isolation_available():
             raise PlatformError("当前服务器没有配置测试环境沙箱")
         evidence = remote_pr.deployment_evidence(run)
+        if not quality_gates.deployment_passed(run):
+            raise PlatformError("当前固定提交组尚未通过安全与质量门禁", 409)
         if not release_eligible(run):
             raise PlatformError("测试环境只接收同一组联调与各仓测试均通过的提交")
         workspace = state["workspace"]
@@ -129,6 +133,7 @@ class TestDeployments:
         environments = state.setdefault(self.state_key, {})
         env = environments.setdefault(project, {"active": None, "healthy": None, "releases": {}})
         managed = managed_bindings(run["tasks"])
+        gate = quality_gates.deployment_receipt(run)
         for release in env["releases"].values():
             if release["group"]["id"] != group["id"]:
                 continue
@@ -136,6 +141,8 @@ class TestDeployments:
             if release["status"] in IN_FLIGHT or (active and release["status"] == "passed"):
                 if managed != release.get("managed_repos", {}):
                     raise PlatformError("已有部署绑定的受管仓库已变化，请核对交付证据", 409)
+                if gate != release.get("quality_gate"):
+                    raise PlatformError("已有部署固定的质量门禁回执已变化", 409)
                 return release
 
         rid = "TD-" + uuid4().hex
@@ -144,6 +151,8 @@ class TestDeployments:
                    "integration": deepcopy(integration), "executor": executor,
                    "candidate_refs": {task["repo"]: task["change"].get("candidate_ref") for task in run["tasks"]},
                    "smoke_sha256": _digest(self.smoke) if self.smoke else None}
+        if gate:
+            release["quality_gate"] = gate
         sources = {task["repo"]: task["git_source"] for task in run["tasks"] if task.get("git_source")}
         if sources:
             release["git_sources"] = deepcopy(sources)
@@ -183,6 +192,8 @@ class TestDeployments:
             manifest["remote_evidence_sha256"] = evidence["sha256"]
         if managed := release.get("managed_repos"):
             manifest["managed_repos"] = managed
+        if gate := release.get("quality_gate"):
+            manifest["quality_gate"] = gate
         return manifest
 
     def _version_rows(self, destination, release):
@@ -293,7 +304,8 @@ class TestDeployments:
     def _authorization_error(self, db, state, project, release):
         run = state["runs"].get(release["run"])
         if (not run or not release_eligible(run)
-                or not release_access.tracked_release_is_current(state, run, project, release["group"])):
+                or not release_access.tracked_release_is_current(state, run, project, release["group"])
+                or quality_gates.deployment_receipt(run) != release.get("quality_gate")):
             return "当前交付与已排队的验收提交组不一致"
         sources = {task["repo"]: task["git_source"] for task in run["tasks"] if task.get("git_source")}
         if (sources != release.get("git_sources", {})

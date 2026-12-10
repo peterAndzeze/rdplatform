@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from . import (
     access, delivery_trace, dispatch_maintenance, handoff, improvement_events, model_approvals, native_recovery,
-    precheck_diagnostics, precheck_skills,
+    precheck_diagnostics, precheck_skills, quality_gates, quality_scan,
     recovery_improvements, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
@@ -90,6 +90,9 @@ def start(run, state, actor, development=None, *, test_deploy=False, template=No
     workflow = {"id": "WF-" + uuid4().hex, "version": 1, "round": 1, "status": "active",
                 "definition": definition, "stages": _stages(definition), "history": [], "code_revision": None,
                 "started_by": actor.identity, "started_at": now()}
+    quality_gates.freeze(state, run)
+    if "quality_policy" in run:
+        workflow["quality_authority"] = repair_authority
     if template:
         workflow["template"] = template_improvements.scoped_snapshot(template, access.repositories(run))
     if development:
@@ -122,6 +125,10 @@ def retry(run, state, actor, development=None, *, checkpoint=None, use_precheck_
     workflow = run.get("workflow")
     if not workflow or workflow["status"] != "blocked":
         raise PlatformError("请在自动接力阻塞时重试")
+    if quality_gates.failure(state, run):
+        raise PlatformError("质量门禁失败须在人工复核后按原授权重新开发", 409)
+    if workflow.get("quality_retry") and (development or checkpoint or use_precheck_feedback):
+        raise PlatformError("质量门禁重试须沿用原模型和仓库文件授权", 409)
     step = next(stage for stage in workflow["stages"] if stage["status"] == "failed")
     if type(use_precheck_feedback) is not bool:
         raise PlatformError("预检回执重试选项无效", 400)
@@ -255,7 +262,8 @@ def public(workflow):
         return public_stages
 
     result = {key: value for key, value in workflow.items()
-              if key not in {"repair_authority", "remote_authority", "remote_employee", "repairs"}}
+              if key not in {"repair_authority", "remote_authority", "remote_employee", "repairs",
+                             "quality_authority", "quality_source", "quality_retry"}}
     if "repairs" in workflow:
         result["repairs"] = [{key: value for key, value in row.items() if key != "authorization"}
                              for row in workflow["repairs"]]
@@ -559,6 +567,7 @@ class Dispatcher:
 
         index, step = next((i, step) for i, step in enumerate(flow["stages"]) if step["status"] != "completed")
         try:
+            quality_gates.require_retry(db, state, run)
             self._require_precheck(db, state, run, step)
         except PlatformError as failure:
             step.pop("lease", None)
@@ -583,6 +592,10 @@ class Dispatcher:
         employee = assignee if assigned_to_employee else (
             {key: repair["authorization"][key] for key in ("id", "name", "role")}
             if repair and step["id"] == "development" else _eligible(state, run, step))
+        if flow.get("quality_retry") and step["id"] == "development":
+            original = flow["quality_source"]["employee"]
+            employee = {key: original[key] for key in ("id", "name", "role")}
+            assigned_to_employee = assigned_to_employee and assignee["id"] == employee["id"]
         if step["id"] == "development" and (configuration := flow.get("development")):
             if has_running and employee and self._exclusive_development(configuration):
                 try:
@@ -692,6 +705,8 @@ class Dispatcher:
         step.pop("queued_at", None)
         step.update(status=running, detail=detail, lease=lease)
         snapshot = {"key": run["key"], "tasks": deepcopy(run["tasks"])}
+        if "quality_policy" in run:
+            snapshot["quality_policy"] = run["quality_policy"]
         if (flow.get("development") or {}).get("remote_pr"):
             snapshot["remote_pr"] = deepcopy(flow["development"]["remote_pr"])
             snapshot["remote_delivery"] = deepcopy(run.get("remote_delivery"))
@@ -703,6 +718,8 @@ class Dispatcher:
         if stage == "development":
             snapshot.update(key=run["key"], requirement=requirement_design.delivery_requirement(state, run),
                             development=deepcopy(run["workflow"]["development"]))
+            if feedback := quality_gates.feedback(run):
+                snapshot["requirement"]["quality_gate_feedback"] = feedback
             if run.get("knowledge_snapshot"):
                 snapshot["knowledge_snapshot"] = deepcopy(run["knowledge_snapshot"])
             if retry := step.get("resume_precheck"):
@@ -739,6 +756,9 @@ class Dispatcher:
         if (workflow["status"] != "active" or workflow["round"] != job.round
                 or run.get("evidence_revision", 0) != job.evidence_revision
                 or managed_bindings(run.get("tasks", ())) != managed_bindings(job.snapshot.get("tasks", ()))
+                or run.get("quality_policy") != job.snapshot.get("quality_policy")
+                or (run.get("quality_policy") and job.stage == "test"
+                    and run.get("commit_group") != job.snapshot.get("commit_group"))
                 or not lease or lease["token"] != job.lease or (not allow_expired and lease["until"] <= time())
                 or not _assignment_authorized(state, run, stage, lease)):
             return None
@@ -746,7 +766,7 @@ class Dispatcher:
 
     def _leased_execution(self, db, state, job, *, allow_expired=False):
         run = self._leased_run(state, job, allow_expired=allow_expired)
-        if run is None or not remote_authorized(db, state, run):
+        if run is None or not remote_authorized(db, state, run) or not quality_gates.retry_authorized(db, state, run):
             return None
         if (repair := _active_repair(run["workflow"])) and not _repair_authorized(db, state, run, repair):
             return None
@@ -875,6 +895,7 @@ class Dispatcher:
 
     def _model_authority(self, db, state, run):
         step = next(row for row in run["workflow"]["stages"] if row["id"] == "development")
+        quality_gates.require_retry(db, state, run)
         self._require_precheck(db, state, run, step)
         if step.get("resume_model_checkpoint") and not checkpoint_authorized(db, state, run, step):
             raise PlatformError("模型接棒的原授权已变化，已停止开发任务", 403)
@@ -953,7 +974,7 @@ class Dispatcher:
         with self.store.transaction() as db:
             state = self.store.load(db, job.workspace)
             run = self._leased_run(state, job)
-            if run is None or not remote_authorized(db, state, run):
+            if run is None or not remote_authorized(db, state, run) or not quality_gates.retry_authorized(db, state, run):
                 return False
             workflow = run["workflow"]
             if (repair := _active_repair(workflow)) and not _repair_authorized(db, state, run, repair):
@@ -1000,6 +1021,7 @@ class Dispatcher:
                   and all(result.get("commit") for result in results))
         if passed:
             self.tracked.record_candidates(state, run, results)
+            quality_gates.capture_developer(run, employee, lease)
             if retry and len(results) == 1:
                 recovery = improvement_events.bind_model_precheck_recovery(state, run, retry["feedback"], results[0])
                 if recovery:
@@ -1095,8 +1117,21 @@ class Dispatcher:
         trace = delivery_trace.check(state, run, employee, "test", observed,
                                      integration=integration, repositories=receipts or ())
         template_improvements.observe_check(state, run, trace, integration=integration, repositories=receipts or ())
+        if passed and run.get("quality_policy"):
+            gate = quality_gates.record(state, run, outcome.get("quality_gate") if isinstance(outcome, dict) else None)
+            if not gate or not gate["passed"]:
+                reason = quality_gates.FAILED if gate else quality_gates.INVALID
+                run.update(status="tracked_failed", validation_error=reason)
+                if repair := _active_repair(run["workflow"]):
+                    repair.update(status="passed", completed_at=now())
+                    improvement_events.finish_contract_repair(state, run, trace)
+                self._block(state, run, step, reason, employee)
+                template_improvements.reconcile(state, access.project_for_run(state, run))
+                return
         if passed:
             detail = "各仓预设测试及跨仓联调通过" if integration else "固定提交的仓库预设测试通过"
+            if run.get("quality_policy"):
+                detail += "，安全与质量门禁通过"
             self._complete(state, run, step, detail)
             run["workflow"]["status"] = "completed"
             recovery_improvements.observe_verification(state, run)
@@ -1128,6 +1163,8 @@ class Dispatcher:
     def _queue_repair(self, db, state, run, step, failure, employee, *, source_stage=None, check=None,
                       trace=None, diagnosis=None):
         flow = run["workflow"]
+        if flow.get("quality_retry"):
+            return
         skill = flow.get("repair_skill")
         configuration = flow.get("development", {})
         group = run.get("commit_group")
@@ -1174,6 +1211,24 @@ class Dispatcher:
     def _check_repair_scope(self, state, run):
         if _active_repair(run["workflow"]):
             self.development.check_current_scope(state["workspace"], run["tasks"], run["workflow"]["development"], repair=True)
+        elif run["workflow"].get("quality_retry"):
+            self.development.check_current_scope(state["workspace"], run["tasks"], run["workflow"]["development"])
+
+    def retry_quality(self, db, state, run, actor, payload):
+        retry = quality_gates.prepare_retry(db, state, run, actor, payload)
+        if not remote_authorized(db, state, run):
+            raise PlatformError(quality_gates.AUTHORIZATION_CHANGED, 403)
+        flow = run["workflow"]
+        self.development.check_current_scope(state["workspace"], run["tasks"], flow["development"])
+        model_approvals.require(db, state, run, flow["development"], self.development.models)
+        _new_round(flow)
+        flow["code_revision"] = run["code_revision"]
+        flow["quality_retry"] = retry
+        _reset_validation(run)
+        run.pop("integration_review", None)
+        activity(state, "质量门禁复核后重新开发已排队", retry["gate"], run["key"], actor=actor)
+        delivery_trace.operation(state, run, actor, "retry_quality_gate", stage="development")
+        return public(flow)
 
     def _remote_current(self, job):
         with self.store.transaction() as db:
@@ -1298,17 +1353,23 @@ class Dispatcher:
             return {**result, "remote_ci": remote_ci} if remote_ci else result
         results = self.tracked.verify(job.workspace, job.snapshot, lock_fds=slot, is_current=is_current)
         remote_ci = self._verify_remote_ci(job, ci_observations) if job.snapshot.get("remote_pr") and all(row["passed"] for row in results) else None
-        if not job.snapshot.get("commit_group"):
+        group = job.snapshot.get("commit_group")
+        policy = job.snapshot.get("quality_policy")
+        if not group and not policy:
             return {"repositories": results, "remote_ci": remote_ci} if remote_ci else results
         outcome = {"repositories": results}
         if remote_ci:
             outcome["remote_ci"] = remote_ci
-        if all(result["passed"] for result in results):
+        if group and all(result["passed"] for result in results):
             try:
                 outcome["integration"] = self.tracked.integrate(job.workspace, job.snapshot, slot,
                                                                  is_current=is_current)
             except PlatformError as error:
                 outcome["error"] = str(error)
+        if (policy and results and all(row["passed"] for row in results)
+                and (not group or (outcome.get("integration") or {}).get("passed"))):
+            snapshot = {**job.snapshot, "commit_group": quality_gates.group(job.workspace, job.snapshot)}
+            outcome["quality_gate"] = quality_scan.scan(self.tracked, job.workspace, snapshot, is_current=is_current)
         return outcome
 
     def tick(self, *, client=None):

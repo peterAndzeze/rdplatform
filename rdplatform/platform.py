@@ -20,7 +20,7 @@ from .git_workspace import GitWorkspace, segment
 from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
-from . import github_subscriptions, issue_workflow, native_recovery, recovery_improvements, requirement_design, requirement_intake
+from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, recovery_improvements, requirement_design, requirement_intake
 from . import workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
@@ -36,13 +36,13 @@ EDITOR = {
     "preview_case", "preview_case_context", "deploy", "retry_release", "deploy_test", "tracked_validate",
     "approve_preproduction", "reject_preproduction", "request_test_approval", "approve_test_approval", "reject_test_approval",
     model_approvals.REQUEST,
-    delivery_trace.FEEDBACK, delivery_friction.REVIEW,
+    delivery_trace.FEEDBACK, delivery_friction.REVIEW, quality_gates.REVIEW,
 } | delivery_knowledge.EDITOR_ACTIONS | improvement_events.ACTIONS | recovery_improvements.ACTIONS | template_improvements.EDITOR_ACTIONS | {
     pr_review_automation.RETRY, requirement_design.PREVIEW, requirement_design.REVIEW, requirement_design.SAVE} | set(managed_baselines.OPERATIONS)
 OWNER = {
     "preview_project", "create_project", "sync_git_repository", "promote_skill", "rollback_skill",
     "publish_template", "set_policy", "model_probe", "start_workflow", "retry_workflow", "configure_employees",
-    "switch_development_model",
+    "switch_development_model", quality_gates.RETRY,
     "set_template_reference", "set_test_approval_policy",
     "activate_release_skill", "rollback_release_skill", "set_release_skill_policy", "approve_repair_skill", "rollback_repair_skill",
     "set_repair_exploration_policy", "request_known_skill_regression",
@@ -59,6 +59,7 @@ DELIVERY = {
 
 ENVIRONMENT_OPERATIONS = {
     **managed_baselines.OPERATIONS,
+    **dict.fromkeys(quality_gates.ACTIONS, ("test", "read")),
     "preview_case": ("test", "test"), "validate": ("test", "test"), "tracked_validate": ("test", "test"),
     delivery_trace.FEEDBACK: ("test", "read"), delivery_friction.REVIEW: ("test", "read"),
     github_subscriptions.SET: ("test", "read"),
@@ -316,7 +317,7 @@ class Platform:
             projected = access.visible_run(state, actor, stored)
             if projected is None:
                 continue
-            run = dict(projected)
+            run = {key: value for key, value in projected.items() if key not in {quality_gates.RECEIPTS, "quality_policy"}}
             project = access.project_for_run(state, run)
             run["test_approval_required"] = (access.test_approval_required(state, project)
                                              or bool((run.get("release") or {}).get("approval")))
@@ -332,6 +333,8 @@ class Platform:
                 visible_workflows.append(stored)
                 run["workflow"] = workflow.public(run["workflow"])
             if run.get("kind") == "tracked" and access.allowed(state, actor, project, environment="test"):
+                if gate := quality_gates.view(db, state, stored, actor):
+                    run["quality_gate"] = gate
                 if baseline := self.managed_baselines.view(db, state, stored, actor):
                     run["managed_baseline"] = baseline
                 if subscription := self.github_subscriptions.public(state, key):
@@ -535,6 +538,10 @@ class Platform:
                 elif action in managed_baselines.OPERATIONS:
                     run = self.tracked.find(state, payload.get("run"), current=False)
                     result = self.managed_baselines.apply(db, state, run, actor, action, payload)
+                elif action in quality_gates.ACTIONS:
+                    run = self.tracked.find(state, payload.get("run"))
+                    result = (quality_gates.review(db, state, run, actor, payload) if action == quality_gates.REVIEW
+                              else self.dispatch.retry_quality(db, state, run, actor, payload))
                 elif action in {"request_test_approval", "approve_test_approval", "reject_test_approval"}:
                     run = entity(state["runs"], payload.get("run"), "交付")
                     if action == "request_test_approval":
@@ -629,6 +636,7 @@ class Platform:
                     else:
                         options = None
                         flow = run.get("workflow", {})
+                        quality_gates.require_retry(db, state, run)
                         if native_recovery.invalidated(flow):
                             raise PlatformError(workflow.RECOVERY_AUTHORIZATION_CHANGED, 403)
                         if native_recovery.attention(flow) and (set(payload) - {"run", "guidance_sha256"}
@@ -738,6 +746,7 @@ class Platform:
             self.store.save(db, actor.workspace, state)
             if isinstance(result, dict) and result.get("key") in state["runs"] and result.get("requirement"):
                 result = access.visible_run(state, actor, result)
+                result = {key: value for key, value in result.items() if key not in {quality_gates.RECEIPTS, "quality_policy"}}
                 if result.get("workflow"):
                     result = {**result, "workflow": workflow.public(result["workflow"])}
             return result
@@ -752,12 +761,14 @@ class Platform:
             return run
         design = requirement_design.for_delivery(state, req, payload)
         if design is None:
-            return self.tracked.start(state, req, payload)
-        baselines = {task["repo"]: task["baseline"] for task in design["tasks"]}
-        if "baselines" in payload and payload["baselines"] != baselines:
-            raise PlatformError("交付基线必须沿用已批准设计", 409)
-        run = self.tracked.start(state, req, {**payload, "baselines": baselines}, repositories=list(baselines))
-        run["requirement_design"] = design
+            run = self.tracked.start(state, req, payload)
+        else:
+            baselines = {task["repo"]: task["baseline"] for task in design["tasks"]}
+            if "baselines" in payload and payload["baselines"] != baselines:
+                raise PlatformError("交付基线必须沿用已批准设计", 409)
+            run = self.tracked.start(state, req, {**payload, "baselines": baselines}, repositories=list(baselines))
+            run["requirement_design"] = design
+        quality_gates.freeze(state, run)
         return run
 
     def _development_options(self, db, state, run, payload, actor):
@@ -836,6 +847,8 @@ class Platform:
 
     @staticmethod
     def _guard_manual_validation(run):
+        if run.get("quality_policy"):
+            raise PlatformError("当前交付须通过原生测试和安全质量门禁", 409)
         if run.get("workflow"):
             raise PlatformError("此交付已启用岗位接力，由测试岗位负责验收")
 
