@@ -1,7 +1,8 @@
 import {templateImprovementCard, templateImprovementDialog, updateTemplateImprovementValue} from "./template-improvements.js";
 import {caseDelivery, caseRelease, caseReleaseControls, caseTask} from "./case-delivery.js";
 import {conversationOutcomeDialog, conversationSourcesCard, conversationTurnsCard, improvementCard, improvementDialog, nativeRecoveryDialog,
-  prReviewPolicyCard, prReviewPolicyDialog, qualityGateCard, qualityGateReviewDialog, templateFollowupReviewDialog} from "./improvement-events.js";
+  prReviewPolicyCard, prReviewPolicyDialog, qualityGateCard, qualityGateReviewDialog, qualityGateSkillActions,
+  qualityGateSkillCard, qualityGateSkillDialog, qualityGateSkillSource, templateFollowupReviewDialog} from "./improvement-events.js";
 import {caseRequirement, requirementImpact} from "./case-requirement.js";
 import {knowledgeEvolutionCard, knowledgeEvolutionDialog, knowledgeEvolutionIndex, knowledgeReferences} from "./knowledge-evolution.js";
 import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowledge.js";
@@ -1151,6 +1152,7 @@ function trackedDetails(run) {
       ${knowledgeEvolutionCard(run, {esc, btn, card, empty, time, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}
       ${readTest ? workflowCard(run) + repairCard(run) + developmentCard(run) + integrationCard(run) + remoteDeliveryCard(run) : ""}
       ${readTest ? qualityGateCard(run, caseUI()) : ""}
+      ${readTest ? qualityGateSkillSource(run, caseUI(), req.project, data.quality_gate_skills?.[req.project]) : ""}
       ${modelApprovalsCard(run)}
       ${testDeploymentCard(run)}
       ${readTest ? managedBaselineCard(run, data, caseUI()) : ""}
@@ -1873,7 +1875,8 @@ function skill() {
 function capability() {
   const selected = selectedCapabilityProject(data);
   return heading("能力中心", entry("capability")[2], capabilityProjectSelector(selected)) +
-    `<div class="stack">${precheckEvaluationCard(selected?.id)}${precheckSkillCard(selected?.id)}${repairSkillCard(selected?.id)}${repairExplorationCard(selected?.id)}${releaseSkillCard(selected?.id)}
+    `<div class="stack">${qualityGateSkillCard(selected?.id, data, caseUI())}
+    ${precheckEvaluationCard(selected?.id)}${precheckSkillCard(selected?.id)}${repairSkillCard(selected?.id)}${repairExplorationCard(selected?.id)}${releaseSkillCard(selected?.id)}
     ${knowledgeEvolutionIndex(data, selected?.id, {esc, card})}
     ${prReviewPolicyCard(selected?.id, data, {esc, card, btn, isOwner: isOwner()})}
     ${conversationSourcesCard(selected?.id, data, {esc, card, btn})}
@@ -2245,6 +2248,8 @@ async function action(name, payload, button) {
       subscribe_github_issue: "GitHub Issue 订阅已启用", unsubscribe_github_issue: "GitHub Issue 订阅已停止",
       import_github_issue: "GitHub Issue 已导入需求草稿",
       review_quality_gate: "质量门禁复核已登记", retry_quality_gate: "已请求重新检查质量门禁",
+      propose_quality_gate_skill: "质量门禁修复候选已生成", evaluate_quality_gate_skill: "已请求独立评测",
+      approve_quality_gate_skill: "质量门禁修复 Skill 已批准并启用", rollback_quality_gate_skill: "质量门禁修复 Skill 已回退",
       set_conversation_source: "会话来源授权已保存",
       set_conversation_semantic_policy: "本机语义研判授权已保存",
       propose_delivery_knowledge: "知识候选已保存", evaluate_delivery_knowledge: "独立校验已完成",
@@ -2303,12 +2308,14 @@ async function action(name, payload, button) {
       "set_conversation_semantic_policy", "record_conversation_outcome", "review_template_followup",
       "review_native_recovery", "record_native_recovery_followup", "review_quality_gate", "retry_quality_gate",
       "retry_pr_review_automation"].includes(name)
-      || Object.hasOwn(managedBaselineActions, name) || githubIssueActions.has(name)
+      || Object.hasOwn(managedBaselineActions, name) || githubIssueActions.has(name) || qualityGateSkillActions.has(name)
       || name.endsWith("_delivery_knowledge") || name.endsWith("_delivery_improvement") || name.endsWith("_template_improvement")
       || (name === "start_workflow" && (payload.template_version != null || payload.development_model != null));
     if ([403, 404].includes(error.status) || refreshOnConflict && error.status === 409) {
       try {
-        if (Object.hasOwn(managedBaselineActions, name) || githubIssueActions.has(name)) document.getElementById("dialog")?.close();
+        if (Object.hasOwn(managedBaselineActions, name) || githubIssueActions.has(name) || qualityGateSkillActions.has(name)) {
+          document.getElementById("dialog")?.close();
+        }
         data = await api("/api/workspace");
         if (currentPage() === "knowledge") await loadKnowledge();
         else render();
@@ -2336,6 +2343,7 @@ app.addEventListener("click", async (event) => {
     return;
   }
   if (githubIssueActions.has(requestedAction)) return githubIssueDialog(name, payload, data, {...caseUI(), dialog});
+  if (qualityGateSkillActions.has(requestedAction)) return qualityGateSkillDialog(requestedAction, payload, data, {...caseUI(), dialog});
   if (name === "ui:review_quality_gate") {
     return qualityGateReviewDialog(payload, data.runs[payload.run], {...caseUI(), dialog});
   }
@@ -2670,7 +2678,7 @@ function visibleWorkflowRuns(workspace) {
   if (currentPage() === "employees") return [workspace.native_dispatch, ...Object.values(workspace.runs).filter((run) => run.workflow)];
   if (currentPage() === "capability") {
     const project = selectedCapabilityProject(workspace);
-    return [workspace.projects, project?.id, workspace.release_skills?.[project?.id], workspace.repair_skills?.[project?.id],
+    return [workspace.projects, project?.id, workspace.quality_gate_skills?.[project?.id], workspace.release_skills?.[project?.id], workspace.repair_skills?.[project?.id],
       workspace.precheck_skills?.[project?.id],
       workspace.precheck_evaluations?.[project?.id], workspace.precheck_evaluation_options?.[project?.id],
       workspace.repair_explorations?.[project?.id], workspace.pr_review_policies?.[project?.id], workspace.conversation_sources?.[project?.id],
@@ -2694,7 +2702,8 @@ function visibleWorkflowRuns(workspace) {
   return run.kind === "tracked"
     ? [run, run.commit_group ? testEnvironment(workspace, run) : null, preproductionEnvironment(workspace, run),
         precheckEventLinks(workspace, run), managedBaselineFollowers(run, workspace.runs).map(item => item.key),
-        issues?.subscriptions.filter(row => row.requirement === run.requirement)]
+        issues?.subscriptions.filter(row => row.requirement === run.requirement),
+        run.quality_gate?.skill_source ? workspace.quality_gate_skills?.[workspace.requirements[run.requirement]?.project] : null]
     : [run];
 }
 

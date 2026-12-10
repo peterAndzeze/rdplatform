@@ -20,7 +20,7 @@ from .git_workspace import GitWorkspace, segment
 from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
-from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, recovery_improvements, requirement_design, requirement_intake
+from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
 from . import workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
@@ -50,7 +50,7 @@ OWNER = {
     precheck_exploration.REQUEST, precheck_exploration.PREVIEW, requirement_design.APPROVE,
 } | model_approvals.OWNER_ACTIONS | delivery_knowledge.OWNER_ACTIONS | template_improvements.OWNER_ACTIONS | {
     pr_review_automation.SET_POLICY, conversation_events.SET_POLICY, conversation_events.SET_SEMANTIC_POLICY,
-    github_subscriptions.SET} | issue_workflow.ACTIONS
+    github_subscriptions.SET} | issue_workflow.ACTIONS | quality_gate_skills.ACTIONS
 DELIVERY = {
     "start_delivery", "observe_receipt", "run_model", "handoff", "validate", "deploy", "retry_release",
     "preview_case", "preview_case_context",
@@ -60,6 +60,7 @@ DELIVERY = {
 ENVIRONMENT_OPERATIONS = {
     **managed_baselines.OPERATIONS,
     **dict.fromkeys(quality_gates.ACTIONS, ("test", "read")),
+    quality_gate_skills.PROPOSE: ("test", "read"),
     "preview_case": ("test", "test"), "validate": ("test", "test"), "tracked_validate": ("test", "test"),
     delivery_trace.FEEDBACK: ("test", "read"), delivery_friction.REVIEW: ("test", "read"),
     github_subscriptions.SET: ("test", "read"),
@@ -334,6 +335,10 @@ class Platform:
                 run["workflow"] = workflow.public(run["workflow"])
             if run.get("kind") == "tracked" and access.allowed(state, actor, project, environment="test"):
                 if gate := quality_gates.view(db, state, stored, actor):
+                    if source := quality_gate_skills.source_option(state, stored):
+                        source["can_propose"] = bool(source["can_propose"] and owner
+                                                     and maintenance.authorization_revision(db, actor.workspace, actor.identity) is not None)
+                        gate["skill_source"] = source
                     run["quality_gate"] = gate
                 if baseline := self.managed_baselines.view(db, state, stored, actor):
                     run["managed_baseline"] = baseline
@@ -403,6 +408,8 @@ class Platform:
         workspace["pr_review_policies"] = {key: pr_review_automation.public_policy(state, key) for key in projects
                 if access.allowed(state, actor, key, repos=access.project_repositories(state["projects"][key]), environment="test")}
         workspace["github_issues"] = self.issue_workflow.view(db, state, actor)
+        workspace["quality_gate_skills"] = {key: ledger for key in projects
+                                           if (ledger := quality_gate_skills.public(db, state, actor, key)) is not None}
         if actor.role == "owner":
             workspace["conversation_sources"] = {key: rules for key in projects if (
                 rules := conversation_events.policies(state, key, self.conversation_sources))}
@@ -542,6 +549,8 @@ class Platform:
                     run = self.tracked.find(state, payload.get("run"))
                     result = (quality_gates.review(db, state, run, actor, payload) if action == quality_gates.REVIEW
                               else self.dispatch.retry_quality(db, state, run, actor, payload))
+                elif action in quality_gate_skills.ACTIONS:
+                    result = quality_gate_skills.apply(db, state, actor, action, payload, self)
                 elif action in {"request_test_approval", "approve_test_approval", "reject_test_approval"}:
                     run = entity(state["runs"], payload.get("run"), "交付")
                     if action == "request_test_approval":

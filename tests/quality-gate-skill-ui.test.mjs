@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import * as improvements from "../web/improvement-events.js";
+
+const esc = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const ui = {
+  esc, time: value => value,
+  card: (title, body, trailing = "") => `<section><h2>${title}</h2>${trailing}${body}</section>`,
+  badge: value => `<span>${esc(value)}</span>`,
+  empty: value => `<p>${esc(value)}</p>`,
+  table: (head, rows) => `<table>${[...head, ...rows.flat()].join(" ")}</table>`,
+  link: (label, route) => `<a href="#${route}">${esc(label)}</a>`,
+  btn: (label, action, payload, _style, visible = true) => visible
+    ? `<button data-action="${action}" data-payload='${JSON.stringify(payload)}'>${label}</button>` : "",
+  dialog: (title, action, body, payload, submit) => ({title, action, body, payload, submit}),
+};
+
+const project = "P-GATE";
+const primary = {run: "req-issue-5-v1", requirement: "REQ-ISSUE-5", version: 1,
+  gate: "QG-ISSUE-FAIL", group: "CG-FAIL", fixed_gate: "QG-ISSUE-PASS", fixed_group: "CG-PASS", deployment: "TD-5",
+  issue: {repository: "fixtures/platform", number: 5, url: "https://github.com/fixtures/platform/issues/5"}};
+const other = {run: "req-holdout-v1", requirement: "REQ-HOLDOUT", version: 1, gate: "QG-HOLDOUT", group: "CG-HOLDOUT"};
+const skill = (updates = {}) => ({
+  id: "QS-1", version: 1, status: "pending_evaluation", source: primary, evaluation: null,
+  can_evaluate: true, can_approve: false, can_rollback: false, ...updates,
+});
+const evaluation = (updates = {}) => ({
+  id: "QE-1", status: "passed", run: other.run, gate: other.gate, requirement: other.requirement,
+  budget: {max_calls: 2, max_output_tokens: 2400},
+  report: {eligible: true, verdict: "improved", report_sha256: "e".repeat(64), arms: {
+    ordinary: {attempts: [], reworks: 1, elapsed_ms: 3867, first_round_passed: false, calls: 2, output_tokens: 201},
+    candidate: {attempts: [], reworks: 0, elapsed_ms: 1881, first_round_passed: true, calls: 2, output_tokens: 110},
+  }},
+  ...updates,
+});
+const state = ({entry = skill(), active = "baseline", holdouts = [primary, other]} = {}) => ({
+  runs: {[primary.run]: {key: primary.run}, [other.run]: {key: other.run}},
+  quality_gate_skills: {[project]: {active, generation: 1, versions: [entry], holdouts}},
+});
+
+test("registered recovered Issue source links exact failed and fixed receipts and offers proposal by capability", () => {
+  const run = {key: primary.run, quality_gate: {skill_source: {...primary, can_propose: true}}};
+  const html = improvements.qualityGateSkillSource(run, ui);
+  for (const value of ["Issue #5", "CG-FAIL", "CG-PASS", "TD-5", "生成待评测 Skill"]) assert.ok(html.includes(value), value);
+  assert.match(html, /#delivery\/req-issue-5-v1\/quality-gates\/QG-ISSUE-FAIL/);
+  assert.match(html, /#delivery\/req-issue-5-v1\/quality-gates\/QG-ISSUE-PASS/);
+  const readOnly = {key: primary.run, quality_gate: {skill_source: {...primary, can_propose: false,
+    issue: {...primary.issue, url: "javascript:invalid"}}}};
+  const retained = improvements.qualityGateSkillSource(readOnly, ui);
+  assert.doesNotMatch(retained, /生成待评测 Skill|javascript:/);
+  assert.equal(improvements.qualityGateSkillSource({key: "legacy"}, ui), "");
+});
+
+test("evaluation action requires a different visible source and exact candidate and holdout IDs", () => {
+  const data = state();
+  const card = improvements.qualityGateSkillCard(project, data, ui);
+  assert.match(card, /待独立评测/);
+  assert.match(card, /REQ-HOLDOUT/);
+  assert.equal((card.match(/运行独立评测/g) ?? []).length, 1);
+  const payload = {project, skill: "QS-1", run: other.run, gate: other.gate};
+  const dialog = improvements.qualityGateSkillDialog("evaluate_quality_gate_skill", payload, data, ui);
+  assert.deepEqual(dialog.payload, payload);
+  assert.equal(improvements.qualityGateSkillDialog("evaluate_quality_gate_skill", {...payload, gate: primary.gate,
+    run: primary.run}, data, ui), undefined);
+  assert.equal(improvements.qualityGateSkillDialog("evaluate_quality_gate_skill", {...payload, gate: "stale"}, data, ui), undefined);
+});
+
+test("only recorded eligible improvement renders approval separate from actual model metrics", () => {
+  const entry = skill({status: "pending_approval", evaluation: evaluation(), can_evaluate: false, can_approve: true});
+  const data = state({entry});
+  const html = improvements.qualityGateSkillCard(project, data, ui);
+  for (const value of ["待人工审批", "首轮通过", "返工次数", "3.867", "1.881", "本机 Qwen", "模型调用", "每次最多 2400 输出 Token"]) {
+    assert.ok(html.includes(value), value);
+  }
+  assert.match(html, /批准并启用 Skill/);
+  const payload = {project, skill: "QS-1", evaluation: "QE-1"};
+  assert.deepEqual(improvements.qualityGateSkillDialog("approve_quality_gate_skill", payload, data, ui).payload, payload);
+  assert.equal(improvements.qualityGateSkillDialog("approve_quality_gate_skill", {...payload, evaluation: "expired"}, data, ui), undefined);
+  const noGain = state({entry: {...entry, evaluation: evaluation({report: {...evaluation().report, verdict: "equivalent", eligible: false}})}});
+  assert.doesNotMatch(improvements.qualityGateSkillCard(project, noGain, ui), /批准并启用 Skill/);
+  assert.match(improvements.qualityGateSkillCard(project, noGain, ui), /未达到晋升条件/);
+  assert.equal(improvements.qualityGateSkillDialog("approve_quality_gate_skill", payload, noGain, ui), undefined);
+});
+
+test("approved and rolled back states show recorded attribution without exposing unauthorized controls", () => {
+  const approved = {actor: {id: "qa", name: "本机验收审批测试员"}, at: "2026-12-10", evaluation: "QE-1"};
+  const active = state({active: "QS-1", entry: skill({status: "active", evaluation: evaluation(), approval: approved, can_rollback: true})});
+  const card = improvements.qualityGateSkillCard(project, active, ui);
+  assert.match(card, /审批记录 · 本机验收审批测试员/);
+  assert.match(card, /回退质量门禁修复 Skill/);
+  const request = {project, skill: "QS-1"};
+  assert.deepEqual(improvements.qualityGateSkillDialog("rollback_quality_gate_skill", request, active, ui).payload, request);
+  const historical = state({entry: skill({status: "inactive", approval: approved, can_rollback: false,
+    rollback: {actor: {id: "qa", name: "回退测试员"}, at: "2026-12-10", target: "baseline"}})});
+  assert.doesNotMatch(improvements.qualityGateSkillCard(project, historical, ui), /回退质量门禁修复 Skill/);
+  assert.match(improvements.qualityGateSkillCard(project, historical, ui), /回退记录 · 回退测试员/);
+  assert.equal(improvements.qualityGateSkillDialog("rollback_quality_gate_skill", request, historical, ui), undefined);
+});

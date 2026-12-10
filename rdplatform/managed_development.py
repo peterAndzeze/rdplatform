@@ -13,6 +13,9 @@ from .models import is_local
 
 REPOSITORY_HEADING = re.compile(r"##[ \t]+([a-z0-9-]+)([ \t]*仓(?:库)?)?[ \t]*")
 MARKDOWN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+QUALITY_REPLACEMENT = re.compile(r"^> 最终验收[：:](?:收到 quality_gate_feedback 后，)?在 (\S+) 中精确替换 "
+                                 r"`([^`\n]{10,240})` 为 `([^`\n]{10,480})`[。.]?$", re.MULTILINE)
+QUALITY_STRATEGY = "scoped-quality-findings-v1"
 
 
 def _legacy_repository_headings(source, aliases):
@@ -38,7 +41,21 @@ def _legacy_repository_headings(source, aliases):
     return "".join(lines)
 
 
-def propose_quality(model, requirement, base, files, *, authorize=None):
+def _approved_quality_replacement(requirement, files):
+    source = development._local_requirement(requirement)["source"]
+    matches = QUALITY_REPLACEMENT.findall(source)
+    if len(matches) != 1 or len(files) != 1:
+        return None
+    path, old, new = matches[0]
+    if (path not in files or files[path].count(old) != 1 or old == new or quality_scan.PLACEHOLDER in new
+            or not any(row["repo"] == requirement["repository"] and row["path"] == path
+                       and row["rule"] == "unreviewed-delivery-placeholder"
+                       for row in requirement["quality_gate_feedback"]["findings"])):
+        return None
+    return {"path": path, "old": old, "new": new}
+
+
+def propose_quality(model, requirement, base, files, *, authorize=None, skill=None):
     if not is_local(model) or model.get("runtime") != "managed-qwen":
         raise PlatformError("质量门禁回执仅用于已授权的本机 Qwen 重试", 403)
     scoped = development._local_requirement(requirement)
@@ -64,6 +81,13 @@ def propose_quality(model, requirement, base, files, *, authorize=None):
             "files": {path: development._local_source_excerpt(source, anchors) for path, source in files.items()},
             "quality_gate_phase": "REMEDIATION: implement the final acceptance behavior. "
                                   "Any first-candidate exercise in the specification is already complete."}
+    if (skill and skill["strategy"] == QUALITY_STRATEGY
+            and (replacement := _approved_quality_replacement(scoped, files))):
+        for field, value in replacement.items():
+            edits[field]["enum"] = [value]
+        schema["properties"]["edits"].update(minItems=1, maxItems=1)
+        data["quality_repair_skill"] = {**skill, "mode": "approved_replacement"}
+        data["approved_replacement"] = replacement
     body = {"model": model["model"], "temperature": 0, "max_tokens": 2400,
             "messages": [{"role": "system", "content": development.INSTRUCTION + development.LOCAL_INSTRUCTION + (
                 " Implement the same approved requirement from the original frozen Git baseline."
@@ -111,7 +135,8 @@ class ManagedDevelopment(Development):
                     requirement = {**requirement, "quality_gate_feedback": {**quality, "findings": [
                         row for row in quality["findings"] if row["repo"] == repo and row["path"] in files]}}
                     if proposal in (development.propose, model_handoff_context.propose):
-                        return propose_quality(model, requirement, base, files, **options)
+                        return propose_quality(model, requirement, base, files,
+                                               skill=snapshot.get("quality_gate_skill"), **options)
                 return proposal(model, requirement, base, files, **options)
 
             scoped.propose = propose

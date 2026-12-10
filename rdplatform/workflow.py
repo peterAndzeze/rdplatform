@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from . import (
     access, delivery_trace, dispatch_maintenance, handoff, improvement_events, model_approvals, native_recovery,
-    precheck_diagnostics, precheck_skills, quality_gates, quality_scan,
+    precheck_diagnostics, precheck_skills, quality_gate_skills, quality_gates, quality_scan,
     recovery_improvements, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
@@ -720,6 +720,8 @@ class Dispatcher:
                             development=deepcopy(run["workflow"]["development"]))
             if feedback := quality_gates.feedback(run):
                 snapshot["requirement"]["quality_gate_feedback"] = feedback
+                if skill := flow["quality_retry"].get("skill"):
+                    snapshot["quality_gate_skill"] = deepcopy(skill)
             if run.get("knowledge_snapshot"):
                 snapshot["knowledge_snapshot"] = deepcopy(run["knowledge_snapshot"])
             if retry := step.get("resume_precheck"):
@@ -1221,9 +1223,14 @@ class Dispatcher:
         flow = run["workflow"]
         self.development.check_current_scope(state["workspace"], run["tasks"], flow["development"])
         model_approvals.require(db, state, run, flow["development"], self.development.models)
+        skill = quality_gate_skills.active_skill(state, run) if run.get("requirement_design") else None
         _new_round(flow)
         flow["code_revision"] = run["code_revision"]
         flow["quality_retry"] = retry
+        if skill:
+            retry["skill"] = skill
+            development_step = next(step for step in flow["stages"] if step["id"] == "development")
+            development_step["quality_gate_skill"] = skill
         _reset_validation(run)
         run.pop("integration_review", None)
         activity(state, "质量门禁复核后重新开发已排队", retry["gate"], run["key"], actor=actor)
