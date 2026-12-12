@@ -38,7 +38,10 @@ class QualityGateEvaluationTests(unittest.TestCase):
                 "paths": {repo: ["service.py"] for repo in self.repos}, "budget": {"max_calls": 4, "max_output_tokens": 2400},
                 "skill": self.skill, "comment_sha256": "2" * 64}
 
-    def arm(self, frozen, name, outcomes):
+    def frozen_v2(self):
+        return self.frozen() | {"skill": self.skill | {"version": 3, "strategy": "scoped-quality-findings-v2"}}
+
+    def arm(self, frozen, name, outcomes, constrained_rounds=None):
         calls = []
         attempts = []
         feedback_gate, feedback_group = frozen["gate"], frozen["failed_group"]["id"]
@@ -52,10 +55,13 @@ class QualityGateEvaluationTests(unittest.TestCase):
                                                      "rule": "unreviewed-delivery-placeholder", "message": "Remove marker."}]}
             development = []
             validation = []
+            constrained = constrained_rounds[round - 2] if constrained_rounds is not None else {"audit"}
             for row in group["commits"]:
                 repo, base, commit = row["repo"], row["base"], row["commit"]
                 request = f"req-{name}-{round}-{repo}"
-                mode = "ordinary" if name == "ordinary" else "approved_replacement" if repo == "audit" else "ordinary_fallback"
+                mode = "ordinary"
+                if name == "candidate":
+                    mode = "approved_replacement" if repo in constrained else "ordinary_fallback"
                 calls.append({"request": request, "repo": repo, "round": round, "base": base, "paths": ["service.py"],
                               "model": self.model, "prompt_sha256": "3" * 64, "max_output_tokens": 2400,
                               "input_tokens": 180, "output_tokens": 100, "finish_reason": "stop", "elapsed_ms": 100,
@@ -82,7 +88,7 @@ class QualityGateEvaluationTests(unittest.TestCase):
                              "development": development, "test_environment": environment})
             feedback_gate, feedback_group = gate["id"], group["id"]
         return {"checkpoint_sha256": self.evaluation.checkpoint_sha256(frozen),
-                "skill": self.skill if name == "candidate" else None, "requests": calls, "attempts": attempts,
+                "skill": frozen["skill"] if name == "candidate" else None, "requests": calls, "attempts": attempts,
                 "boundary": {"group": frozen["failed_group"]["id"], "gate": frozen["gate"],
                              "deployment_status": 409, "writeback_stage": "confirmed",
                              "comment_sha256": frozen["comment_sha256"], "remote_comment_before_sha256": "6" * 64,
@@ -99,6 +105,75 @@ class QualityGateEvaluationTests(unittest.TestCase):
         self.assertEqual(result["arms"]["candidate"]["reworks"], 0)
         self.assertTrue(result["arms"]["candidate"]["first_round_passed"])
         self.assertEqual(len(result["report_sha256"]), 64)
+        self.assertNotIn("constrained_repositories", result["arms"]["candidate"])
+        self.assertNotIn("constrained_repositories", result["arms"]["candidate"]["attempts"][0])
+
+    def test_v2_compares_two_complete_rounds_with_exact_decisive_repository_coverage(self):
+        frozen = self.frozen_v2()
+        ordinary = self.arm(frozen, "ordinary", [False, False])
+        candidate = self.arm(frozen, "candidate", [False, True], [{"audit"}, set(self.repos)])
+        result = self.evaluation.validate(frozen, ordinary, candidate)
+        self.assertTrue(result["eligible"])
+        self.assertEqual(result["reason"], "candidate_only_passed")
+        for name in ("ordinary", "candidate"):
+            arm = result["arms"][name]
+            self.assertEqual(arm["calls"], 4)
+            self.assertEqual(arm["reworks"], 1)
+            self.assertFalse(arm["first_round_passed"])
+            self.assertEqual(arm["attempts"][1]["retry_of"], arm["attempts"][0]["gate"])
+        self.assertEqual(result["arms"]["ordinary"]["constrained_repositories"], [])
+        self.assertEqual(result["arms"]["candidate"]["constrained_repositories"], list(self.repos))
+        self.assertEqual([attempt["constrained_repositories"] for attempt in result["arms"]["candidate"]["attempts"]],
+                         [["audit"], list(self.repos)])
+
+    def test_v2_prior_dual_repository_use_cannot_cover_a_fallback_in_the_passing_attempt(self):
+        frozen = self.frozen_v2()
+        ordinary = self.arm(frozen, "ordinary", [False, False])
+        candidate = self.arm(frozen, "candidate", [False, True], [set(self.repos), {"audit"}])
+        result = self.evaluation.validate(frozen, ordinary, candidate)
+        self.assertFalse(result["eligible"])
+        self.assertEqual(result["verdict"], "inconclusive")
+        self.assertTrue(result["arms"]["candidate"]["attempts"][-1]["passed"])
+        self.assertEqual(result["arms"]["candidate"]["constrained_repositories"], ["audit"])
+
+    def test_v2_rejects_wrong_budget_duplicate_repository_calls_and_reused_gate(self):
+        frozen = self.frozen_v2()
+        for budget in ({"max_calls": 2, "max_output_tokens": 2400}, {"max_calls": 4, "max_output_tokens": 2399}):
+            with self.subTest(budget=budget), self.assertRaises(PlatformError):
+                self.evaluation.checkpoint_sha256(frozen | {"budget": budget})
+        ordinary = self.arm(frozen, "ordinary", [False, False])
+        candidate = self.arm(frozen, "candidate", [True], [set(self.repos)])
+        extra = candidate["requests"][0] | {"request": "extra-model-request"}
+        candidate["requests"].append(extra)
+        with self.assertRaises(PlatformError):
+            self.evaluation.validate(frozen, ordinary, candidate)
+        candidate = self.arm(frozen, "candidate", [False, False], [set(self.repos), set(self.repos)])
+        candidate["attempts"][1]["gate"]["id"] = candidate["attempts"][0]["gate"]["id"]
+        with self.assertRaises(PlatformError):
+            self.evaluation.validate(frozen, ordinary, candidate)
+
+    def test_v2_counts_an_attributable_second_round_model_rejection_as_terminal_rework(self):
+        frozen = self.frozen_v2()
+        ordinary = self.arm(frozen, "ordinary", [False, False])
+        ordinary["attempts"].pop()
+        ordinary["requests"].pop()
+        call = ordinary["requests"][-1]
+        ordinary["development_failure"] = {"round": call["round"], "group": ordinary["attempts"][0]["group"],
+                                            "status": "failed", "test_environment": None, "receipt": {
+            "repositories": [], "model_receipt": {key: call[key] for key in (
+                "request", "repo", "input_tokens", "output_tokens", "finish_reason")},
+            "error": f"{call['repo']} · 本机模型响应格式不符合补丁要求",
+        }}
+        candidate = self.arm(frozen, "candidate", [True], [set(self.repos)])
+        result = self.evaluation.validate(frozen, ordinary, candidate)
+        self.assertTrue(result["eligible"])
+        arm = result["arms"]["ordinary"]
+        self.assertEqual((arm["outcome"], arm["calls"], arm["reworks"]), ("failed", 3, 1))
+        self.assertEqual(arm["development_failure"]["gate"], arm["attempts"][0]["gate"])
+        call["feedback_gate"] = frozen["gate"]
+        result = self.evaluation.validate(frozen, ordinary, candidate)
+        self.assertEqual(result["verdict"], "inconclusive")
+        self.assertFalse(result["eligible"])
 
     def test_duration_alone_does_not_promote_equal_verified_results(self):
         frozen = self.frozen()

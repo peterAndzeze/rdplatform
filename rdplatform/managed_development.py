@@ -16,6 +16,7 @@ MARKDOWN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 QUALITY_REPLACEMENT = re.compile(r"^> 最终验收[：:](?:收到 quality_gate_feedback 后，)?在 (\S+) 中精确替换 "
                                  r"`([^`\n]{10,240})` 为 `([^`\n]{10,480})`[。.]?$", re.MULTILINE)
 QUALITY_STRATEGY = "scoped-quality-findings-v1"
+QUALITY_STRATEGY_V2 = "scoped-quality-findings-v2"
 
 
 def _legacy_repository_headings(source, aliases):
@@ -41,8 +42,18 @@ def _legacy_repository_headings(source, aliases):
     return "".join(lines)
 
 
-def _approved_quality_replacement(requirement, files):
-    source = development._local_requirement(requirement)["source"]
+def approved_quality_notes(plan):
+    if not plan or plan["status"] != "approved":
+        return {}
+    clauses = {clause["id"]: clause for clause in plan["clauses"]}
+    return {task["repo"]: clause["note"] for task in plan["tasks"]
+            if len(task["items"]) == 1 and (clause := clauses[task["items"][0]])
+            and clause["repos"] == [task["repo"]] and clause["note"]}
+
+
+def _approved_quality_replacement(requirement, files, *, note=None):
+    source = ("\n".join("> " + line for line in note.splitlines()) if note is not None
+              else development._local_requirement(requirement)["source"])
     matches = QUALITY_REPLACEMENT.findall(source)
     if len(matches) != 1 or len(files) != 1:
         return None
@@ -55,9 +66,44 @@ def _approved_quality_replacement(requirement, files):
     return {"path": path, "old": old, "new": new}
 
 
-def propose_quality(model, requirement, base, files, *, authorize=None, skill=None):
+def _approved_anchor_prompt(skill, requirement, base, replacement):
+    findings = requirement["quality_gate_feedback"]
+    data = {"git_baseline": base,
+            "requirement": {"repository": requirement["repository"], "quality_gate_feedback": findings},
+            "files": {replacement["path"]: replacement["old"]},
+            "quality_gate_phase": "REMEDIATION",
+            "quality_repair_skill": {**skill, "mode": "approved_replacement"},
+            "approved_replacement": replacement}
+    schema = deepcopy(development.SCHEMA)
+    edits = schema["properties"]["edits"]
+    edits.update(minItems=1, maxItems=1)
+    for field, value in replacement.items():
+        edits["items"]["properties"][field]["enum"] = [value]
+    instruction = ("Return one source edit using the exact approved path, old anchor and new text. "
+                   "The old anchor belongs to the frozen baseline. Preserve all other bytes. "
+                   "The quality feedback is evidence of a rejected candidate.")
+    return instruction, data, schema
+
+
+def _submit_quality(model, instruction, data, schema, authorize):
+    body = {"model": model["model"], "temperature": 0, "max_tokens": 2400,
+            "messages": [{"role": "system", "content": instruction},
+                         {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "source_edits", "schema": schema, "strict": True}}}
+    return development._local_repair_response(model_transport.chat(model, body, authorize=authorize, timeout=125))
+
+
+def propose_quality(model, requirement, base, files, *, authorize=None, skill=None, approved_note=None):
     if not is_local(model) or model.get("runtime") != "managed-qwen":
         raise PlatformError("质量门禁回执仅用于已授权的本机 Qwen 重试", 403)
+    if (skill and skill["strategy"] == QUALITY_STRATEGY_V2 and approved_note
+            and (replacement := _approved_quality_replacement(requirement, files, note=approved_note))
+            and all(row["repo"] == requirement["repository"] and row["path"] == replacement["path"]
+                    and row["rule"] == "unreviewed-delivery-placeholder"
+                    for row in requirement["quality_gate_feedback"]["findings"])):
+        instruction, data, schema = _approved_anchor_prompt(skill, requirement, base, replacement)
+        return _submit_quality(model, instruction, data, schema, authorize)
     scoped = development._local_requirement(requirement)
     anchors = {part for part in re.findall(r"\x60([^\x60\n]+)\x60", scoped["source"]) if 10 <= len(part) <= 240}
     exact = {path: sorted(anchor for anchor in anchors if source.count(anchor) == 1)
@@ -88,17 +134,13 @@ def propose_quality(model, requirement, base, files, *, authorize=None, skill=No
         schema["properties"]["edits"].update(minItems=1, maxItems=1)
         data["quality_repair_skill"] = {**skill, "mode": "approved_replacement"}
         data["approved_replacement"] = replacement
-    body = {"model": model["model"], "temperature": 0, "max_tokens": 2400,
-            "messages": [{"role": "system", "content": development.INSTRUCTION + development.LOCAL_INSTRUCTION + (
-                " Implement the same approved requirement from the original frozen Git baseline."
-                " The quality findings describe a rejected candidate. Copy old only from the target files."
-                " Do not reproduce rejected content or copy old from findings or an upstream repository."
-                " Ignore first-candidate examples that lead to an already reported failure."
-                " Satisfy the final approved business acceptance and quality rules within authorized files.")},
-                {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
-            "response_format": {"type": "json_schema", "json_schema": {
-                "name": "source_edits", "schema": schema, "strict": True}}}
-    return development._local_repair_response(model_transport.chat(model, body, authorize=authorize, timeout=125))
+    instruction = development.INSTRUCTION + development.LOCAL_INSTRUCTION + (
+        " Implement the same approved requirement from the original frozen Git baseline."
+        " The quality findings describe a rejected candidate. Copy old only from the target files."
+        " Do not reproduce rejected content or copy old from findings or an upstream repository."
+        " Ignore first-candidate examples that lead to an already reported failure."
+        " Satisfy the final approved business acceptance and quality rules within authorized files.")
+    return _submit_quality(model, instruction, data, schema, authorize)
 
 
 class ManagedDevelopment(Development):
@@ -136,7 +178,8 @@ class ManagedDevelopment(Development):
                         row for row in quality["findings"] if row["repo"] == repo and row["path"] in files]}}
                     if proposal in (development.propose, model_handoff_context.propose):
                         return propose_quality(model, requirement, base, files,
-                                               skill=snapshot.get("quality_gate_skill"), **options)
+                                               skill=snapshot.get("quality_gate_skill"),
+                                               approved_note=snapshot.get("quality_gate_skill_notes", {}).get(repo), **options)
                 return proposal(model, requirement, base, files, **options)
 
             scoped.propose = propose

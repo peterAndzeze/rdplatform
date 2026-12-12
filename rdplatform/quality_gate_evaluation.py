@@ -16,6 +16,10 @@ CHECKPOINT_FIELDS = {"workspace", "project", "run", "requirement", "version", "g
                      "skill", "comment_sha256"}
 REQUEST_FIELDS = {"request", "repo", "round", "base", "paths", "model", "prompt_sha256", "max_output_tokens",
                   "input_tokens", "output_tokens", "finish_reason", "elapsed_ms", "feedback_gate", "feedback_group", "mode"}
+STRATEGY_V2 = "scoped-quality-findings-v2"
+V2_REPOSITORIES = 2
+V2_ROUNDS = 2
+V2_BUDGET = {"max_calls": V2_REPOSITORIES * V2_ROUNDS, "max_output_tokens": 2400}
 
 
 def _invalid(message):
@@ -95,6 +99,8 @@ def _checkpoint(frozen):
     if (not isinstance(skill, dict) or set(skill) != {"id", "version", "strategy"}
             or not _text(skill["id"]) or not _integer(skill["version"], 1) or not _text(skill["strategy"])):
         _invalid("质量修复对照缺少已固定的候选 Skill 和策略")
+    if skill["strategy"] == STRATEGY_V2 and (len(rows) != V2_REPOSITORIES or budget != V2_BUDGET):
+        _invalid("双仓质量修复对照必须冻结两个仓库、两轮调用和每次 2400 输出 token")
     return {**frozen, "paths": {repo: _paths(paths) for repo, paths in path_scope.items()}}, rows
 
 
@@ -108,6 +114,8 @@ def _requests(items, frozen, baseline, seen, modes):
     if not isinstance(items, list) or not 1 <= len(items) <= budget["max_calls"]:
         _invalid("质量修复对照缺少真实模型回执或调用次数超出预算")
     normalized = []
+    v2 = frozen["skill"]["strategy"] == STRATEGY_V2
+    slots = set()
     for item in items:
         if not isinstance(item, dict) or not REQUEST_FIELDS <= item.keys():
             _invalid("质量修复对照的模型回执不完整")
@@ -122,6 +130,11 @@ def _requests(items, frozen, baseline, seen, modes):
                 or not _integer(item["elapsed_ms"]) or not _text(item["finish_reason"], 40)
                 or _paths(item["paths"]) != frozen["paths"][repo]):
             _invalid("质量修复对照的实际请求模型、预算、授权或原始 Git 基线不匹配")
+        if v2:
+            slot = (item["round"], repo)
+            if item["round"] > frozen["failed_round"] + V2_ROUNDS or slot in slots:
+                _invalid("双仓质量修复对照每轮每仓只能调用一次本机模型")
+            slots.add(slot)
         seen.add(request)
         normalized.append({key: item[key] for key in REQUEST_FIELDS} | {"paths": frozen["paths"][repo]})
     return normalized
@@ -165,7 +178,7 @@ def _developed(attempt, rows, requests, frozen, feedback_gate, feedback_group):
     if any((item["feedback_gate"], item["feedback_group"]) != (feedback_gate, feedback_group)
            for item in by_request.values()):
         _invalid("质量修复对照的本机模型实际请求未引用对应轮次的失败回执")
-    constrained = False
+    constrained = []
     for item in development:
         repo = item["repo"]
         check, request_id = item.get("check"), item.get("request")
@@ -179,8 +192,9 @@ def _developed(attempt, rows, requests, frozen, feedback_gate, feedback_group):
                        for field in ("input_tokens", "output_tokens"))
                 or not set(_paths(item.get("files"))).issubset(frozen["paths"][repo])):
             _invalid("质量修复对照的候选提交没有对应的本机 Qwen 请求、原范围和检查通过回执")
-        constrained = constrained or actual["mode"] == "approved_replacement"
-    return constrained
+        if actual["mode"] == "approved_replacement":
+            constrained.append(repo)
+    return sorted(constrained)
 
 
 def _codes(receipt, group):
@@ -273,10 +287,11 @@ def _attempt(value, frozen, baseline, requests, previous):
             or previous and (previous["outcome"] != "gate_failed" or feedback_group == group["id"])):
         _invalid("质量修复对照未沿用同一原基线或未产生新的候选提交组")
     gate = value.get("gate")
+    v2 = frozen["skill"]["strategy"] == STRATEGY_V2
     if (not isinstance(gate, dict) or not _text(gate.get("id")) or gate["id"] == frozen["gate"] or not _text(gate.get("at"))
             or gate.get("policy") != frozen["policy"] or gate.get("input") != "git_archive"
             or not _integer(gate.get("round"), 1) or gate["round"] != round or gate.get("group") != group["id"]
-            or gate.get("retry_of") != feedback_gate
+            or gate.get("retry_of") != feedback_gate or (v2 and gate["id"] == feedback_gate)
             or gate.get("commits") != group["commits"] or not quality_gates._valid_checks(gate, set(rows))):
         _invalid("质量修复对照缺少同轮次固定提交组的真实安全门禁")
     _checks(value, group, rows, frozen)
@@ -285,10 +300,13 @@ def _attempt(value, frozen, baseline, requests, previous):
     attributable = not gate.get("findings_truncated") and all(
         item["line"] > 0 and item["path"] in frozen["paths"][item["repo"]] for item in gate["findings"]
     )
-    return {"round": round, "group": group["id"], "commits": group["commits"], "gate": gate["id"],
-            "gate_sha256": _digest(gate), "retry_of": feedback_gate, "gate_passed": gate["passed"],
-            "passed": outcome == "passed", "outcome": outcome, "attributable": attributable,
-            "release": release, "rollback": rollback, "constrained": constrained}
+    receipt = {"round": round, "group": group["id"], "commits": group["commits"], "gate": gate["id"],
+               "gate_sha256": _digest(gate), "retry_of": feedback_gate, "gate_passed": gate["passed"],
+               "passed": outcome == "passed", "outcome": outcome, "attributable": attributable,
+               "release": release, "rollback": rollback, "constrained": bool(constrained)}
+    if v2:
+        receipt["constrained_repositories"] = constrained
+    return receipt
 
 
 PATCH_ERRORS = ("本机模型响应格式不符合补丁要求", "本机模型响应缺少补丁内容", "模型返回了无效的变更格式",
@@ -358,10 +376,17 @@ def _arm(arm, expected_skill, frozen, baseline, checkpoint, seen):
             outcome = "failed"
     if expected_skill and not any(row["constrained"] for row in attempts):
         outcome = "inconclusive"
-    return {"outcome": outcome, "passed": outcome == "passed", "first_round_passed": bool(attempts and attempts[0]["passed"]),
-            "attempts": attempts, "development_failure": rejection, "reworks": max(0, len(rounds) - 1), "calls": len(requests),
-            "output_tokens": sum(item["output_tokens"] for item in requests), "requests": requests, "elapsed_ms": elapsed,
-            "skill": expected_skill, "boundary": _boundary(arm.get("boundary"), frozen)}
+    v2 = frozen["skill"]["strategy"] == STRATEGY_V2
+    constrained = terminal["constrained_repositories"] if v2 and terminal else []
+    if v2 and expected_skill and outcome == "passed" and constrained != sorted(baseline):
+        outcome = "inconclusive"
+    evidence = {"outcome": outcome, "passed": outcome == "passed", "first_round_passed": bool(attempts and attempts[0]["passed"]),
+                "attempts": attempts, "development_failure": rejection, "reworks": max(0, len(rounds) - 1), "calls": len(requests),
+                "output_tokens": sum(item["output_tokens"] for item in requests), "requests": requests, "elapsed_ms": elapsed,
+                "skill": expected_skill, "boundary": _boundary(arm.get("boundary"), frozen)}
+    if v2:
+        evidence["constrained_repositories"] = constrained
+    return evidence
 
 
 def _decision(ordinary, candidate):

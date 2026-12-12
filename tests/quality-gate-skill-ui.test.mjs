@@ -96,3 +96,73 @@ test("approved and rolled back states show recorded attribution without exposing
   assert.match(improvements.qualityGateSkillCard(project, historical, ui), /回退记录 · 回退测试员/);
   assert.equal(improvements.qualityGateSkillDialog("rollback_quality_gate_skill", request, historical, ui), undefined);
 });
+
+test("separate strategy versions preserve v1 history and show observed two-repository v2 evidence", () => {
+  const v1 = skill({id: "QS-v1", version: 1, status: "active", strategy: "scoped-quality-findings-v1",
+    evaluation: evaluation({id: "QE-v1", status: "failed"})});
+  const v2Report = {...evaluation().report, duration_delta_ms: 760, arms: {
+    ordinary: evaluation().report.arms.ordinary,
+    candidate: {...evaluation().report.arms.candidate, elapsed_ms: 4627,
+      requests: [{elapsed_ms: 1010, input_tokens: 419}, {elapsed_ms: 1250, input_tokens: 424}],
+      attempts: [{group: "CG-v2", gate: "QG-v2", passed: true, release: "TD-v2", constrained_repositories: ["audit", "orders"], commits: [
+        {repo: "audit", commit: "a".repeat(40)}, {repo: "orders", commit: "b".repeat(40)},
+      ]}]},
+  }};
+  const v2 = skill({id: "QS-v2", version: 2, strategy: "scoped-quality-findings-v2",
+    status: "pending_approval", evaluation: evaluation({id: "QE-v2", report: v2Report})});
+  const data = state({active: v1.id, entry: v2});
+  data.quality_gate_skills[project].versions.unshift(v1);
+  const html = improvements.qualityGateSkillCard(project, data, ui);
+  for (const value of ['data-quality-gate-skill="QS-v1"', 'data-quality-gate-skill="QS-v2"', "修复策略 v1", "修复策略 v2",
+    "QE-v1", "QE-v2", "逐仓评测证据", "audit", "orders", "CG-v2", "a".repeat(40), "单次耗时观察", "0.760 秒"]) {
+    assert.ok(html.includes(value), value);
+  }
+  const [legacy, modern] = html.split('data-quality-gate-skill="QS-v2"');
+  assert.doesNotMatch(legacy, /修复约束/);
+  assert.match(modern, /修复约束/);
+  assert.equal(modern.match(/已应用约束/g).length, 2);
+  assert.match(modern, /模型耗时（秒）/);
+  assert.match(modern, /其他环节（秒）/);
+  assert.match(modern, /2\.260 2\.367 843/);
+  assert.doesNotMatch(legacy, /其他环节（秒）/);
+  v2Report.arms.candidate.requests.pop();
+  assert.doesNotMatch(improvements.qualityGateSkillCard(project, data, ui), /其他环节（秒）/);
+});
+
+test("v2 offers only independently reviewed failures eligible for its two-repository constraints", () => {
+  const allowed = {...other, v2_eligible: true};
+  const excluded = {...other, run: "req-other-holdout-v1", requirement: "REQ-OTHER-HOLDOUT", group: "CG-OTHER", v2_eligible: false};
+  const data = state({entry: skill({strategy: "scoped-quality-findings-v2"}), holdouts: [allowed, excluded]});
+  data.runs[excluded.run] = {key: excluded.run};
+  const card = improvements.qualityGateSkillCard(project, data, ui);
+  assert.match(card, /REQ-HOLDOUT/);
+  assert.doesNotMatch(card, /REQ-OTHER-HOLDOUT/);
+  assert.equal(improvements.qualityGateSkillDialog("evaluate_quality_gate_skill",
+    {project, skill: "QS-1", run: excluded.run, gate: excluded.gate}, data, ui), undefined);
+});
+
+test("the scoped source can propose v2 independently while retaining its registered v1", () => {
+  const v1 = "scoped-quality-findings-v1";
+  const v2 = "scoped-quality-findings-v2";
+  const source = {...primary, can_propose: false, variants: [
+    {strategy: v1, available: false, skill: "QS-v1"}, {strategy: v2, available: true, skill: null},
+  ]};
+  const run = {key: primary.run, requirement: primary.requirement, quality_gate: {skill_source: source}};
+  const data = state();
+  data.runs[run.key] = run;
+  data.requirements = {[primary.requirement]: {project}};
+  const ledger = data.quality_gate_skills[project];
+  ledger.can_manage = true;
+
+  const html = improvements.qualityGateSkillSource(run, ui, project, ledger);
+  assert.match(html, /#capability\/P-GATE\/QS-v1/);
+  assert.match(html, /data-quality-skill-strategy="scoped-quality-findings-v2"/);
+  assert.match(html, /生成修复策略 v2候选/);
+  assert.doesNotMatch(html, /生成修复策略 v1候选/);
+  const payload = {run: run.key, gate: primary.gate, strategy: v2};
+  assert.deepEqual(improvements.qualityGateSkillDialog("propose_quality_gate_skill", payload, data, ui).payload, payload);
+  assert.equal(improvements.qualityGateSkillDialog("propose_quality_gate_skill", {...payload, strategy: v1}, data, ui), undefined);
+  ledger.can_manage = false;
+  assert.doesNotMatch(improvements.qualityGateSkillSource(run, ui, project, ledger), /生成修复策略 v2候选/);
+  assert.equal(improvements.qualityGateSkillDialog("propose_quality_gate_skill", payload, data, ui), undefined);
+});

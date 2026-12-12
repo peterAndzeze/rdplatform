@@ -19,7 +19,11 @@ ACTIONS = {PROPOSE, EVALUATE, APPROVE, ROLLBACK}
 LEDGER = "quality_gate_skills"
 BASELINE = "baseline"
 STRATEGY = "scoped-quality-findings-v1"
+STRATEGY_V2 = quality_gate_evaluation.STRATEGY_V2
+STRATEGIES = (STRATEGY, STRATEGY_V2)
 REPAIR_RULES = {"unreviewed-delivery-placeholder", "private-key-pem"}
+V2_RULE = "unreviewed-delivery-placeholder"
+V2_BASELINE_REQUIRED = "v2 独立对照使用普通修复基线，请先回退当前正在启用的 Skill"
 
 
 def _digest(data):
@@ -61,9 +65,40 @@ def _rule_scope(run, gate):
             "rules": sorted({item["rule"] for item in gate["findings"]})}
 
 
+def _source_versions(ledger, run_key, gate_id):
+    return {row["strategy"]: row for row in ledger["versions"].values()
+            if (row["source"]["run"], row["source"]["gate"]) == (run_key, gate_id)}
+
+
 def _scope_covers(scope, current):
     return (scope["policy"] == current["policy"] and scope["repositories"] == current["repositories"]
             and set(current["rules"]) <= set(scope["rules"]))
+
+
+def _v2_source(scope):
+    return len(scope["repositories"]) == quality_gate_evaluation.V2_REPOSITORIES and V2_RULE in scope["rules"]
+
+
+def _shared_rules(run, gate):
+    repositories = set(access.repositories(run))
+    if len(repositories) != quality_gate_evaluation.V2_REPOSITORIES:
+        return []
+    failed = {check["repo"] for check in gate.get("checks", ()) if check.get("passed") is False}
+    if not repositories <= failed:
+        return []
+    by_repo = {repo: {finding["rule"] for finding in gate["findings"]
+                     if finding["repo"] == repo and finding["line"] > 0} for repo in repositories}
+    return sorted(set.intersection(*by_repo.values()))
+
+
+def _v2_holdout(run, gate):
+    design = run.get("requirement_design") or {}
+    return (design.get("status") == "approved" and V2_RULE in _shared_rules(run, gate)
+            and all(finding["rule"] == V2_RULE for finding in gate["findings"]))
+
+
+def _comparison_supported(ledger, row):
+    return row["strategy"] != STRATEGY_V2 or ledger["active"] == BASELINE
 
 
 def current_pin(state, run, pin):
@@ -77,7 +112,8 @@ def active_skill(state, run):
     ledger = _view_ledger(state, access.project_for_run(state, run))
     row = ledger["versions"].get(ledger["active"])
     failed = quality_gates.failure(state, run)
-    if row and row["status"] == "active" and failed and _scope_covers(row["scope"], _rule_scope(run, failed)):
+    if (row and row["status"] == "active" and failed and _scope_covers(row["scope"], _rule_scope(run, failed))
+            and (row["strategy"] != STRATEGY_V2 or _v2_holdout(run, failed))):
         return _pin(row)
 
 
@@ -125,15 +161,21 @@ def _recovered(state, run, failed, release):
 
 def source_option(state, run):
     """Read-side enrolment preview; mutations additionally recheck installed artifacts."""
-    if not deployments.release_eligible(run):
-        return None
-    release = promotions.current_test_release(state, run)
+    project = access.project_for_run(state, run)
+    ledger = _view_ledger(state, project)
+    current = promotions.current_test_release(state, run) if deployments.release_eligible(run) else None
+    archived = state.get("test_environments", {}).get(project, {}).get("releases", {})
     for gate in reversed(run.get(quality_gates.RECEIPTS, ())):
+        previous = _source_versions(ledger, run["key"], gate["id"])
+        donor = previous.get(STRATEGY)
+        release = archived.get(donor["source"]["deployment"]) if donor else current
         if captured := _recovered(state, run, gate, release):
-            source = captured[0]
-            existing = next((row["id"] for row in _view_ledger(state, access.project_for_run(state, run))["versions"].values()
-                             if row["source"]["gate"] == source["gate"]), None)
-            return {**source, "skill": existing, "can_propose": existing is None}
+            source, scope, _ = captured
+            existing = {strategy: row["id"] for strategy, row in previous.items()}
+            variants = [{"strategy": strategy, "skill": existing.get(strategy),
+                         "available": strategy not in existing and (strategy == STRATEGY or _v2_source(scope))}
+                        for strategy in STRATEGIES]
+            return {**source, "skill": existing.get(STRATEGY), "can_propose": STRATEGY not in existing, "variants": variants}
 
 
 def _check_installed(platform, state, project, release):
@@ -155,23 +197,30 @@ def _recheck_source(platform, state, project, row):
 
 
 def _propose(db, state, actor, payload, platform):
-    if payload.keys() != {"run", "gate"}:
+    strategy = payload.get("strategy", STRATEGY)
+    if payload.keys() not in ({"run", "gate"}, {"run", "gate", "strategy"}) or strategy not in STRATEGIES:
         raise PlatformError("请选择已复核并部署通过的质量门禁修复来源", 400)
     run = entity(state["runs"], payload.get("run"), "交付")
     project = access.project_for_run(state, run)
     actor = _owner(db, state, actor, project)
     ledger = _view_ledger(state, project)
-    for row in ledger["versions"].values():
-        if (row["source"]["run"], row["source"]["gate"]) == (run["key"], payload.get("gate")):
-            _recheck_source(platform, state, project, row)
-            return _public_version(ledger, row, manage=True)
-    release = promotions.current_test_release(state, run) if deployments.release_eligible(run) else None
-    data = _recovered(state, run, _gate(run, payload.get("gate")), release)
-    if not data:
-        raise PlatformError("该复核失败尚无由本机 Qwen 修复并通过固定组测试部署的证据", 409)
-    _check_installed(platform, state, project, release)
-    source, scope, fingerprint = data
-    row = {"id": "QSK-" + uuid4().hex, "version": len(ledger["versions"]) + 1, "strategy": STRATEGY,
+    previous = _source_versions(ledger, run["key"], payload.get("gate"))
+    if existing := previous.get(strategy):
+        _recheck_source(platform, state, project, existing)
+        return _public_version(ledger, existing, manage=True)
+    if strategy == STRATEGY_V2 and (donor := previous.get(STRATEGY)):
+        _recheck_source(platform, state, project, donor)
+        source, scope, fingerprint = deepcopy(donor["source"]), deepcopy(donor["scope"]), donor["source_sha256"]
+    else:
+        release = promotions.current_test_release(state, run) if deployments.release_eligible(run) else None
+        data = _recovered(state, run, _gate(run, payload.get("gate")), release)
+        if not data:
+            raise PlatformError("该复核失败尚无由本机 Qwen 修复并通过固定组测试部署的证据", 409)
+        source, scope, fingerprint = data
+        _check_installed(platform, state, project, release)
+    if strategy == STRATEGY_V2 and not _v2_source(scope):
+        raise PlatformError("v2 候选需要双仓交付及未审查占位符的已复核修复证据", 409)
+    row = {"id": "QSK-" + uuid4().hex, "version": len(ledger["versions"]) + 1, "strategy": strategy,
            "status": "pending_evaluation", "created_at": now(), "created_by": _actor(actor),
            "source": source, "scope": scope, "source_sha256": fingerprint, "evaluations": []}
     ledger["versions"][row["id"]] = row
@@ -188,7 +237,8 @@ def _holdout_view(state, run):
     if writeback.get("status") != "posted" or writeback.get("stage") != "confirmed":
         return None
     return {"run": run["key"], "requirement": run["requirement"], "version": run["version"], "gate": gate["id"],
-            "group": gate["group"], "scope": _rule_scope(run, gate),
+            "group": gate["group"], "scope": _rule_scope(run, gate), "shared_rules": _shared_rules(run, gate),
+            "v2_eligible": _v2_holdout(run, gate),
             "issue": {key: issue["snapshot"][key] for key in ("number", "repository", "url", "revision")}}
 
 
@@ -200,6 +250,10 @@ def _freeze(db, state, actor, platform, project, row, run, gate_id):
             or (source_issue["repository"], source_issue["number"]) == (holdout["issue"]["repository"], holdout["issue"]["number"])
             or not _scope_covers(row["scope"], holdout["scope"])):
         raise PlatformError("请选择同一项目、不同需求及提交组的已复核独立失败交付", 409)
+    v2 = row["strategy"] == STRATEGY_V2
+    gate = quality_gates.failure(state, run)
+    if v2 and (not gate or not _v2_holdout(run, gate)):
+        raise PlatformError("v2 对照需要已批准的设计及两仓实际命中同一未审查占位符规则的失败回执", 409)
     quality_gates.prepare_retry(db, state, run, actor, {"run": run["key"], "gate": gate_id})
     configuration = run["workflow"]["development"]
     model = configuration["model"]
@@ -207,17 +261,17 @@ def _freeze(db, state, actor, platform, project, row, run, gate_id):
     if not current or model_descriptor(current) != model or state["workspace"] not in current["workspaces"]:
         raise PlatformError("独立对照必须沿用原任务固定的受管本机 Qwen", 409)
     platform.development.check_current_scope(state["workspace"], run["tasks"], configuration)
-    gate = quality_gates.failure(state, run)
     paths = {entry["repo"]: list(entry["paths"]) for entry in configuration.get("repositories", ())}
     integration = configuration.get("integration") or {}
-    if len(paths) < 2 or not integration.get("sha256"):
+    if len(paths) < 2 or (v2 and paths.keys() != set(access.repositories(run))) or not integration.get("sha256"):
         raise PlatformError("独立对照需要固定的多仓授权文件和验收脚本", 409)
+    budget = dict(quality_gate_evaluation.V2_BUDGET) if v2 else {"max_calls": len(paths), "max_output_tokens": 2400}
     return {"workspace": state["workspace"], "project": project, "run": run["key"], "requirement": run["requirement"],
             "version": run["version"], "gate": gate_id, "failed_round": gate["round"],
             "failed_group": quality_gates.group(state["workspace"], run),
             "receipt_sha256": _digest(gate), "policy": gate["policy"],
             "acceptance_sha256": integration["sha256"], "smoke_sha256": _smoke_sha256(platform),
-            "model": model, "paths": paths, "budget": {"max_calls": len(paths), "max_output_tokens": 2400},
+            "model": model, "paths": paths, "budget": budget,
             "skill": _pin(row), "comment_sha256": _digest(_issue(state, run)["writeback"])}
 
 
@@ -249,10 +303,14 @@ def _public_version(ledger, row, *, manage):
         if key in row:
             data[key] = row[key]
     valid_generation = bool(last and (last["generation"], last["active"]) == (ledger["generation"], ledger["active"]))
+    supported = _comparison_supported(ledger, row)
+    if not supported and row["status"] in {"pending_evaluation", "pending_approval"}:
+        data["evaluation_blocked_reason"] = V2_BASELINE_REQUIRED
     return {**data, "evaluation": _public_job(last) if last else None,
             "evaluations": [_public_job(job) for job in row["evaluations"]],
-            "can_evaluate": bool(manage and row["status"] == "pending_evaluation" and (not last or last["status"] != "queued")),
-            "can_approve": bool(manage and row["status"] == "pending_approval" and valid_generation),
+            "can_evaluate": bool(manage and supported and row["status"] == "pending_evaluation"
+                                 and (not last or last["status"] != "queued")),
+            "can_approve": bool(manage and supported and row["status"] == "pending_approval" and valid_generation),
             "can_rollback": bool(manage and ledger["active"] == row["id"] and row["status"] == "active")}
 
 
@@ -267,6 +325,8 @@ def _evaluate(db, state, actor, payload, platform):
     if payload.keys() != {"project", "skill", "run", "gate"}:
         raise PlatformError("请选择 Skill 和独立失败交付", 400)
     project, actor, ledger, row = _lookup(db, state, actor, payload)
+    if not _comparison_supported(ledger, row):
+        raise PlatformError(V2_BASELINE_REQUIRED, 409)
     run = entity(state["runs"], payload.get("run"), "独立交付")
     if last := _last_job(row):
         if last["status"] == "queued" and (last["frozen"]["run"], last["frozen"]["gate"]) == (run["key"], payload["gate"]):
@@ -301,6 +361,8 @@ def complete_evaluation(db, state, platform, evaluation_id, ordinary, candidate)
     ledger = _view_ledger(state, project)
     row = ledger["versions"][job["skill"]]
     frozen = job["frozen"]
+    if not _comparison_supported(ledger, row):
+        raise PlatformError(V2_BASELINE_REQUIRED, 409)
     if (job["status"] != "queued" or row["status"] != "pending_evaluation" or _last_job(row) != job
             or (job["generation"], job["active"]) != (ledger["generation"], ledger["active"])
             or job["checkpoint_sha256"] != quality_gate_evaluation.checkpoint_sha256(frozen)):
@@ -329,6 +391,8 @@ def _approve(db, state, actor, payload, platform):
     if payload.keys() != {"project", "skill", "evaluation"}:
         raise PlatformError("请选择待审批 Skill 及独立对照", 400)
     project, actor, ledger, row = _lookup(db, state, actor, payload)
+    if not _comparison_supported(ledger, row):
+        raise PlatformError(V2_BASELINE_REQUIRED, 409)
     job = _last_job(row)
     if (not job or row["status"] != "pending_approval" or job["status"] != "passed" or job["id"] != payload["evaluation"]
             or (job["generation"], job["active"]) != (ledger["generation"], ledger["active"])):

@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import patch
 
@@ -53,3 +54,34 @@ class QualityGateSkillPromptTest(unittest.TestCase):
             self.assertEqual(edits["old"]["enum"], [self.old])
             self.assertEqual(edits["new"]["enum"], [self.new])
             self.assertEqual(payload["max_tokens"], 2400)
+
+    def test_v2_sends_only_reviewed_anchor_to_same_qwen_budget_and_preserves_public_scope(self):
+        def captured(requirement, files, **strategy):
+            with (patch.object(managed_development, "is_local", return_value=True),
+                  patch.object(managed_development.model_transport, "chat") as chat,
+                  patch.object(managed_development.development, "_local_repair_response", return_value=({}, {}))):
+                managed_development.propose_quality(self.model, requirement, "same-base", files, **strategy)
+                return chat.call_args.args[1]
+
+        skill = {**self.skill, "version": 2, "strategy": "scoped-quality-findings-v2"}
+        note = f"最终验收：在 {self.path} 中精确替换 `{self.old}` 为 `{self.new}`。"
+        requirement = {**self.requirement, "source": self.requirement["source"] + "\n不要把首轮讨论重复发给模型。",
+                       "checked_dependencies": {"inventory": {"files": {"service.py": "upstream code not needed"}}}}
+        ordinary = captured(requirement, self.files)
+        candidate = captured(requirement, self.files, skill=skill, approved_note=note)
+        sent = json.loads(candidate["messages"][-1]["content"])
+        self.assertEqual(candidate["max_tokens"], ordinary["max_tokens"])
+        self.assertEqual(sent["files"], {self.path: self.old})
+        self.assertEqual(sent["requirement"]["quality_gate_feedback"], requirement["quality_gate_feedback"])
+        self.assertEqual(sent["quality_repair_skill"], {**skill, "mode": "approved_replacement"})
+        self.assertNotIn("checked_dependencies", sent["requirement"])
+        self.assertLess(len(candidate["messages"][-1]["content"]), len(ordinary["messages"][-1]["content"]))
+        self.assertEqual(captured(requirement, self.files, skill=skill), ordinary)
+
+    def test_review_notes_are_from_single_adopted_clause_in_approved_plan(self):
+        plan = {"status": "approved", "clauses": [
+            {"id": "p1", "repos": ["orders"], "note": "approved order"},
+            {"id": "p2", "repos": ["inventory"], "note": "approved inventory"},
+        ], "tasks": [{"repo": "orders", "items": ["p1"]}, {"repo": "inventory", "items": ["p1", "p2"]}]}
+        self.assertEqual(managed_development.approved_quality_notes(plan), {"orders": "approved order"})
+        self.assertEqual(managed_development.approved_quality_notes({**plan, "status": "draft"}), {})

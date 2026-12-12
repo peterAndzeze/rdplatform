@@ -116,6 +116,8 @@ export const qualityGateSkillActions = new Set(["propose_quality_gate_skill", "e
   "approve_quality_gate_skill", "rollback_quality_gate_skill"]);
 
 const qualityGateSkillStatuses = {pending_evaluation: "待独立评测", pending_approval: "待人工审批", active: "已启用", inactive: "已停用"};
+const qualityGateStrategyV2 = "scoped-quality-findings-v2";
+const qualityGateStrategies = {"scoped-quality-findings-v1": "修复策略 v1", [qualityGateStrategyV2]: "修复策略 v2"};
 
 function qualityGateSkillRoute(project, skill) {
   return `capability/${encodeURIComponent(project)}/${encodeURIComponent(skill)}`;
@@ -145,11 +147,19 @@ export function qualityGateSkillSource(run, ui, project, ledger) {
   const source = run.quality_gate?.skill_source;
   if (!source) return "";
   const {card, btn, link, esc} = ui;
-  const candidate = ledger?.versions.find(item => item.source.run === run.key && item.source.gate === source.gate);
-  const controls = btn("生成待评测 Skill", "ui:propose_quality_gate_skill", {run: run.key, gate: source.gate},
+  const candidate = !source.variants && ledger?.versions.find(item => item.source.run === run.key && item.source.gate === source.gate);
+  const payload = {run: run.key, gate: source.gate};
+  const controls = source.variants ? "" : btn("生成待评测 Skill", "ui:propose_quality_gate_skill", payload,
     "primary small", source.can_propose === true && !candidate);
+  const variants = (source.variants ?? []).map(variant => {
+    const label = qualityGateStrategies[variant.strategy] ?? variant.strategy;
+    return `<div class="actions rail-item" data-quality-skill-strategy="${esc(variant.strategy)}"><p>${esc(label)}</p>
+      ${variant.skill && project ? link(`查看 ${label} 的 Skill`, qualityGateSkillRoute(project, variant.skill), "small") : ""}
+      ${btn(`生成${label}候选`, "ui:propose_quality_gate_skill", {...payload, strategy: variant.strategy}, "primary small",
+        ledger?.can_manage === true && variant.available === true && !variant.skill)}</div>`;
+  }).join("");
   return `<div id="${esc(qualityGateRoute(run, "skill-source"))}" tabindex="-1">${card("质量门禁修复来源",
-    qualityGateSkillProvenance(source, ui) + (candidate && project
+    qualityGateSkillProvenance(source, ui) + variants + (candidate && project
       ? link("查看关联 Skill", qualityGateSkillRoute(project, candidate.id), "small") : ""), controls)}</div>`;
 }
 
@@ -162,21 +172,51 @@ function qualityGateSkillHoldouts(version, ledger, data) {
   if (version.can_evaluate !== true) return [];
   const used = new Set((version.evaluations ?? []).map(row => row.requirement));
   return (ledger.holdouts ?? []).filter(row => row.requirement !== version.source.requirement && row.group !== version.source.group &&
+    (version.strategy !== qualityGateStrategyV2 || row.v2_eligible === true) &&
     !used.has(row.requirement) && Object.hasOwn(data.runs, row.run) && (!version.scope || row.scope &&
       row.scope.policy === version.scope.policy && row.scope.repositories.join("\n") === version.scope.repositories.join("\n") &&
       row.scope.rules.every(rule => version.scope.rules.includes(rule))));
 }
 
-function qualityGateSkillMetrics(evaluation, data, {esc, table, link}) {
+function qualityGateTiming(arms, esc, table) {
+  const rows = [];
+  for (const [label, arm] of arms) {
+    const calls = arm.requests;
+    if (!Array.isArray(calls) || !calls.length || calls.length !== arm.calls ||
+        !Number.isSafeInteger(arm.elapsed_ms) || !calls.every(call =>
+          Number.isSafeInteger(call?.elapsed_ms) && call.elapsed_ms >= 0 &&
+          Number.isSafeInteger(call.input_tokens) && call.input_tokens > 0)) continue;
+    const model = calls.reduce((sum, call) => sum + call.elapsed_ms, 0);
+    if (model > arm.elapsed_ms) continue;
+    const tokens = calls.reduce((sum, call) => sum + call.input_tokens, 0);
+    rows.push([esc(label), (model / 1000).toFixed(3), ((arm.elapsed_ms - model) / 1000).toFixed(3), esc(tokens)]);
+  }
+  if (!rows.length) return "";
+  return `<details class="details"><summary>耗时与模型输入</summary>
+    ${table(["方案", "模型耗时（秒）", "其他环节（秒）", "输入 Token"], rows)}
+    <p class="micro">其他环节耗时为总耗时扣除本机模型调用时间，包含岗位交接、检查、部署和等待。</p></details>`;
+}
+
+function qualityGateSkillMetrics(evaluation, data, {esc, table, link}, strategy) {
   if (!evaluation) return "";
   const states = {queued: "已固定，等待本机评测", running: "评测中", passed: "评测已归档", completed: "评测已归档", failed: "评测已归档"};
   const report = evaluation.report;
-  const arms = [["普通重试", report?.arms?.ordinary], ["候选 Skill", report?.arms?.candidate]].filter(([, arm]) => arm);
+  const candidate = qualityGateStrategies[strategy] ?? "候选 Skill";
+  const arms = [["普通重试", report?.arms?.ordinary], [candidate, report?.arms?.candidate]].filter(([, arm]) => arm);
   const metrics = arms.length ? table(["方案", "首轮通过", "返工次数", "耗时（秒）", "模型调用", "输出 Token"], arms.map(([label, arm]) => [
     esc(label), typeof arm.first_round_passed === "boolean" ? arm.first_round_passed ? "通过" : "未通过" : "未记录",
     esc(arm.reworks ?? "未记录"), Number.isFinite(arm.elapsed_ms) ? esc((arm.elapsed_ms / 1000).toFixed(3)) : "未记录",
     esc(arm.calls ?? "未记录"), esc(arm.output_tokens ?? "未记录"),
   ])) : "";
+  const attempts = arms.flatMap(([label, arm]) => (arm.attempts ?? []).map(attempt => [label, attempt]));
+  const hasConstraints = attempts.some(([, attempt]) => Array.isArray(attempt.constrained_repositories));
+  const coverage = attempts.flatMap(([label, attempt]) => (attempt.commits ?? []).map(row => [
+    esc(label), esc(attempt.round ?? "—"), esc(row.repo), `<code class="mono">${esc(row.commit)}</code>`,
+    `<code class="mono">${esc(attempt.group)}</code>`, `<code class="mono">${esc(attempt.gate)}</code>`,
+    ...(hasConstraints ? [Array.isArray(attempt.constrained_repositories)
+      ? attempt.constrained_repositories.includes(row.repo) ? "已应用约束" : "未应用约束" : "未记录"] : []),
+  ]));
+  const observed = report?.duration_delta_ms;
   const followup = evaluation.run && Object.hasOwn(data.runs, evaluation.run)
     ? link("查看独立评测的失败回执", qualityGateRoute({key: evaluation.run}, evaluation.gate), "small") : "";
   return `<div class="rail-item"><h4>独立评测</h4>
@@ -188,6 +228,11 @@ function qualityGateSkillMetrics(evaluation, data, {esc, table, link}) {
     ${evaluation.budget ? `<p class="micro">每组预算 ${esc(evaluation.budget.max_calls)} 次调用 · 每次最多 ${esc(evaluation.budget.max_output_tokens)} 输出 Token</p>` : ""}
     ${report?.report_sha256 ? `<p class="micro">评测回执 SHA-256 <code class="mono">${esc(report.report_sha256)}</code></p>` : ""}
     ${metrics ? `<p class="micro">本机 Qwen · 固定失败输入对照</p>${metrics}` : ""}
+    ${Number.isFinite(observed) ? `<p class="micro">单次耗时观察 · 候选减普通重试 ${esc((observed / 1000).toFixed(3))} 秒</p>` : ""}
+    ${qualityGateTiming(arms, esc, table)}
+    ${report?.verdict === "equivalent" ? '<p class="micro">两组均通过且返工次数相同。单次耗时差不作为启用依据。</p>' : ""}
+    ${coverage.length ? `<details class="details"><summary>逐仓评测证据</summary>
+      ${table(["方案", "轮次", "仓库", "提交", "提交组", "门禁回执", ...(hasConstraints ? ["修复约束"] : [])], coverage)}</details>` : ""}
     ${report ? `<p>${report.eligible ? "达到晋升条件" : "未达到晋升条件"}</p>` : ""}
     ${evaluation.error ? `<p class="body-text">${esc(evaluation.error)}</p>` : ""}${followup}</div>`;
 }
@@ -210,12 +255,14 @@ export function qualityGateSkillCard(project, data, ui) {
     const earlier = (version.evaluations ?? []).filter(item => item.id !== version.evaluation?.id);
     return `<article class="rail-item" id="${esc(qualityGateSkillRoute(project, version.id))}" tabindex="-1" data-quality-gate-skill="${esc(version.id)}">
       <div class="actions"><h3>${esc(version.id)} · v${esc(version.version)}</h3>${badge(qualityGateSkillStatuses[version.status] ?? version.status)}</div>
+      ${version.strategy ? `<p class="micro">${esc(qualityGateStrategies[version.strategy] ?? version.strategy)}</p>` : ""}
       ${qualityGateSkillProvenance(version.source, ui, data.runs)}
       ${version.scope ? `<p class="micro">适用范围 ${esc(version.scope.policy)} · ${esc(version.scope.repositories.join("、"))}
         · ${esc(version.scope.rules.join("、"))}</p>` : ""}
-      ${qualityGateSkillMetrics(version.evaluation, data, ui)}
+      ${qualityGateSkillMetrics(version.evaluation, data, ui, version.strategy)}
       ${earlier.length ? `<details class="details"><summary>历史独立评测</summary>
-        ${[...earlier].reverse().map(item => qualityGateSkillMetrics(item, data, ui)).join("")}</details>` : ""}
+        ${[...earlier].reverse().map(item => qualityGateSkillMetrics(item, data, ui, version.strategy)).join("")}</details>` : ""}
+      ${version.evaluation_blocked_reason ? `<p class="body-text">${esc(version.evaluation_blocked_reason)}</p>` : ""}
       ${holdouts ? `<h4>可选独立需求</h4>${holdouts}` : version.can_evaluate ? empty("暂无具备固定失败回执的独立需求。") : ""}
       ${approval?.actor ? `<p class="micro">审批记录 · ${esc(approval.actor.name || approval.actor.id)} · ${esc(time(approval.at))}
         ${approval.evaluation ? ` · <code class="mono">${esc(approval.evaluation)}</code>` : ""}</p>` : ""}
@@ -232,9 +279,18 @@ export function qualityGateSkillDialog(action, payload, data, ui) {
   if (action === "propose_quality_gate_skill") {
     const run = data.runs[payload.run];
     const source = run?.quality_gate?.skill_source;
-    if (source?.can_propose !== true || source.gate !== payload.gate) return;
-    return dialog("生成质量门禁修复候选", action, qualityGateSkillProvenance(source, ui, data.runs),
-      {run: run.key, gate: source.gate}, "生成待评测 Skill");
+    if (!source || source.gate !== payload.gate) return;
+    const target = {run: run.key, gate: source.gate};
+    let strategy = "";
+    if (source.variants) {
+      const project = data.requirements?.[run.requirement]?.project;
+      const variant = source.variants.find(row => row.strategy === payload.strategy);
+      if (data.quality_gate_skills?.[project]?.can_manage !== true || variant?.available !== true || variant.skill) return;
+      target.strategy = variant.strategy;
+      strategy = qualityGateStrategies[variant.strategy] ?? variant.strategy;
+    } else if (source.can_propose !== true || payload.strategy) return;
+    return dialog("生成质量门禁修复候选", action, (strategy ? `<p>${esc(strategy)}</p>` : "") +
+      qualityGateSkillProvenance(source, ui, data.runs), target, "生成待评测 Skill");
   }
   const ledger = data.quality_gate_skills?.[payload.project];
   const version = ledger?.versions.find(row => row.id === payload.skill);
@@ -250,7 +306,7 @@ export function qualityGateSkillDialog(action, payload, data, ui) {
   if (action === "approve_quality_gate_skill") {
     if (!qualityGateSkillMayApprove(version) || version.evaluation.id !== payload.evaluation) return;
     return dialog("批准并启用 Skill", action, `<p>请核对该版本的独立评测回执。批准后，本项目中符合策略、仓库和规则范围的质量门禁重试可以使用此 Skill。</p>
-      ${qualityGateSkillMetrics(version.evaluation, data, ui)}`, {...target, evaluation: version.evaluation.id}, "确认启用");
+      ${qualityGateSkillMetrics(version.evaluation, data, ui, version.strategy)}`, {...target, evaluation: version.evaluation.id}, "确认启用");
   }
   if (action === "rollback_quality_gate_skill" && version.can_rollback === true && ledger.active === version.id) {
     return dialog("回退质量门禁修复 Skill", action,

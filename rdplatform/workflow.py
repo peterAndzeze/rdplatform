@@ -12,7 +12,7 @@ from time import time
 from uuid import uuid4
 
 from . import (
-    access, delivery_trace, dispatch_maintenance, handoff, improvement_events, model_approvals, native_recovery,
+    access, delivery_trace, dispatch_maintenance, handoff, improvement_events, managed_development, model_approvals, native_recovery,
     precheck_diagnostics, precheck_skills, quality_gate_skills, quality_gates, quality_scan,
     recovery_improvements, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
@@ -722,6 +722,9 @@ class Dispatcher:
                 snapshot["requirement"]["quality_gate_feedback"] = feedback
                 if skill := flow["quality_retry"].get("skill"):
                     snapshot["quality_gate_skill"] = deepcopy(skill)
+                    if skill["strategy"] == managed_development.QUALITY_STRATEGY_V2:
+                        snapshot["quality_gate_skill_notes"] = managed_development.approved_quality_notes(
+                            run.get("requirement_design"))
             if run.get("knowledge_snapshot"):
                 snapshot["knowledge_snapshot"] = deepcopy(run["knowledge_snapshot"])
             if retry := step.get("resume_precheck"):
