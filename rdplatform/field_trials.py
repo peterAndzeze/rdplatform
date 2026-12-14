@@ -51,12 +51,13 @@ def requested(records, order, failure):
     return required
 
 
-def _arm(state, key, observed, strategy):
+def _arm(state, key, observed, strategy, *, pinned=False):
     run = state["runs"][key]
     project = state["requirements"][run["requirement"]]["project"]
     flow = run["workflow"]
     dev = flow["development"]
-    skill = skills._snapshot_for("trial" if strategy == skills.FIELD else "baseline", strategy)
+    version = "v1" if pinned else "trial"
+    skill = skills._snapshot_for(version if strategy == skills.FIELD else "baseline", strategy)
     _require(flow["repair_skill"] == skill and run.get("quality_policy") and not flow.get("quality_retry")
              and not flow.get("remote_authority") and not run.get("knowledge_snapshot")
              and dev["model"]["transport"] == "managed-qwen" and dev["model"]["destination"] == "local"
