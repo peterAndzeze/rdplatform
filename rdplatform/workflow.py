@@ -751,7 +751,7 @@ class Dispatcher:
                     snapshot["precheck_skill"] = deepcopy(skill)
             if repair := _active_repair(run["workflow"]):
                 if (run.get("quality_policy") and not flow.get("quality_retry") and not flow.get("remote_authority")
-                        and (flow.get("repair_skill") or {}).get("version") == "baseline"
+                        and (flow.get("repair_skill") or {}).get("strategy") in {repair_skills.BASELINE, repair_skills.FIELD}
                         and run.get("requirement_design") and not run.get("knowledge_snapshot")):
                     snapshot["record_fields"] = record_fields.targets(run["requirement_design"])
                 repair["status"] = "developing"

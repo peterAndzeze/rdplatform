@@ -4,7 +4,7 @@ import ast
 import json
 import re
 
-from . import development, model_transport, models
+from . import development, field_examples, model_transport, models
 
 FIELDS = re.compile(r"新增\s+([A-Za-z_]\w*(?:(?:\s*[、,，]\s*|\s+和\s+)[A-Za-z_]\w*){0,7})[。；]")
 FUNCTION = re.compile(r"只修改\s+([a-zA-Z0-9_./-]+\.py)\s+中的\s+([a-zA-Z_]\w*)[。；]")
@@ -105,7 +105,7 @@ def examples(report, repo, fields, parameter):
     return cases
 
 
-def propose(model, requirement, base, files, original, target):
+def propose(model, requirement, base, files, original, target, *, check_examples=False):
     """Use the candidate only as an edit anchor. Derive preserved fields from trusted Git."""
     if not target or not requirement.get("repair") or not models.is_local(model) or model.get("runtime") != "managed-qwen":
         return None
@@ -193,6 +193,10 @@ def propose(model, requirement, base, files, original, target):
                     raise ValueError
                 result[key] = item["expression"]
         result.update(retained)
+        if check_examples and signed and not retained and not labels:
+            result = field_examples.refine(report=repair.get("focus"), fields=fields, parameter=integers[0],
+                                           source=scoped["source"], proposals=result,
+                                           dependencies=requirement.get("checked_dependencies"))
         for field, choices in labels.items():
             result[field] = signed_expression(result[field], choices, integers[0])
         extra = "".join(f", {json.dumps(field)}: {_expression(result[field], params)}" for field in fields)

@@ -5,7 +5,7 @@ import re
 from contextlib import nullcontext
 from copy import copy, deepcopy
 
-from . import development, model_handoff_context, model_transport, quality_scan, record_fields
+from . import development, field_examples, model_handoff_context, model_transport, quality_scan, record_fields, repair_skills
 from .development import Development
 from .domain import PlatformError
 from .models import is_local
@@ -145,12 +145,14 @@ def propose_quality(model, requirement, base, files, *, authorize=None, skill=No
 
 class ManagedDevelopment(Development):
     _record_targets = None
+    _check_examples = False
 
     def _local_repair_proposal(self, model, requirement, base, files, original, require_current, authorize):
         if self._record_targets:
             target = self._record_targets.get(requirement["repository"])
             require_current()
-            if result := record_fields.propose(model, requirement, base, files, original, target):
+            if result := record_fields.propose(model, requirement, base, files, original, target,
+                                               check_examples=self._check_examples):
                 return result
         return super()._local_repair_proposal(model, requirement, base, files, original, require_current, authorize)
 
@@ -178,6 +180,10 @@ class ManagedDevelopment(Development):
             scoped = copy(self)
         if scoped is not self:
             scoped._record_targets = targets
+            skill = (snapshot.get("repair") or {}).get("skill", {})
+            scoped._check_examples = bool(targets and skill.get("strategy") == repair_skills.FIELD)
+            if scoped._check_examples and skill.get("protocol_sha256") != field_examples.digest():
+                raise PlatformError("整数样例修复制品与冻结策略不一致", 409)
             aliases = {task["repo"] for task in tasks}
             proposal = scoped.propose
 

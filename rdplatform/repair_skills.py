@@ -5,7 +5,7 @@ import re
 from copy import deepcopy
 from hashlib import sha256
 
-from . import access, diagnostic_repair, expected_field_repair, repair_evaluation, scoped_expression_repair
+from . import access, diagnostic_repair, expected_field_repair, field_examples, repair_evaluation, scoped_expression_repair
 from .coordination import commit_group
 from .domain import PlatformError, activity, entity, now
 from .models import QWEN_MODEL
@@ -27,6 +27,8 @@ GUIDANCE = {
     ),
 }
 BASELINE = "receipt_feedback"
+FIELD = "integer_examples"
+GUIDANCE[FIELD] = ("Check authorized integer expressions against the frozen repository examples before submitting.",)
 LEARNED = "assertion_first"
 DIAGNOSTIC = "diagnostic_patch"
 DIAGNOSTIC_PROMPT = "diagnostic-v1"
@@ -52,6 +54,8 @@ def _digest(data):
 
 def _artifact(strategy):
     fields = [ENGINE, strategy, GUIDANCE[strategy], ATTEMPT_LIMIT]
+    if strategy == FIELD:
+        fields.append(field_examples.digest())
     if strategy in PROTOCOLS:
         fields.extend((PROTOCOLS[strategy][0], protocol_digest(strategy)))
     return _digest(fields)
@@ -121,6 +125,9 @@ def snapshot(state, project):
 
 
 def _snapshot_for(active, strategy):
+    if strategy == FIELD:
+        return {"version": active, "strategy": strategy, "guidance": list(GUIDANCE[strategy]),
+                "max_attempts": ATTEMPT_LIMIT, "protocol_sha256": field_examples.digest()}
     if strategy in PROTOCOLS:
         return {**diagnostic_snapshot(strategy), "version": active}
     return {"version": active, "strategy": strategy, "guidance": list(GUIDANCE[strategy]), "max_attempts": ATTEMPT_LIMIT}
@@ -234,10 +241,10 @@ def feedback(skill, failure, repository=None):
                 and row["diagnostic"].strip() for row in findings)):
             matching = [row["diagnostic"] for row in findings if row["repository"] == repository]
             if matching:
-                focus = matching[-1] if skill.get("strategy") == BASELINE else matching[0]
+                focus = matching[-1] if skill.get("strategy") in (BASELINE, FIELD) else matching[0]
                 return {"focus": focus[:600], "output": "\n".join(matching)[:3_000]}
             return {"focus": "The checked failure report has no finding for this repository.", "output": ""}
-    ordered = reversed(lines) if skill.get("strategy") == BASELINE else lines
+    ordered = reversed(lines) if skill.get("strategy") in (BASELINE, FIELD) else lines
     focus = next((result for line in ordered if (result := _diagnostic(line.strip()))), "")
     return {"focus": focus[:600], "output": raw[-3_000:]}
 
@@ -696,7 +703,10 @@ def approve(state, actor, payload):
     _require_activatable(ledger, row)
     source = row["source"]
     primary = None
-    if source.get("comparison"):
+    if row["strategy"] == FIELD:
+        from . import field_trials
+        valid = field_trials.verified(state, project, row, active)
+    elif source.get("comparison"):
         primary = _candidate_comparison(state, project, row, active)
         valid = primary is not None
     else:
