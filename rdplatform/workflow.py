@@ -7,14 +7,14 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from subprocess import SubprocessError
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from time import time
 from uuid import uuid4
 
 from . import (
     access, delivery_trace, dispatch_maintenance, handoff, improvement_events, managed_development, model_approvals, native_recovery,
     precheck_diagnostics, precheck_skills, quality_gate_skills, quality_gates, quality_scan,
-    recovery_improvements, remote_pr,
+    record_fields, recovery_improvements, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
 from .deployments import managed_bindings
@@ -395,11 +395,29 @@ class Dispatcher:
         self.test_deployments = test_deployments
         self.workers = self._worker_count(workers)
         self._claim_lock = Lock()
+        self._ready = Condition()
+        self._generation = 0
         self._running = {}
         self._workspace_cursor = None
         self._draining = None
         self._client_assignments = {}
         self.clients = ()
+
+    def generation(self):
+        with self._ready:
+            return self._generation
+
+    def notify_work(self):
+        # Signal only after commit. A wakeup is never authority to execute a job.
+        with self._ready:
+            self._generation += 1
+            self._ready.notify_all()
+
+    def wait_for_work(self, observed, timeout=0.4):
+        # A signal between an empty claim and this wait must not be lost.
+        # Keep polling for external maintenance, CI deadlines and expired leases.
+        with self._ready:
+            return self._ready.wait_for(lambda: self._generation != observed, timeout)
 
     def capacity(self, *, paused=()):
         result = {"workers": self.workers, "local_model_slots": 1}
@@ -732,6 +750,10 @@ class Dispatcher:
                 if skill := retry.get("skill"):
                     snapshot["precheck_skill"] = deepcopy(skill)
             if repair := _active_repair(run["workflow"]):
+                if (run.get("quality_policy") and not flow.get("quality_retry") and not flow.get("remote_authority")
+                        and (flow.get("repair_skill") or {}).get("version") == "baseline"
+                        and run.get("requirement_design") and not run.get("knowledge_snapshot")):
+                    snapshot["record_fields"] = record_fields.targets(run["requirement_design"])
                 repair["status"] = "developing"
                 if not step.get("publication"):
                     step["detail"] = f"本机 Qwen 正在执行第 {repair['number']} 次联调修复"
@@ -1391,6 +1413,8 @@ class Dispatcher:
             busy = {runtime for runtime, _ in self._running.values() if runtime is not None}
             changed, job = self.advance(running=self._running, busy_runtimes=busy, executor=executor)
             if job is None:
+                if changed:
+                    self.notify_work()
                 return changed
             key = job.workspace, job.run
             configuration = job.snapshot.get("development")
@@ -1420,6 +1444,7 @@ class Dispatcher:
                 if client is not None:
                     self._client_assignments = {name: assigned for name, assigned in self._client_assignments.items()
                                                 if name != client.identifier}
+            self.notify_work()
         return changed
 
     def _run_job(self, job):
@@ -1475,6 +1500,7 @@ class Dispatcher:
     def _serve_worker(self, stopped, client):
         startup_failed = False
         while not stopped.is_set():
+            observed = self.generation()
             try:
                 if client is not None and not client.online:
                     with self.store.transaction(write=False) as db:
@@ -1495,8 +1521,10 @@ class Dispatcher:
                 continue
             except Exception:
                 LOGGER.exception("后台岗位派发失败")
-                worked = False
-            stopped.wait(0.05 if worked else 0.4)
+                stopped.wait(0.4)
+                continue
+            if not worked and not stopped.is_set():
+                self.wait_for_work(observed)
 
     def _watch_queue(self, stopped):
         delayed_before = False

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
@@ -228,22 +229,40 @@ class TrackedDelivery:
                 raise ValueError("unexpected managed repository root")
             binding = RepoBinding(path, (), managed_repo=key)
             base = self._managed_base(binding, task.get("base"))
-            _, marker = self.original_file(binding, base, "contract.txt", maximum=256, local_only=True)
-            if marker != f"{key}\n项目基线\n".encode():
-                raise ValueError("unrecognized managed repository baseline")
+            checked = self._managed_contract(binding, base, key)
         except (OSError, subprocess.SubprocessError, ValueError, PlatformError) as error:
             raise PlatformError("托管模板仓库或交付基线与登记不一致", 409) from error
-        check_files = (managed_template.SERVICE_CHECK, managed_template.INTEGRATION_CHECK)
-        paths = self._git(binding, "ls-tree", "--name-only", base, "--", *check_files, local_only=True).stdout.splitlines()
-        if not paths:
+        if not checked:
             return binding
-        if set(paths) != set(check_files) or any(
-            self.original_file(binding, base, item, local_only=True)[1] != managed_template.STARTER_FILES[item].encode()
-            for item in check_files
-        ):
-            raise PlatformError("托管模板的受保护检查脚本与可信模板不一致", 409)
         return RepoBinding(path, (sys.executable, "-I", "-B", managed_template.SERVICE_CHECK),
                            managed_template.CHECK_SUITE, managed_template.PROTECTED_PATHS, managed_repo=key)
+
+    def _managed_contract(self, binding, base, key):
+        """Re-read the marker and both trusted scripts in two Git processes, without caching across claims."""
+        expected = {"contract.txt": f"{key}\n项目基线\n".encode()}
+        for name in (managed_template.SERVICE_CHECK, managed_template.INTEGRATION_CHECK):
+            expected[name] = managed_template.STARTER_FILES[name].encode()
+        tree = self._git(binding, "--literal-pathspecs", "ls-tree", "-l", "-z", base, "--", *expected).stdout
+        objects = {}
+        for entry in tree.removesuffix("\0").split("\0"):
+            meta, name = entry.split("\t", 1)
+            mode, kind, oid, size = meta.split()
+            if (name not in expected or name in objects or mode not in {"100644", "100755"}
+                    or kind != "blob" or not GIT_OBJECT_ID.fullmatch(oid) or len(oid) != len(base)
+                    or int(size) != len(expected[name])):
+                raise ValueError("invalid managed contract entry")
+            objects[name] = oid
+        if objects.keys() not in ({"contract.txt"}, expected.keys()):
+            raise ValueError("incomplete managed contract")
+        payload = "".join(oid + "\n" for oid in objects.values()).encode()
+        contents = GitWorkspace.git(binding.path, "cat-file", "--batch", data=payload, binary=True,
+                                    local_only=True).stdout
+        # Check every header, byte and delimiter, including missing/truncated responses.
+        frames = (f"{oid} blob {len(expected[name])}\n".encode() + expected[name] + b"\n"
+                  for name, oid in objects.items())
+        if contents != b"".join(frames):
+            raise ValueError("changed managed contract")
+        return len(objects) == len(expected)
 
     @staticmethod
     def _managed_baseline_ref(commit):
@@ -388,8 +407,8 @@ class TrackedDelivery:
         by_repo = {receipt["repo"]: receipt for receipt in receipts}
         if len(by_repo) != len(receipts) or by_repo.keys() != {task["repo"] for task in run["tasks"]}:
             raise PlatformError("候选回执未覆盖整个仓库组")
-        planned = []
-        for task in run["tasks"]:
+
+        def inspect(task):
             repo = task["repo"]
             receipt = by_repo[repo]
             binding = self.binding_for_task(state["workspace"], task)
@@ -404,7 +423,15 @@ class TrackedDelivery:
             existing = self._git(binding, "rev-parse", "--verify", ref, check=False)
             if not existing.returncode and existing.stdout.strip() != commit:
                 raise PlatformError("候选 Git 引用已有不同的提交")
-            planned.append((task, binding, commit, ref, bool(existing.returncode)))
+            return task, binding, commit, ref, bool(existing.returncode)
+
+        # Only independent Git reads overlap. Do not publish a ref until the entire
+        # frozen group passes. Keep writes, rollback and event order on the owner.
+        if len(run["tasks"]) > 1:
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="candidate-check") as pool:
+                planned = list(pool.map(inspect, run["tasks"]))
+        else:
+            planned = list(map(inspect, run["tasks"]))
 
         created = []
         try:

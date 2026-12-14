@@ -5,7 +5,7 @@ import re
 from contextlib import nullcontext
 from copy import copy, deepcopy
 
-from . import development, model_handoff_context, model_transport, quality_scan
+from . import development, model_handoff_context, model_transport, quality_scan, record_fields
 from .development import Development
 from .domain import PlatformError
 from .models import is_local
@@ -144,6 +144,16 @@ def propose_quality(model, requirement, base, files, *, authorize=None, skill=No
 
 
 class ManagedDevelopment(Development):
+    _record_targets = None
+
+    def _local_repair_proposal(self, model, requirement, base, files, original, require_current, authorize):
+        if self._record_targets:
+            target = self._record_targets.get(requirement["repository"])
+            require_current()
+            if result := record_fields.propose(model, requirement, base, files, original, target):
+                return result
+        return super()._local_repair_proposal(model, requirement, base, files, original, require_current, authorize)
+
     def _scoped(self, workspace, tasks):
         tracked = self.tracked.scoped_for_development(workspace, tasks)
         if tracked is self.tracked:
@@ -163,9 +173,11 @@ class ManagedDevelopment(Development):
     def execute(self, workspace, snapshot, lock_fds, is_current=None, *, candidate_write=nullcontext, authorize_model=None):
         tasks = snapshot.get("tasks", ())
         scoped = self._scoped(workspace, tasks)
-        if scoped is self and snapshot.get("requirement", {}).get("quality_gate_feedback"):
+        targets = snapshot.get("record_fields") if self.propose in (development.propose, model_handoff_context.propose) else None
+        if scoped is self and (targets or snapshot.get("requirement", {}).get("quality_gate_feedback")):
             scoped = copy(self)
         if scoped is not self:
+            scoped._record_targets = targets
             aliases = {task["repo"] for task in tasks}
             proposal = scoped.propose
 

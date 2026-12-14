@@ -73,6 +73,34 @@ class DispatchFairnessTests(unittest.TestCase):
     def stage(self, actor, key, index):
         return self.platform.view(actor)["runs"][key]["workflow"]["stages"][index]
 
+    def test_queued_stage_advances_without_waiting_for_a_poll_after_product(self):
+        _, key = self.queued(self.first, "Immediate dispatch", pending=0)
+        stopped = Event()
+        # No timer may be needed to reach the next ready assignment.
+        with patch.object(stopped, "wait", side_effect=lambda timeout: stopped.set()):
+            def stop_after_assignment():
+                return self.stage(self.first, key, 1)["status"] == "waiting_evidence"
+
+            original = self.dispatch.tick
+            def tick(**options):
+                result = original(**options)
+                if stop_after_assignment() or not result:
+                    stopped.set()
+                return result
+
+            with patch.object(self.dispatch, "tick", side_effect=tick):
+                self.dispatch._serve_worker(stopped, None)
+        self.assertTrue(stop_after_assignment())
+
+    def test_workflow_commit_wakes_waiter_even_between_claim_and_sleep(self):
+        observed = self.dispatch.generation()
+        self.queued(self.first, "Wake on commit", pending=0)
+        self.assertTrue(self.dispatch.wait_for_work(observed, timeout=0))
+        observed = self.dispatch.generation()
+        self.assertFalse(self.dispatch.wait_for_work(observed, timeout=0))
+        self.assertTrue(self.dispatch.tick())
+        self.assertTrue(self.dispatch.wait_for_work(observed, timeout=0))
+
     def reserve_behind_active_test(self):
         _, active = self.queued(self.first, "An active independent authorized check")
         _, running_job = self.dispatch.advance()

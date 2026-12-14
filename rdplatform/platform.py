@@ -758,7 +758,10 @@ class Platform:
                 result = {key: value for key, value in result.items() if key not in {quality_gates.RECEIPTS, "quality_policy"}}
                 if result.get("workflow"):
                     result = {**result, "workflow": workflow.public(result["workflow"])}
-            return result
+        if action in {"start_workflow", "retry_workflow", "tracked_commit", "configure_employees",
+                      "set_access_grant", quality_gates.RETRY}:
+            self.dispatch.notify_work()
+        return result
 
     def _start_tracked_delivery(self, state, req, payload):
         number = payload.get("version")

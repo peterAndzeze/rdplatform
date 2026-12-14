@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 from rdplatform import development, maintenance
@@ -164,6 +165,56 @@ class ManagedTemplateDeliveryTests(unittest.TestCase):
         changed = GitWorkspace.git(path, "rev-parse", "HEAD").stdout.strip()
         with self.assertRaisesRegex(PlatformError, "受保护"):
             self.platform.tracked.check_candidate(workspace, "orders", changed, {}, (), tasks=tasks)
+
+    def test_candidate_checks_overlap_but_a_bad_second_repository_publishes_nothing(self):
+        parent = self.action("create_project", name="并行提交核验", mode="new", repos="orders,audit")
+        run = self.start(parent)
+        checkout = self.platform.tracked
+        receipts, paths = [], []
+        for task in run["tasks"]:
+            path = checkout.binding_for_task(self.actor.workspace, task).path
+            paths.append(path)
+            tree = GitWorkspace.git(path, "rev-parse", "HEAD^{tree}").stdout.strip()
+            commit = GitWorkspace.git(path, "commit-tree", tree, "-p", task["base"], "-m", "Candidate").stdout.strip()
+            receipts.append({"repo": task["repo"], "base": task["base"], "commit": commit, "check": {"returncode": 0}})
+        receipts[1]["check"]["returncode"] = 1
+        barrier = Barrier(2, timeout=3)
+        resolve = checkout.binding_for_task
+
+        def concurrent_check(workspace, task):
+            binding = resolve(workspace, task)
+            barrier.wait()
+            return binding
+
+        with self.platform.store.transaction(write=False) as db:
+            state = self.platform.store.load(db, self.actor.workspace)
+        with patch.object(checkout, "binding_for_task", side_effect=concurrent_check):
+            with self.assertRaisesRegex(PlatformError, "候选提交"):
+                checkout.record_candidates(state, run, receipts)
+        self.assertTrue(all(not task["change"] for task in run["tasks"]))
+        for path in paths:
+            self.assertEqual(GitWorkspace.git(path, "for-each-ref", "refs/ai-rd/").stdout, "")
+
+    def test_contract_reads_are_batched_and_revalidate_the_next_baseline(self):
+        parent = self.action("create_project", name="双仓快检", mode="new", repos="orders")
+        task, = self.start(parent)["tasks"]
+        resolve = self.platform.tracked.binding_for_task
+        with patch.object(GitWorkspace, "git", wraps=GitWorkspace.git) as git:
+            binding = resolve(self.actor.workspace, task)
+        self.assertTrue(binding.test_command)
+        # Bound process launches for a main-branch binding, including the root and ref checks.
+        self.assertLessEqual(git.call_count, 4)
+        path = binding.path
+        for filename in ("check_service.py", "check_integration.py", "contract.txt"):
+            source = path / filename
+            old = source.read_bytes()
+            source.write_bytes(old[:-1] + b"!")
+            GitWorkspace.git(path, "commit", "-am", "Change protected input without changing its size")
+            changed = GitWorkspace.git(path, "rev-parse", "HEAD").stdout.strip()
+            with self.assertRaises(PlatformError):
+                resolve(self.actor.workspace, {**task, "base": changed})
+            source.write_bytes(old)
+            GitWorkspace.git(path, "commit", "-am", "Restore protected input")
 
     def test_legacy_baseline_starts_but_retains_truthful_missing_checks(self):
         identifier, logical = "P-AABBCCDD", "orders"
