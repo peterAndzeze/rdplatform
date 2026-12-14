@@ -34,6 +34,10 @@ STATIC = {
     "/maintenance.js": ("maintenance.js", "text/javascript; charset=utf-8"),
     "/access.js": ("access.js", "text/javascript; charset=utf-8"),
     "/workbench.js": ("workbench.js", "text/javascript; charset=utf-8"),
+    "/delivery-metrics.js": ("delivery-metrics.js", "text/javascript; charset=utf-8"),
+    "/navigation.js": ("navigation.js", "text/javascript; charset=utf-8"),
+    "/mark.svg": ("mark.svg", "image/svg+xml"),
+    "/delivery-metrics.css": ("delivery-metrics.css", "text/css; charset=utf-8"),
     "/workbench.css": ("workbench.css", "text/css; charset=utf-8"),
 }
 DEMO = Actor("本地演示管理员", "store-demo", "owner")

@@ -14,11 +14,15 @@ import {accessDialog, approvedTestRelease, grantPayload, managedBaselineActions,
   managedBaselineFollowers, projectAccessCard,
   repositoryWritePermission, runPermission, testApprovalCard, testApprovalRequest, updateRepositoryAccess} from "./access.js";
 import {renderWorkbench, workbenchRoute} from "./workbench.js";
+import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
+import {navIcon, searchable, filterList, deliverySections} from "./navigation.js";
 
 const views = {
   home: ["交付工作台", "⌂", "按需求版本查看研发任务、模型接力和发布状态。"],
+  projects: ["项目管理", "▱", "创建业务项目，管理仓库基线和工单。"],
   requirements: ["需求中心", "▤", "录入需求文档，确认规则版本并追踪变更。"],
   delivery: ["交付中心", "◇", "查看多仓任务、Git 变更、联调结果与发布回执。"],
+  metrics: ["交付效能", "▥", "按需求版本查看验收、返工与耗时。"],
   knowledge: ["业务知识", "⌕", "按项目和版本查找业务规则、代码证据与验收结果。"],
   employees: ["AI 员工", "♙", "查看岗位、工作原则、任务责任和能力履历。"],
   capability: ["能力中心", "✧", "验证新的 Skill，管理启用策略和项目模板。"],
@@ -132,7 +136,7 @@ let toastTimer;
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 })[char]);
-const parentViews = {task: "delivery", release: "delivery", projects: "requirements", skill: "capability"};
+const parentViews = {task: "delivery", release: "delivery", skill: "capability"};
 const entry = (view) => views[parentViews[view] ?? view] ?? views.home;
 const pathParts = () => location.hash.slice(1).split("/");
 const currentPage = () => {
@@ -347,6 +351,10 @@ function requirements() {
     btn("创建修订", "ui:revise", {requirement: req.id}) +
     (req.sample && rev.number === 1 && req.revisions.length === 1
       ? btn("添加过期券规则", "demo_revision") : "") : "";
+  const classify = !req.sample && canEdit() && latest.status === "draft" && rev.number === latest.number &&
+    project?.delivery_repositories_accessible !== false ?
+    `<label class="dm-classify">需求类型<select id="confirm-type"><option value="">未分类</option>
+      ${Object.entries(workTypes).map(([key, text]) => `<option value="${key}">${text}</option>`).join("")}</select></label>` : "";
   const confirm = latest.status === "draft" && rev.number === latest.number ?
     btn(`确认 v${rev.number}`, "confirm", {requirement: req.id, version: rev.number}, "primary",
       canEdit() && project?.delivery_repositories_accessible !== false) : "";
@@ -362,16 +370,17 @@ function requirements() {
     `<details class="details"><summary>原始文档 · ${esc(rev.filename || "在线录入")}</summary>${pre(rev.source)}</details>` +
     (rev.diff ? `<details class="details" open><summary>与前一版本对比</summary>${pre(rev.diff.join("\n"))}</details>` : ""));
   const caseControls = {...caseUI(), canEdit: () => !!run && runPermission(data, run, "test", "test")};
-  const list = card("需求列表", Object.values(data.requirements).map((item) =>
-    `<div class="rail-item${item.id === req.id ? ' selected-requirement' : ''}">
+  const list = card("需求列表", searchable("requirements-query", "搜索需求或编号", Object.values(data.requirements).map((item) =>
+    `<div data-list-row class="rail-item${item.id === req.id ? ' selected-requirement' : ''}">
       <a href="#requirements/${encodeURIComponent(item.id)}"${item.id === req.id ? ' aria-current="true"' : ''}>${esc(item.title)}</a>
-      <p class="micro">${esc(item.id)} · ${item.active ? "有效 v" + item.active : "待确认"}</p></div>`).join(""));
+      <p class="micro">${esc(item.id)} · ${item.active ? "有效 v" + item.active : "待确认"}</p></div>`).join("")));
   return heading(req.title, `${req.id} · ${project?.name ?? ""} · 需求 v${rev.number}`, actions) +
     `<div class="stack">
       ${card("需求版本", `<div class="actions">${versions}</div><div class="actions lead">
         ${isCase && rev.number === 2 ? link("对比 v1 和 v2", anchor + "/versions") +
-          link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${confirm}${design}${start}</div>${setupMessage}`,
-        badge(rev.status), req.active ? `当前已确认版本 v${req.active}` : "等待产品确认")}
+          link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${classify}${confirm}${design}${start}</div>${setupMessage}`,
+        badge(rev.status), (req.active ? `当前已确认版本 v${req.active}` : "等待产品确认") +
+          (rev.work_type ? ` · ${workTypes[rev.work_type]}` : ""))}
       ${githubIssueEvidence(data, req.id, caseUI(), rev.number)}
       <div class="requirement-summary"><div>${isCase ? caseRequirement(data, req, rev, run, route, casePreview, caseControls) : generic}</div>${list}</div>
     </div>`;
@@ -424,10 +433,10 @@ function releaseInfo(run) {
 function trackedLinks() {
   const runs = Object.values(data.runs).filter((run) => run.kind === "tracked").reverse();
   if (!runs.length) return "";
-  return card("真实工程交付", runs.map((run) =>
-    `<div class="rail-item"><h3>${esc(data.requirements[run.requirement].title)}</h3>
+  return card("真实工程交付", searchable("runs-query", "搜索交付名称或需求编号", runs.map((run) =>
+    `<div data-list-row class="rail-item"><h3>${esc(data.requirements[run.requirement].title)}</h3>
       <p>${esc(run.requirement)} · v${run.version} · ${badge(run.status)}</p>
-      ${btn("查看真实交付", "ui:open_tracked", {key: run.key}, "small")}</div>`).join(""));
+      ${btn("查看真实交付", "ui:open_tracked", {key: run.key}, "small")}</div>`).join("")));
 }
 
 function templateSnapshot(template) {
@@ -1135,12 +1144,22 @@ function trackedDetails(run) {
   const source = data.projects[req.project]?.mode === "new" ? "托管 Git 仓库" : "已登记 Git 仓库";
   return heading("交付中心", req.title, validate + link("查看本轮需求", `requirements/${encodeURIComponent(req.id)}/${run.version}`) +
     btn("回到交付列表", "ui:close_tracked")) +
-    `<div class="stack">
-      ${card(`${run.id} · 需求 v${run.version}`, table(["仓库", "开发基线", "关联提交", "状态", "操作"], rows), badge(run.status),
+    deliverySections(run.key, [
+      ["overview", "提交与需求", `${card(`${run.id} · 需求 v${run.version}`, table(["仓库", "开发基线", "关联提交", "状态", "操作"], rows), badge(run.status),
         `${source} · 测试在固定提交的独立快照上执行`)}
       ${githubIssueEvidence(data, req.id, caseUI(), run.version)}
-      ${readTest ? frozenRequirementDesign(run, {esc, card, table, time}) : ""}
-      ${deliveryTraceCard(run)}
+      ${readTest ? frozenRequirementDesign(run, {esc, card, table, time}) : ""}`],
+      ["workflow", "执行与联调", readTest ? workflowCard(run) + repairCard(run) + developmentCard(run) +
+        integrationCard(run) + remoteDeliveryCard(run) + handoffCard(run) : ""],
+      ["approval", "门禁与审批", (readTest ? qualityGateCard(run, caseUI()) +
+        qualityGateSkillSource(run, caseUI(), req.project, data.quality_gate_skills?.[req.project]) : "") +
+        modelApprovalsCard(run)],
+      ["release", "部署与基线", testDeploymentCard(run) + (readTest ? managedBaselineCard(run, data, caseUI()) : "") +
+        preproductionCard(run)],
+      ["tests", "代码与测试", `<div class="grid-two">${card("实际代码差异", change || empty("登记 Git 提交后可查看实际代码差异。"))}
+      ${readTest ? `<div id="delivery/${esc(encodeURIComponent(run.key))}/quality-gates/tests" tabindex="-1">
+        ${card("本地测试回执", evidence || empty(run.validation_error || "登记提交后可运行仓库预设测试。"))}</div>` : ""}</div>`],
+      ["improve", "轨迹与改进", `${deliveryTraceCard(run)}
       ${deliveryFrictionCard(run)}
       ${conversationTurnsCard(run, {esc, card, table})}
       ${improvementCard(run, {esc, btn, card, time, table, link, project: data.requirements[run.requirement]?.project,
@@ -1149,19 +1168,9 @@ function trackedDetails(run) {
         canEdit: canEdit(), repairLabels: {arms: repairArmLabels, outcomes: repairComparisonOutcomes,
           reasons: repairComparisonReasons, verdicts: repairComparisonVerdicts, skills: repairSkillStates}})}
       ${templateImprovementCard(run, {esc, btn, card, empty, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}
-      ${knowledgeEvolutionCard(run, {esc, btn, card, empty, time, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}
-      ${readTest ? workflowCard(run) + repairCard(run) + developmentCard(run) + integrationCard(run) + remoteDeliveryCard(run) : ""}
-      ${readTest ? qualityGateCard(run, caseUI()) : ""}
-      ${readTest ? qualityGateSkillSource(run, caseUI(), req.project, data.quality_gate_skills?.[req.project]) : ""}
-      ${modelApprovalsCard(run)}
-      ${testDeploymentCard(run)}
-      ${readTest ? managedBaselineCard(run, data, caseUI()) : ""}
-      ${preproductionCard(run)}
-      <div class="grid-two">${card("实际代码差异", change || empty("登记 Git 提交后可查看实际代码差异。"))}
-      ${readTest ? `<div id="delivery/${esc(encodeURIComponent(run.key))}/quality-gates/tests" tabindex="-1">
-        ${card("本地测试回执", evidence || empty(run.validation_error || "登记提交后可运行仓库预设测试。"))}</div>` : ""}</div>
-      ${handoffCard(run)}
-      ${trackedLinks()}</div>`;
+      ${knowledgeEvolutionCard(run, {esc, btn, card, empty, time, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}`.trim()],
+      ["history", "交付列表", trackedLinks()],
+    ], pathParts()[2] === "section" ? pathParts()[3] : null);
 }
 
 function delivery() {
@@ -1921,22 +1930,30 @@ function settings() {
 function render({followCapabilityLink = false} = {}) {
   if (!data) return;
   const activeElement = document.activeElement;
-  const restoreProjectFocus = activeElement?.id === "workbench-project";
+  const queries = followCapabilityLink ? [] : Array.from(app.querySelectorAll("[data-list-search]"),
+    input => ({id:input.id, value:input.value, focus:input === activeElement, caret:input.selectionStart}));
+  const type = !followCapabilityLink && document.getElementById("confirm-type")?.value;
+  const focusId = activeElement?.id === "workbench-project" || activeElement?.dataset?.metric ? activeElement.id : null;
+  const metricPeriod = activeElement?.dataset?.period;
+  const metricOpen = app.querySelector("[data-metric-help]")?.open;
+  const reviewsOpen = app.querySelector("[data-review-summary]")?.open;
+  const revealFailures = followCapabilityLink && activeElement?.classList.contains("dm-cause");
   const workbenchFilter = activeElement?.dataset.workbenchFilter;
   const detailRows = "[data-improvement-child], [data-template-change], [data-precheck-evaluation], [data-precheck-skill], [data-issue-diff]";
   const detailId = element => element.dataset.improvementChild ?? element.dataset.templateChange ??
     element.dataset.precheckEvaluation ?? element.dataset.precheckSkill ?? element.dataset.issueDiff;
   const expanded = new Set([...app.querySelectorAll(detailRows)].filter(element => element.open).map(detailId));
   const page = currentPage();
-  const view = {home: dashboard, requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings}[page];
+  const view = {home: dashboard, requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings,
+    metrics: () => renderMetrics(data, readSelection(pathParts()), {esc, heading})}[page];
   const section = parentViews[page] ?? page;
   const space = data.maintenance?.name ?? data.workspace;
   app.innerHTML = `<div class="shell"><aside class="sidebar">
     <a class="brand" href="#home"><span class="mark" aria-hidden="true">AI</span>研发平台</a>
     <div class="scope"><span class="scope-mark" aria-hidden="true">${esc(space.slice(0, 1))}</span><div><strong>${esc(space)}</strong><small>${esc(data.workspace)}</small></div></div>
     <div class="nav-group">工作区</div>
-    <nav class="nav" aria-label="工作区">${Object.entries(views).map(([id, [name, symbol]]) =>
-      `<a href="#${id}" class="${id === section ? "active" : ""}" ${id === section ? 'aria-current="page"' : ""}><span class="nav-glyph" aria-hidden="true">${symbol}</span>${name}</a>`).join("")}</nav>
+    <nav class="nav" aria-label="工作区">${Object.entries(views).map(([id, [name]]) =>
+      `<a href="#${id}" class="${id === section ? "active" : ""}" ${id === section ? 'aria-current="page"' : ""}>${navIcon(id)}${name}</a>`).join("")}</nav>
     <div class="identity"><span class="avatar" aria-hidden="true">${esc(data.actor.name.slice(0, 1))}</span>
       <div><strong>${esc(data.actor.name)}</strong><small>${esc(data.actor.role)}</small></div></div>
     </aside><main class="main"><header class="top"><div class="crumb"><span>工作区</span><span aria-hidden="true">/</span><strong>${entry(page)[0]}</strong></div>
@@ -1946,14 +1963,37 @@ function render({followCapabilityLink = false} = {}) {
     if (expanded.has(detailId(element))) element.open = true;
   }
   app.setAttribute("aria-busy", "false");
-  const focusedWorkItemControl = restoreProjectFocus ? document.getElementById("workbench-project") :
+  for (const query of queries) {
+    const input = document.getElementById(query.id);
+    if (!input) continue;
+    input.value = query.value;
+    filterList(input);
+    if (query.focus) {
+      input.focus({preventScroll: true});
+      input.setSelectionRange(query.caret, query.caret);
+    }
+  }
+  if (type && document.getElementById("confirm-type")) document.getElementById("confirm-type").value = type;
+  if (metricOpen && page === "metrics") app.querySelector("[data-metric-help]").open = true;
+  if (reviewsOpen) app.querySelector("[data-review-summary]")?.setAttribute("open", "");
+  const focusedWorkItemControl = focusId ? document.getElementById(focusId) :
+    metricPeriod ? app.querySelector(`[data-period="${CSS.escape(metricPeriod)}"]`) :
     workbenchFilter ? app.querySelector(`[data-workbench-filter="${CSS.escape(workbenchFilter)}"]`) : null;
   focusedWorkItemControl?.focus({preventScroll: true});
+  if (page === "metrics" && revealFailures) {
+    const list = app.querySelector(".dm-ledger");
+    list.querySelector("select").focus({preventScroll: true});
+    list.scrollIntoView({block: "start"});
+  }
   if (followCapabilityLink && (page === "capability" || location.hash === "#projects/github-issues" ||
-      page === "delivery" && pathParts()[2] === "quality-gates")) {
+      page === "delivery" && ["quality-gates", "section"].includes(pathParts()[2]))) {
     const target = document.getElementById(location.hash.slice(1));
     target?.focus({preventScroll: true});
-    target?.scrollIntoView({block: "nearest"});
+    target?.scrollIntoView({block: pathParts()[2] === "section" ? "start" : "nearest"});
+  }
+  for (const active of app.querySelectorAll(".nav a.active, .delivery-jumps [aria-current]")) {
+    const parent = active.parentElement;
+    if (parent.scrollWidth > parent.clientWidth) parent.scrollLeft = active.offsetLeft - parent.offsetLeft - 12;
   }
 }
 
@@ -2335,6 +2375,9 @@ app.addEventListener("click", async (event) => {
   if (!target) return;
   const name = target.dataset.action;
   const payload = JSON.parse(target.dataset.payload || "{}");
+  if (name === "confirm" && document.getElementById("confirm-type")?.value) {
+    payload.work_type = document.getElementById("confirm-type").value;
+  }
   if (!name.startsWith("ui:")) return action(name, payload, target);
   const requestedAction = name.slice(3);
   if (name === "ui:open_github_issues") {
@@ -2619,7 +2662,18 @@ app.addEventListener("submit", async (event) => {
   } catch (error) { notify(error.message, true); }
 });
 
+app.addEventListener("input", (event) => {
+  if (event.target.matches("[data-list-search]")) filterList(event.target);
+});
+
 app.addEventListener("change", (event) => {
+  if (event.target.dataset.metric) {
+    const field = event.target.dataset.metric;
+    const next = {...readSelection(pathParts()), [field]: event.target.value};
+    if (field !== "focus") next.focus = "all";
+    location.hash = metricsRoute(next);
+    return;
+  }
   if (event.target.id === "workbench-project") {
     location.hash = workbenchRoute(event.target.value, workbenchSelection().kind);
     return;
@@ -2675,6 +2729,7 @@ app.addEventListener("change", (event) => {
   }
 });
 function visibleWorkflowRuns(workspace) {
+  if (currentPage() === "metrics") return [workspace.delivery_metrics, workspace.workbench.projects, conversationStats(workspace)];
   if (currentPage() === "employees") return [workspace.native_dispatch, ...Object.values(workspace.runs).filter((run) => run.workflow)];
   if (currentPage() === "capability") {
     const project = selectedCapabilityProject(workspace);
@@ -2692,7 +2747,7 @@ function visibleWorkflowRuns(workspace) {
   if (!["delivery", "release", "home"].includes(page)) return [];
   if (page === "home") {
     const {mode, clients} = workspace.native_dispatch ?? {};
-    if (!showsCaseDashboard(workspace)) return [workspace.workbench, mode, clients];
+    if (!showsCaseDashboard(workspace)) return [workspace.workbench, workspace.delivery_metrics, mode, clients];
     return [workspace.workbench, ...Object.values(workspace.runs).filter((run) => run.kind !== "tracked")];
   }
   const key = pathParts()[1];
@@ -2741,8 +2796,13 @@ async function refreshWorkflows() {
   }
 }
 
-window.addEventListener("hashchange", () => {
+window.addEventListener("hashchange", event => {
   if (!data) return;
+  const from = new URL(event.oldURL).hash.slice(1).split("/");
+  const to = pathParts();
+  if (from[0] !== to[0] || (["requirements", "delivery"].includes(to[0]) && from[1] !== to[1])) {
+    window.scrollTo(0, 0);
+  }
   if (currentPage() === "knowledge") void loadKnowledge();
   else render({followCapabilityLink: true});
 });

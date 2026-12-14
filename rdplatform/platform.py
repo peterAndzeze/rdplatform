@@ -21,7 +21,7 @@ from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
-from . import workbench
+from . import delivery_metrics, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
@@ -416,6 +416,7 @@ class Platform:
         workspace["skill_policies"] = {key: self._auto_promote(state, key) for key in projects}
         workspace["integrations"] = {"versioned_templates": True, "release_skill_evolution": True, "preproduction_promotion": True, "test_deployment": True, "execution": "local_scenario", "native_workflow": True, "model_development": True, "multi_repository_development": True}
         workspace["workbench"] = workbench.build(state, actor, workspace)
+        workspace["delivery_metrics"] = delivery_metrics.build(state, actor, workspace)
         return workspace
 
     @staticmethod
@@ -1030,6 +1031,8 @@ class Platform:
             raise PlatformError("请选择最新的需求草稿")
         if req["active"] == version:
             return current
+        if "work_type" in payload and (req.get("sample") or payload["work_type"] not in delivery_metrics.WORK_TYPES):
+            raise PlatformError("请选择产品需求、技术改造或缺陷修复", 400)
         affected = [run for run in state["runs"].values()
                     if run["requirement"] == req["id"] and run["version"] < version]
         if self.test_deployments.has_pending(state, affected) or self.preproduction.has_pending(state, affected):
@@ -1048,6 +1051,8 @@ class Platform:
                 workflow.archive(run)
         promotions.expire_requests(state, req["project"])
         current.update(status="confirmed", confirmed_at=now())
+        if "work_type" in payload:
+            current["work_type"] = payload["work_type"]
         req["active"] = version
         template_improvements.reconcile(state, req["project"])
         activity(state, "需求版本已确认", f"{req['title']} · v{version}", req["id"])

@@ -1,18 +1,51 @@
+import errno
 import json
 import tempfile
+import time
 import unittest
 from http.client import HTTPConnection
 from threading import Thread
+from unittest.mock import Mock
 
 from rdplatform.platform import Platform
 from rdplatform.domain import Actor
 from rdplatform.server import build_server
 
 
+def cleanup_workspace(directory):
+    # A workstation service may populate .git/hooks between scandir and rmdir.
+    for attempt in range(3):
+        try:
+            directory.cleanup()
+            return
+        except OSError as error:
+            if error.errno != errno.ENOTEMPTY or attempt == 2:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+class TestWorkspaceCleanup(unittest.TestCase):
+    def test_retries_when_a_git_hook_appears_during_teardown(self):
+        directory = Mock()
+        directory.cleanup.side_effect = [OSError(errno.ENOTEMPTY, "hooks"), None]
+        cleanup_workspace(directory)
+        self.assertEqual(directory.cleanup.call_count, 2)
+
+    def test_persistent_or_unrelated_errors_still_fail(self):
+        for code, attempts in [(errno.ENOTEMPTY, 3), (errno.EACCES, 1)]:
+            with self.subTest(code=code):
+                directory = Mock()
+                directory.cleanup.side_effect = OSError(code, "cleanup")
+                with self.assertRaises(OSError) as caught:
+                    cleanup_workspace(directory)
+                self.assertEqual(caught.exception.errno, code)
+                self.assertEqual(directory.cleanup.call_count, attempts)
+
+
 class ScopedAccessHTTP(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
+        self.addCleanup(cleanup_workspace, directory)
         self.platform = Platform(directory.name, tracked_repos={})
         self.owner = Actor("Owner", "store-demo", "owner", "owner")
         self.operator = Actor("Operator", "store-demo", "editor", "operator")

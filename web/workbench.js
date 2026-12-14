@@ -1,3 +1,5 @@
+import {searchable} from "./navigation.js";
+
 const kinds = {
   confirmation: "待确认",
   approval: "待审批",
@@ -36,17 +38,27 @@ function clientSummary(dispatch, esc) {
   </div>`;
 }
 
-function workItem(item, projectName, {esc, time}) {
-  const path = actionPath(item.path);
+function workItem(item, projectName, workspace, {esc, time}) {
+  const base = actionPath(item.path);
+  const category = item.id?.split(":")[0];
+  const section = {workflow: "workflow", release: "release", "model-approval": "approval",
+    "test-approval": "release", "preproduction-approval": "release"}[category];
+  const path = section && base.startsWith("#delivery/") ? `${base}/section/${section}` : base;
+  const [, key, version] = base.split("/");
+  const run = base.startsWith("#delivery/") ? workspace.runs?.[key] : null;
+  const req = workspace.requirements?.[run?.requirement ?? key];
+  const context = [req?.id, run?.version || version ? `v${run?.version ?? version}` : "",
+    item.title !== projectName ? projectName : ""].filter(Boolean).join(" · ");
+  const action = {execution:"查看进度", attention:"处理阻塞", confirmation:"核对需求", approval:"查看审批"}[item.kind];
   const timestamp = typeof item.at === "string" && Number.isFinite(Date.parse(item.at))
     ? `<time datetime="${esc(item.at)}">${esc(time(item.at))}</time>` : "";
   const contents = `<div class="real-workbench-item-copy">
     <div class="real-workbench-item-context"><span class="real-workbench-item-kind ${item.kind}">${kinds[item.kind]}</span>
-      <span>${esc(projectName)}</span></div>
+      <span>${esc(context)}</span></div>
     <strong>${esc(item.title)}</strong>
     ${item.detail ? `<p>${esc(item.detail)}</p>` : ""}
-  </div><div class="real-workbench-item-end">${timestamp}${path ? '<span class="real-workbench-arrow" aria-hidden="true">→</span>' : ""}</div>`;
-  return `<li>${path ? `<a href="${esc(path)}">${contents}</a>` : `<div class="real-workbench-item-static">${contents}</div>`}</li>`;
+  </div><div class="real-workbench-item-end">${timestamp}${path ? `<span class="real-workbench-arrow">${action} →</span>` : ""}</div>`;
+  return `<li data-list-row="${esc(item.id)}">${path ? `<a href="${esc(path)}">${contents}</a>` : `<div class="real-workbench-item-static">${contents}</div>`}</li>`;
 }
 
 export function renderWorkbench(workspace, {project = "all", kind = "all"}, {esc, heading, card, empty, time}) {
@@ -86,17 +98,26 @@ export function renderWorkbench(workspace, {project = "all", kind = "all"}, {esc
   const noProjects = card("开始使用工作台",
     `${empty("当前空间没有你可访问的业务项目。你可以在项目页登记项目，或由空间管理员为你授权。")}${projectsLink}`);
   const queue = card("项目事项", visibleItems.length
-    ? `<ul class="real-workbench-items">${visibleItems.map((item) =>
-      workItem(item, projectNames.get(item.project), {esc, time})).join("")}</ul>`
+    ? searchable("queue-query", "搜索事项、项目或需求编号", `<ul class="real-workbench-items">${visibleItems.map((item) =>
+      workItem(item, projectNames.get(item.project), workspace, {esc, time})).join("")}</ul>`)
     : empty(currentKind === "all" ? "当前项目范围暂无待办或进行中的事项。" : `当前项目范围暂无${kinds[currentKind]}事项。`),
     `<a class="btn small" data-workbench-filter="all" href="${esc(workbenchRoute(currentProject))}"${active("all")}>全部事项 <strong>${scopedItems.length}</strong></a>`,
     currentKind === "all" ? "显示全部事项" : `显示${kinds[currentKind]}事项`);
   const caseLink = sampleAvailable
     ? '<footer class="real-workbench-case"><a href="#home/case">查看门店订单部分取消案例</a></footer>' : "";
+  const recent = (workspace.delivery_metrics ?? []).filter(row => row.run && row.accepted &&
+    (currentProject === "all" || row.project === currentProject)).slice(0, 4);
+  const history = recent.length ? `<div class="recent-versions">${card("最近通过验收", recent.map(row =>
+    `<a href="#delivery/${encodeURIComponent(row.run)}"><span><b>${esc(row.title)}</b>
+    <small>${esc(row.requirement)} · v${row.version} · ${row.first ? "首轮通过" : row.rework ? `返工 ${row.rework} 次` : "已验收"}</small></span>
+    <span>${row.deployment === "passed" ? "测试部署通过" : "查看交付"} →</span></a>`).join(""),
+    "", "按需求确认时间排序")} </div>` : "";
   return `<div class="real-workbench">
-    ${heading("交付工作台", "跟进需求确认、交付执行、审批和待处理事项。", projects.length ? projectsLink : "")}
+    ${heading("交付工作台", "跟进需求确认、交付执行、审批和待处理事项。", projects.length ?
+      projectsLink + `<a class="btn primary" href="#metrics/${encodeURIComponent(currentProject)}/all/30/all">查看交付效能</a>` : "")}
     ${scope}
     ${projects.length ? filters + queue : noProjects}
+    ${history}
     ${caseLink}
   </div>`;
 }
