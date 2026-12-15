@@ -3,6 +3,7 @@
 import io
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,7 +43,7 @@ class GatewayTests(unittest.TestCase):
 
             def do_GET(self):
                 case.upstream.append((self.path, self.headers))
-                self.send_response({"/redirect": 302, "/error": 500}.get(self.path, 200))
+                self.send_response({"/redirect": 302, "/error": 500}.get(self.path, self.server.code))
                 if self.path == "/redirect":
                     self.send_header("Location", "/unapproved")
                 if self.path != "/missing":
@@ -65,18 +66,20 @@ class GatewayTests(unittest.TestCase):
                         except OSError:
                             break
                     return
-                self.wfile.write(b"abcdef" if self.path == "/large" else self.server.group[-1:].encode())
+                self.wfile.write(b"abcdef" if self.path == "/large" else self.server.body)
 
-        self.ports = {}
-        for group in (OLD, NEW):
-            server = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
-            server.group = group
-            self.ports[group] = self.listen(server)
+        self.backend = Backend
+        self.ports = {OLD: self.instance(OLD, b"a"), NEW: self.instance(NEW, b"b")}
         self.paths = ["/receipts", "/legacy", "/slow", "/redirect", "/wrong", "/missing",
                       "/duplicate", "/truncated", "/bad-length", "/large", "/error"]
         gateway = test_gateway.make_server(self, "lab", "P-A", self.ports, self.paths)
         self.assertEqual(gateway.server_address[0], "127.0.0.1")
         self.port = self.listen(gateway)
+
+    def instance(self, group, body, code=200):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), self.backend)
+        server.group, server.body, server.code = group, body, code
+        return self.listen(server)
 
     def route_request(self, workspace, project, forward):
         self.calls.append((workspace, project))
@@ -139,6 +142,52 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(result, [504])
             self.release.set()
 
+    def test_independent_pools_freeze_configuration_and_advance_per_dispatch(self):
+        ports = {OLD: [self.ports[OLD], self.instance(OLD, b"a2")],
+                 NEW: (self.ports[NEW], self.instance(NEW, b"b2"), self.instance(NEW, b"b3"))}
+        self.port = self.listen(test_gateway.make_server(self, "lab", "P-A", ports, self.paths))
+        ports[OLD].clear()
+        ports.clear()
+        for self.chosen, body in [(OLD, b"a"), (NEW, b"b"), (NEW, b"b2"), (OLD, b"a2"),
+                                  (NEW, b"b3"), (NEW, b"b"), (OLD, b"a")]:
+            self.assertEqual(self.get("/receipts"), (200, body))
+        self.assertEqual(len(self.calls), 7)
+        self.assertEqual(len(self.upstream), 7)
+
+    def test_concurrent_dispatch_is_balanced_across_eight_instances(self):
+        bodies = [str(i).encode() for i in range(8)]
+        ports = {OLD: self.ports[OLD], NEW: [self.instance(NEW, body) for body in bodies]}
+        self.port = self.listen(test_gateway.make_server(self, "lab", "P-A", ports, self.paths))
+        self.chosen = NEW
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(self.get, ["/receipts"] * 24))
+        self.assertCountEqual(results, [(200, body) for body in bodies] * 3)
+        self.assertEqual(len(self.calls), 24)
+        self.assertEqual(len(self.upstream), 24)
+
+    def test_candidate_failures_are_reported_without_retrying_a_healthy_replica(self):
+        ports = {OLD: self.ports[OLD], NEW: [self.instance(OLD, b"mismatch"),
+                                             self.instance(NEW, b"busy", 503), self.ports[NEW]]}
+        self.port = self.listen(test_gateway.make_server(self, "lab", "P-A", ports, self.paths))
+        self.chosen = NEW
+        for index, result in enumerate([(502, b""), (503, b"busy"), (200, b"b")], 1):
+            self.assertEqual(self.get("/receipts"), result)
+            self.assertEqual(len(self.upstream), index)
+            self.assertEqual(len(self.calls), index)
+
+    def test_instance_bindings_validate_every_port_including_the_gateway(self):
+        for value in ([], (), list(range(10, 19)), [2, True], [2, 0], (2, 65536), [2, 2], [2, 1],
+                      [2, "3"], [2, [3]], {2, 3}, "2,3", [2, self.port]):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                test_gateway.make_server(self, "lab", "P-A", {OLD: 1, NEW: value}, self.paths, self.port)
+        with self.assertRaises(ValueError):
+            test_gateway.make_server(self, "lab", "P-A", [(OLD, 1), (NEW, 2), (OLD, 3)], self.paths)
+        with patch.object(test_gateway, "ThreadingHTTPServer") as http:
+            http.return_value.server_port = 4
+            with self.assertRaises(ValueError):
+                test_gateway.make_server(self, "lab", "P-A", {OLD: [1, 2], NEW: [3, 4]}, self.paths)
+            http.return_value.server_close.assert_called_once()
+
     def test_invalid_or_ambiguous_bindings_are_refused(self):
         for ports in ({OLD: 1}, {OLD: 1, NEW: 1}, {OLD: 1, NEW: True},
                       {OLD: 1, NEW: 0}, {OLD: 1, NEW: 65536}, {OLD: 1, "bad": 2}):
@@ -166,6 +215,21 @@ class GatewayCommandTests(unittest.TestCase):
             test_gateway.main(self.args)
         with store.transaction(write=False) as db:
             self.assertFalse(store.workspaces(db))
+
+    def test_command_accepts_comma_separated_ports_but_no_duplicates_or_empty_entries(self):
+        store = Store(self.base / "platform.sqlite3")
+        with store.transaction() as db:
+            store.save(db, "lab", {"projects": {"P-A": {}}})
+        with patch.object(test_gateway, "make_server") as factory, redirect_stdout(io.StringIO()):
+            test_gateway.main(self.args[:-1] + [NEW + "=8102,8103"])
+        self.assertEqual(tuple(factory.call_args.args[3][NEW]), (8102, 8103))
+        with patch.object(test_gateway, "ThreadingHTTPServer", side_effect=AssertionError("unexpected bind")):
+            for spec in ("", "8102,", "8102,,8103", "8102, 8103", "8102,8101", "8102,08102", "8102,0",
+                         "8102,65536", "8102,+1", "1,2,3,4,5,6,7,8,9"):
+                with self.subTest(spec=spec), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    test_gateway.main(self.args[:-1] + [NEW + "=" + spec])
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                test_gateway.main(self.args + ["--upstream", OLD + "=8104,8105"])
 
     def test_command_reads_existing_scope_and_uses_same_store_for_observations(self):
         store = Store(self.base / "platform.sqlite3")

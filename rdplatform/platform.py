@@ -21,6 +21,7 @@ from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
+from . import alert_delivery
 from . import delivery_metrics, iteration, release_evidence, service_catalog, service_rollout, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
@@ -30,6 +31,7 @@ from .tracked import RepoBinding, TrackedDelivery, configured_integrations, defa
 
 
 EDITOR = {
+    alert_delivery.ACK,
     service_catalog.PREVIEW,
     "create_requirement", "preview_requirement_intake", "apply_requirement_intake", "revise", "demo_revision", "confirm",
     "start_delivery", "tracked_commit", "request_preproduction", "replay_release_skill", "prepare_handoff", "accept_handoff", "observe_receipt", "run_model", "handoff", "validate",
@@ -60,6 +62,7 @@ DELIVERY = {
 
 
 ENVIRONMENT_OPERATIONS = {
+    alert_delivery.ACK: ("test", "recover"),
     **managed_baselines.OPERATIONS,
     **dict.fromkeys(quality_gates.ACTIONS, ("test", "read")),
     quality_gate_skills.PROPOSE: ("test", "read"),
@@ -210,9 +213,10 @@ class Platform:
         self.development = ManagedDevelopment(
             self.tracked, self.models, development_proposal, precheck_proposal=precheck_proposal,
             precheck_strategies=precheck_skills.with_execution_receipts(precheck_strategies))
+        self.alerts = alert_delivery.Worker.configured(self.store)
         self.test_deployments = deployments.TestDeployments(
             self.store, self.tracked, base / "test-environments", deployments.configured_smoke(),
-            on_healthy_change=promotions.expire_requests)
+            on_healthy_change=promotions.expire_requests, alert_channels=self.alerts.binding)
         self.managed_baselines = managed_baselines.ManagedBaselines(self.tracked, self.test_deployments)
         self.preproduction = promotions.PreproductionDeployments(
             self.store, self.tracked, base / "preproduction-environments", self.test_deployments,
@@ -429,6 +433,8 @@ class Platform:
                 rules := conversation_events.policies(state, key, self.conversation_sources))}
         workspace["skill_policies"] = {key: self._auto_promote(state, key) for key in projects}
         workspace["integrations"] = {"versioned_templates": True, "release_skill_evolution": True, "preproduction_promotion": True, "test_deployment": True, "execution": "local_scenario", "native_workflow": True, "model_development": True, "multi_repository_development": True}
+        if state.get("canary_incidents"):
+            alert_delivery.project_view(db, state, actor, workspace)
         workspace["workbench"] = workbench.build(state, actor, workspace)
         workspace["delivery_metrics"] = delivery_metrics.build(state, actor, workspace)
         return workspace
@@ -552,6 +558,8 @@ class Platform:
             try:
                 if action in access.ACTIONS:
                     result = access.apply(db, state, actor, action, payload)
+                elif action == alert_delivery.ACK:
+                    result = alert_delivery.acknowledge(db, state, actor, payload)
                 elif action == service_catalog.REVIEW:
                     result = service_catalog.review(self, state, actor, payload)
                 elif action in model_approvals.ACTIONS:

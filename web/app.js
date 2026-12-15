@@ -941,7 +941,7 @@ function deploymentAttempt(release, releases, open, {
     ${release.approval ? `<p class="micro body-text">审批记录 · <code class="mono">${esc(release.approval)}</code></p>` : ""}
     ${release.test_rollout_sha256 ? `<p class="micro body-text">来源测试环境分服务回执 SHA-256 · <code class="mono">${esc(release.test_rollout_sha256)}</code></p>` : ""}
     ${extra}
-    ${serviceRollout(release,{esc,time})}
+    ${serviceRollout(release,{esc,time,claimButton:environment === "test" ? btn : null})}
     ${release.error && release.error !== release.rollout?.error ? `<p class="body-text">${esc(release.error)}</p>` : ""}
     ${table(["仓库", "基线", "计划提交", "安装提交与回执"], rows)}
     ${deploymentRemoteEvidence(release)}
@@ -2354,6 +2354,7 @@ async function action(name, payload, button) {
     render();
     if (result?.access_token) showMaintenanceToken(result, {esc, btn});
     const success = {sync_git_repository: "已同步 Git 分支并固定提交",
+      acknowledge_canary_alert: "已认领灰度告警",
       record_delivery_feedback: "人工反馈已保存",
       review_delivery_friction: "摩擦复核已保存",
       route_delivery_improvement: "研判结果已保存", resolve_delivery_improvement: "改进子任务已处理",
@@ -2422,6 +2423,7 @@ async function action(name, payload, button) {
       }
     }
     const refreshOnConflict = ["accept_handoff", "activate_release_skill", "rollback_release_skill",
+      "acknowledge_canary_alert",
       "approve_repair_skill", "rollback_repair_skill", "approve_precheck_skill", "rollback_precheck_skill",
       "request_precheck_evaluation", "preview_precheck_evaluation",
       "template_override", "publish_template", "resolve_template", "set_template_reference",

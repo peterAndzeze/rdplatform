@@ -2,7 +2,7 @@
 
 from time import monotonic_ns
 
-from . import canary, release_evidence, remote_pr, service_rollout
+from . import alert_delivery, canary, release_evidence, remote_pr, service_rollout
 from .domain import PlatformError, activity
 
 
@@ -30,9 +30,10 @@ def problem(release):
     return None
 
 
-def _abort(state, release, reason):
+def _abort(state, project, release, reason):
     fields, _, title = service_rollout.withdraw(release, reason)
     release.update(fields)
+    alert_delivery.record(state, project, release)
     activity(state, title, release["group"]["id"], release["run"])
 
 
@@ -52,7 +53,7 @@ def _reserve(worker, workspace, project):
             return None
         reason = worker._authorization_error(db, state, project, release)
         if reason or release.get("canary_pending"):
-            _abort(state, release, reason or "上一条灰度请求中断，未收到完整回执")
+            _abort(state, project, release, reason or "上一条灰度请求中断，未收到完整回执")
         else:
             data = release["rollout"]["canary"]
             if data["state"] == "passed":
@@ -83,7 +84,7 @@ def _complete(worker, workspace, project, original, status, elapsed_ms, error):
                 activity(state, title, release["group"]["id"], release["run"])
             release["canary_sha256"] = release_evidence.canary_digest(release)
         if reason:
-            _abort(state, release, reason)
+            _abort(state, project, release, reason)
         worker.store.save(db, workspace, state)
 
 

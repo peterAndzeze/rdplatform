@@ -271,6 +271,51 @@ function windowMetrics(row,index) {
   </li>`;
 }
 
+const notificationKinds = {stopped:"停止扩量", rolled_back:"回滚完成", rollback_failed:"回滚失败", resolved:"重试通过"};
+const notificationStates = {
+  pending:["待发送",""], sending:["发送中","info"], retrying:["等待重试","warning"],
+  delivered:["端点已接收","success"], failed:["发送失败","danger"], blocked:["发送受阻","warning"]
+};
+
+function notificationReceipt(row, releaseId, ui) {
+  const kind = Object.hasOwn(notificationKinds,row?.kind) ? notificationKinds[row.kind] : null;
+  if (!kind || typeof row.id !== "string" || !row.id)
+    return '<div class="re-notification">通知回执待核实</div>';
+  const digest = typeof row.receipt_sha256 === "string" && /^[a-f0-9]{64}$/.test(row.receipt_sha256);
+  const delivered = row.status === "delivered" && positive(row.attempts) && stamp(row.delivered_at,ui) && digest;
+  const valid = Object.hasOwn(notificationStates,row.status) && (row.status !== "delivered" || delivered);
+  const status = valid ? tag(...notificationStates[row.status]) : tag("回执待核实","warning");
+  const retry = row.status === "retrying" && stamp(row.retry_at,ui);
+  const attempts = Number.isSafeInteger(row.attempts) && row.attempts >= 0 ? `尝试 ${row.attempts} 次` : "";
+  const key = `notice-${ui.claimButton ? "deploy" : "preview"}-${releaseId}-${row.id}`;
+  return `<details class="re-notification" data-release-evidence="${ui.esc(key)}">
+    <summary>${kind} ${status}<span>${attempts}</span></summary>
+    <div>事件编号 <code>${ui.esc(row.id)}</code></div>
+    ${row.at && stamp(row.at,ui) ? `<div>登记 ${stamp(row.at,ui)}</div>` : ""}
+    ${retry ? `<div>下次重试 ${retry}</div>` : ""}
+    ${delivered ? `<div>端点接收 ${stamp(row.delivered_at,ui)}</div>
+      <div>回执 SHA-256 <code>${row.receipt_sha256}</code></div>` : ""}
+  </details>`;
+}
+
+function incidentReceipt(release, ui) {
+  if (!release.incident) return "";
+  const {channel, can_ack, ack, notifications} = release.incident;
+  const claimed = typeof ack?.name === "string" && ack.name.trim() && stamp(ack.at,ui);
+  const owner = claimed ? `${tag("已认领","info")}<span>${ui.esc(ack.name)}</span>${claimed}`
+    : ack === null ? tag("尚未认领") : tag("认领待核实","warning");
+  const action = can_ack === true && ack === null && release.run && release.id && ui.claimButton
+    ? ui.claimButton("认领告警","acknowledge_canary_alert",{run:release.run, release:release.id},"primary small") : "";
+  const receipts = Array.isArray(notifications) ? notifications.map(row=>notificationReceipt(row,release.id,ui)).join("") : "";
+  const scope = channel === false ? "仅站内" : channel === true ? "外部通知" : "通知渠道待核实";
+  return `<section class="re-incident" aria-label="灰度告警处置">
+    <header class="re-ack"><b>平台值班</b>${owner}${action}</header>
+    <div class="re-channel"><b>${scope}</b>${receipts ? "<small>端点接收与值班认领分别记录。</small>"
+      : channel === true ? "<small>暂无通知回执</small>" : ""}</div>
+    ${receipts}
+  </section>`;
+}
+
 function canaryReceipt(release, ui) {
   const canary = release.rollout.canary;
   if (!canary) return "";
@@ -285,6 +330,7 @@ function canaryReceipt(release, ui) {
       <div>${ui.esc(alert.reason)}</div></div>` : ""}
     ${Array.isArray(windows) ? `<ol>${windows.map(windowMetrics).join("")}</ol>` : ""}
     <small>每档 5 分钟内观察 20 次请求。错误与最慢耗时仅统计候选，非 2xx 或超过 1 秒触发回滚。</small>
+    ${stopped && alert ? incidentReceipt(release,ui) : ""}
   </section>`;
 }
 

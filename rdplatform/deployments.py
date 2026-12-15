@@ -13,7 +13,7 @@ from subprocess import SubprocessError
 from uuid import uuid4
 from zipfile import BadZipFile, LargeZipFile
 
-from . import canary, canary_traffic
+from . import alert_delivery, canary, canary_traffic
 from . import access, quality_gates, release_access, release_evidence, remote_pr, service_rollout
 from .checks import isolation_available
 from .coordination import commit_group
@@ -172,12 +172,13 @@ class TestDeployments:
     state_key = "test_environments"
     label = "测试环境"
 
-    def __init__(self, store, tracked, root, smoke=None, *, on_healthy_change=None):
+    def __init__(self, store, tracked, root, smoke=None, *, on_healthy_change=None, alert_channels=None):
         self.store = store
         self.tracked = tracked
         self.root = root
         self.smoke = smoke
         self.on_healthy_change = on_healthy_change
+        self.alert_channels = alert_channels or {}
 
     def queue(self, state, run, actor, *, db, approval_id=None, kind="member"):
         if not isolation_available():
@@ -255,6 +256,8 @@ class TestDeployments:
             release["approval"] = approval["id"]
         if reused := _reuse_receipts(state, env, run, release):
             release["artifact_reuse"] = reused
+        if "canary" in (release_gate or {}):
+            alert_delivery.bind(db, state, project, release, self.alert_channels)
         env["releases"][rid] = release
         activity(state, "测试环境部署已排队", group["id"], run["key"], actor=actor)
         return release
@@ -636,6 +639,8 @@ class TestDeployments:
                             fields, pointer, title = self._blocked_phase(release, reason, completed=fields)
                     env["releases"][release["id"]].update(fields)
                     env.update(pointer)
+                    if self.environment == "test" and "rollout" in release:
+                        alert_delivery.record(state, project, env["releases"][release["id"]])
                     if "healthy" in pointer and self.on_healthy_change:
                         self.on_healthy_change(state, project)
                     if title:

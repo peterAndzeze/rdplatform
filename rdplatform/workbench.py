@@ -205,7 +205,11 @@ def _release_items(state, actor, environment, workspace, runs):
                     phase = "已恢复上版，待排查"
                 if release["id"] != identifier:
                     phase = "重试 · " + phase
+                incident = scoped["releases"][identifier].get("incident") or {}
+                assignee = (incident.get("ack") or {}).get("name")
                 detail = f"{label}灰度告警 · {phase} · {alert['reason']}"
+                if assignee:
+                    detail += f" · {assignee} 已认领"
                 yield _item(f"release:{identifier}", req, "attention", detail, path,
                             alert.get("at"), release.get("finished_at"), release["created_at"])
             elif status in RELEASE_STATES and (status in IN_FLIGHT or run["key"] not in latest):

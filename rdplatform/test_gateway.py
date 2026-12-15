@@ -7,8 +7,9 @@ import sqlite3
 from contextlib import closing, suppress
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import cycle
 from pathlib import Path
-from threading import Timer
+from threading import Lock, Timer
 from time import monotonic
 
 from . import dispatch_maintenance
@@ -21,6 +22,7 @@ from .tracked import TrackedDelivery
 
 HOST = "127.0.0.1"
 MAX_BYTES = 1_048_576
+MAX_INSTANCES = 8
 TIMEOUT = 2.0
 
 
@@ -73,12 +75,21 @@ def make_server(worker, workspace, project, ports, paths, port=0):
     segment(project.lower())
     if type(port) is not int or not 0 <= port <= 65535:
         raise ValueError("测试入口端口无效")
-    routes = dict(ports)
-    if (len(routes) < 2 or any(not isinstance(group, str) or not re.fullmatch(r"CG-[a-f0-9]{64}", group)
-                              or type(number) is not int or not 1 <= number <= 65535
-                              for group, number in routes.items())
-            or len(set(routes.values())) != len(routes) or port in routes.values()):
+    routes, used = {}, set()
+    for group, value in ports.items() if hasattr(ports, "items") else ports:
+        if not isinstance(group, str) or not re.fullmatch(r"CG-[a-f0-9]{64}", group) or group in routes:
+            raise ValueError("上游提交组无效或重复")
+        instances = tuple(value) if isinstance(value, (tuple, list)) else (value,)
+        if not 1 <= len(instances) <= MAX_INSTANCES:
+            raise ValueError(f"每个提交组须配置 1 至 {MAX_INSTANCES} 个实例")
+        for number in instances:
+            if type(number) is not int or not 1 <= number <= 65535 or number in used or number == port:
+                raise ValueError("上游实例须使用有效且独立的本地端口")
+            used.add(number)
+        routes[group] = cycle(instances)
+    if len(routes) < 2:
         raise ValueError("至少需要两组不同的提交组及对应的独立本地端口")
+    rotation = Lock()
     allowed = frozenset(paths)
     if (not allowed or len(allowed) != len(paths)
             or any(not isinstance(path, str) or not re.fullmatch(r"/[A-Za-z0-9_./~-]{0,255}", path)
@@ -106,7 +117,10 @@ def make_server(worker, workspace, project, ports, paths, port=0):
 
             def forward(snapshot):
                 group = snapshot["group"]
-                return _forward(routes.get(group), group, self.path)
+                # Only advance the selected group. Never retry or hide a failing instance.
+                with rotation:
+                    target = next(routes[group]) if group in routes else None
+                return _forward(target, group, self.path)
 
             try:
                 status, data = worker.route_request(workspace, project, forward)
@@ -121,7 +135,7 @@ def make_server(worker, workspace, project, ports, paths, port=0):
             self.wfile.write(data)
 
     server = ThreadingHTTPServer((HOST, port), Handler)
-    if server.server_port in routes.values():
+    if server.server_port in used:
         server.server_close()
         raise ValueError("测试入口与上游端口冲突")
     return server
@@ -143,16 +157,19 @@ def main(argv=None):
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--project", required=True)
     parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--upstream", action="append", required=True, metavar="CG-...=PORT")
+    parser.add_argument("--upstream", action="append", required=True, metavar="CG-...=PORT[,PORT...]",
+                        help=f"每组指定一次，最多 {MAX_INSTANCES} 个本机端口，组内按请求轮询")
     parser.add_argument("--path", action="append", required=True, help="允许的 GET 路径，可重复指定")
     args = parser.parse_args(argv)
     try:
         routes = {}
         for pair in args.upstream:
-            group, _, number = pair.partition("=")
-            if group in routes or not re.fullmatch(r"[0-9]{1,5}", number):
-                raise ValueError("上游必须为唯一提交组及本机端口")
-            routes[group] = int(number)
+            group, _, numbers = pair.partition("=")
+            values = numbers.split(",", MAX_INSTANCES)
+            if (group in routes or len(values) > MAX_INSTANCES
+                    or any(not re.fullmatch(r"[0-9]{1,5}", number) for number in values)):
+                raise ValueError("上游必须为唯一提交组及逗号分隔的本机端口")
+            routes[group] = tuple(map(int, values))
         base = args.data_dir.resolve(strict=True)
         store = _ExistingStore(base)
         with store.transaction(write=False) as db:

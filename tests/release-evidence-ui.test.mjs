@@ -126,6 +126,75 @@ test("complete observation windows still need a final switch, incomplete metrics
   assert.match(serviceRollout(release,ui),/待核实/);
 });
 
+function stoppedAlert() {
+  const {data,release,canary}=canaryExample();
+  Object.assign(canary,{state:"stopped",weight:0,alert:{at:release.at,reason:"HTTP 503"}});
+  Object.assign(canary.windows[1],{total:5,errors:1,closed_at:release.at});
+  Object.assign(release,{status:"rolled_back",run:data.key,rollback:{target:"D1",passed:true}});
+  release.rollout.traffic="restored";
+  release.incident={channel:false,can_ack:true,ack:null,notifications:[]};
+  return {data,release,incident:release.incident};
+}
+
+test("a local-only stop can be claimed once in deployment, never in the evidence preview",()=>{
+  const {data,release,incident}=stoppedAlert();
+  const calls=[], button=(...args)=>{calls.push(args);return "<button>认领告警</button>"};
+  const preview=releaseEvidenceCard(data,{...ui,btn:button});
+  assert.match(preview,/仅站内/);
+  assert.match(preview,/尚未认领/);
+  assert.doesNotMatch(preview,/认领告警|已认领|端点已接收/);
+  const detail=serviceRollout(release,{...ui,claimButton:button});
+  assert.equal(detail.split("认领告警").length,2);
+  assert.deepEqual(calls[0].slice(0,3),["认领告警","acknowledge_canary_alert",{run:data.key,release:release.id}]);
+  incident.can_ack=false;
+  assert.doesNotMatch(serviceRollout(release,{...ui,claimButton:button}),/认领告警/);
+  assert.equal(calls.length,1);
+});
+
+test("endpoint confirmation and an operator claim are independent of automatic recovery",()=>{
+  const {data,release,incident}=stoppedAlert();
+  incident.channel=true;
+  incident.notifications=[{kind:"stopped",id:"N-1",status:"delivered",at:release.at,delivered_at:release.at,
+    attempts:2,receipt_sha256:"a".repeat(64)},{kind:"rolled_back",id:"N-2",status:"retrying",attempts:1,
+      at:release.at,retry_at:"2026-12-15T10:01:00Z"}];
+  const html=releaseEvidenceCard(data,ui);
+  for(const part of ["端点已接收","N-1","尝试 2 次","a".repeat(64),"等待重试","N-2","10:01:00",
+    "尚未认领","恢复上版","停止扩量","回滚完成"]) assert.ok(html.includes(part),part);
+  assert.doesNotMatch(html,/已认领|已处理|仅站内/);
+  incident.ack={name:"值班 <A>",at:release.at};
+  const claimed=serviceRollout(release,{...ui,claimButton:()=>assert.fail("repeated claim")});
+  assert.match(claimed,/已认领/);
+  assert.match(claimed,/值班 &lt;A&gt;/);
+  assert.doesNotMatch(claimed,/<A>|尚未认领|认领告警/);
+  assert.match(claimed,/等待重试/);
+});
+
+test("notification failures and pending events display their own receipt state",()=>{
+  const {release,incident}=stoppedAlert();
+  incident.channel=true;
+  incident.notifications=["pending","sending","failed","blocked"].map((status,i)=>({
+    id:"N-"+i,kind:["stopped","rolled_back","rollback_failed","resolved"][i],status,attempts:i,at:release.at}));
+  const html=serviceRollout(release,ui);
+  for(const part of ["待发送","发送中","发送失败","发送受阻","回滚失败","重试通过"]) assert.ok(html.includes(part),part);
+  assert.equal(html.split('class="re-notification"').length-1,4);
+  assert.doesNotMatch(html,/已认领|端点已接收/);
+});
+
+test("older alerts and malformed notification receipts cannot claim delivery or acknowledgement",()=>{
+  const {release,incident}=stoppedAlert();
+  incident.channel=true;
+  incident.ack={name:"<em>",at:"invalid"};
+  incident.notifications=[null,{status:"delivered",kind:"stopped",id:'<img>"',receipt_sha256:"<svg>",at:release.at},
+    {status:"<b>",kind:"constructor",id:"<script>",attempts:-5}];
+  const html=serviceRollout(release,ui);
+  assert.match(html,/待核实/);
+  assert.doesNotMatch(html,/已认领|端点已接收|<img>|<em>|<svg>|<script>|undefined|NaN/);
+  delete release.incident;
+  const legacy=serviceRollout(release,ui);
+  assert.match(legacy,/灰度告警/);
+  assert.doesNotMatch(legacy,/re-incident|仅站内|已认领|端点已接收|认领告警/);
+});
+
 test("the deployment and evidence pages share ordered rollout receipts and reverse recovery",()=>{
   const data=staged(), release=data.release_evidence.releases[0];
   const detail=serviceRollout(release,ui);
