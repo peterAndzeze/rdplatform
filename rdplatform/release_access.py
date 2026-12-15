@@ -3,7 +3,7 @@
 from copy import deepcopy
 from uuid import uuid4
 
-from . import access, remote_pr
+from . import access, release_evidence, remote_pr
 from .coordination import commit_group
 from .domain import PlatformError, activity, entity, now
 
@@ -39,8 +39,10 @@ def _target(state, run):
         if run["status"] != "tracked_verified" or not run.get("commit_group"):
             return None
         group = commit_group(state["workspace"], run["key"], run["tasks"])
-        if group != run["commit_group"]:
+        if group != run["commit_group"] or not release_evidence.eligible(run):
             return None
+        if gate := release_evidence.gate(run):
+            target["release_gate_sha256"] = gate["sha256"]
         try:
             if evidence := remote_pr.deployment_evidence(run):
                 target["remote_evidence_sha256"] = evidence["sha256"]
@@ -56,6 +58,7 @@ def _target(state, run):
 
 def _matches(record, target):
     return (target is not None and record.get("remote_evidence_sha256") == target.get("remote_evidence_sha256")
+            and record.get("release_gate_sha256") == target.get("release_gate_sha256")
             and all(record.get(key) == value for key, value in target.items()))
 
 

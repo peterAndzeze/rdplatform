@@ -210,7 +210,7 @@ class Forge(ThreadingHTTPServer):
 
 
 @unittest.skipUnless(isolation_available(), "isolated remote Git checks require the macOS sandbox")
-class RemotePublicationTests(unittest.TestCase):
+class RemotePublicationFixture(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(folder.cleanup)
@@ -222,15 +222,7 @@ class RemotePublicationTests(unittest.TestCase):
             checkout = self.root / name
             checkout.mkdir()
             GitWorkspace.git(checkout, "init", "--initial-branch=main")
-            (checkout / "check.py").write_text("print('before')\n")
-            if name == "two":
-                (checkout / "joint.py").write_text(
-                    'import json, sys\n'
-                    'from pathlib import Path\n'
-                    'manifest = Path(sys.argv[1])\n'
-                    'assert all("after" in (manifest.parent / entry["path"] / "check.py").read_text() '
-                    'for entry in json.loads(manifest.read_text())["repositories"].values())\n'
-                )
+            self.write_sources(checkout, name)
             GitWorkspace.git(checkout, "add", ".")
             GitWorkspace.git(checkout, "commit", "-m", "Test baseline")
             bare = self.root / "team" / (name + ".git")
@@ -259,9 +251,7 @@ class RemotePublicationTests(unittest.TestCase):
         for name in self.repos:
             self.op("sync_git_repository", repo=name)
         self.project = self.op("create_project", name="工程项目", mode="existing", repos="one,two")["id"]
-        req = self.op("create_requirement", project=self.project, title="记录交付检查状态", source="更新检查输出")
-        self.op("confirm", requirement=req["id"], version=1)
-        self.run = self.op("start_delivery", requirement=req["id"], version=1)["key"]
+        self.prepare_delivery()
         for row in self.op("configure_employees"):
             if row["role"] == "业务系统开发":
                 self.developer = access.employee_id(row)
@@ -298,6 +288,35 @@ class RemotePublicationTests(unittest.TestCase):
     def external_refs(self):
         return {name: self.forge.git(f"team/{name}", "for-each-ref", "--format=%(objectname)", "refs/heads/ai-rd").stdout
                 for name in self.repos}
+
+    def queue_test_deployment(self):
+        self.launch()
+        run = self.drain()
+        self.assertEqual(run["workflow"]["status"], "completed",
+                         [step.get("detail") for step in run["workflow"]["stages"]])
+        release = self.op("deploy_test", run=self.run)
+        return run, release
+
+    def deployment_status(self, release):
+        return self.platform.view(self.owner)["test_environments"][self.project]["releases"][release["id"]]
+
+
+class RemotePublicationTests(RemotePublicationFixture):
+    def write_sources(self, checkout, name):
+        (checkout / "check.py").write_text("print('before')\n")
+        if name == "two":
+            (checkout / "joint.py").write_text(
+                'import json, sys\n'
+                'from pathlib import Path\n'
+                'manifest = Path(sys.argv[1])\n'
+                'assert all("after" in (manifest.parent / entry["path"] / "check.py").read_text() '
+                'for entry in json.loads(manifest.read_text())["repositories"].values())\n'
+            )
+
+    def prepare_delivery(self):
+        req = self.op("create_requirement", project=self.project, title="记录交付检查状态", source="更新检查输出")
+        self.op("confirm", requirement=req["id"], version=1)
+        self.run = self.op("start_delivery", requirement=req["id"], version=1)["key"]
 
     def block_for_model_handoff(self):
         original = self.platform.models[self.model]
@@ -1143,16 +1162,6 @@ class RemotePublicationTests(unittest.TestCase):
         self.assertNotIn("remote_ci", blocked["workflow"]["stages"][2])
         self.assertFalse(blocked["test_deployment_eligible"])
 
-    def queue_test_deployment(self):
-        self.launch()
-        run = self.drain()
-        self.assertEqual(run["workflow"]["status"], "completed")
-        release = self.op("deploy_test", run=self.run)
-        return run, release
-
-    def deployment_status(self, release):
-        return self.platform.view(self.owner)["test_environments"][self.project]["releases"][release["id"]]
-
     def request_promotion(self):
         run, test = self.queue_test_deployment()
         for _ in range(3):
@@ -1377,3 +1386,149 @@ class RemotePublicationTests(unittest.TestCase):
         self.assertEqual(run["workflow"]["status"], "completed")
         self.assertEqual(self.external_refs()["one"], original)
         self.assertEqual([len(rows) for rows in self.forge.pulls.values()], [1, 1])
+
+
+class ContractPublicationTests(RemotePublicationFixture):
+    def write_sources(self, checkout, name):
+        if name == "one":
+            source = '''MODE = "before"
+
+def register(router):
+    @router.post("/orders/cancel")
+    def cancel(units):
+        return 5 - units if MODE in {"after", "broken"} else 0
+'''
+        else:
+            source = '''MODE = "before"
+
+def cancel(client, deployed):
+    units = 4 if deployed and MODE == "broken" else 3
+    return client.post("/orders/cancel", units)
+'''
+            # Exit zero in both cases. Only the group-bound AC result can trigger recovery.
+            (checkout / "joint.py").write_text('''import json, runpy, sys
+from pathlib import Path
+from types import SimpleNamespace
+
+path = Path(sys.argv[1])
+manifest = json.loads(path.read_text())
+modules = {repo: runpy.run_path(str(path.parent / item["path"] / "check.py"))
+           for repo, item in manifest["repositories"].items()}
+routes = {}
+router = SimpleNamespace(post=lambda url: lambda handler: routes.setdefault(url, handler))
+client = SimpleNamespace(post=lambda url, units: routes[url](units))
+modules["one"]["register"](router)
+remaining = modules["two"]["cancel"](client, "environment" in manifest)
+print(json.dumps({"group": manifest["group"], "scenarios": [{"id": "AC-03", "passed": remaining == 2}]}))
+''')
+        (checkout / "check.py").write_text(source)
+
+    def prepare_delivery(self):
+        for name in self.repos:
+            scan = self.op("preview_service_catalog", project=self.project, repo=name)
+            self.assertEqual([(row["kind"], row["value"]) for row in scan["candidates"]],
+                             [("route" if name == "one" else "call", "POST /orders/cancel")])
+            self.op("review_service_catalog", project=self.project, repo=name,
+                    expected_revision=scan["revision"], proof=scan["proof"], owner="订单组",
+                    environment="测试集群", data_scope="订单行", selected=[row["id"] for row in scan["candidates"]])
+        self.start_reviewed_delivery("订单部分取消")
+
+    def start_reviewed_delivery(self, title):
+        req = self.op("create_requirement", project=self.project, title=title,
+                      source="# 验收\n- AC-03 POST /orders/cancel 五件取消三件后剩余两件")["id"]
+        self.op("confirm", requirement=req, version=1)
+        args = {"requirement": req, "version": 1, "impact": True}
+        view = self.op("preview_requirement_design", **args)
+        item, = view["items"]
+        self.assertCountEqual(item["proposed_repos"], self.repos)
+        view = self.op("review_requirement_item", **args, expected_revision=view["revision"], item=item["id"],
+                       catalog_sha256=view["catalog"]["sha256"], repos=item["proposed_repos"], decision="adopted")
+        self.assertEqual(view["catalog"]["dependencies"], ["two:one"])
+        draft = self.op("save_requirement_design", **args, expected_revision=view["revision"],
+                        dependencies="two:one", compatibility="保留原取消接口", release="双仓同步发布")
+        design = draft["plan"]["sha256"]
+        self.op("approve_requirement_design", **args, expected_revision=draft["revision"], plan_sha256=design)
+        run = self.op("start_delivery", requirement=req, version=1, design_sha256=design)
+        self.run = run["key"]
+        preview = self.platform.view(self.owner)["runs"][self.run]["release_evidence"]
+        self.assertIsNone(preview["group"])
+        self.assertEqual([row["id"] for row in preview["scenarios"]], ["AC-03"])
+
+    def test_same_group_release_and_failed_scenario_restores_verified_pair(self):
+        run, previous = self.queue_test_deployment()
+        for _ in range(3):
+            self.platform.test_deployments.tick()
+        previous = self.deployment_status(previous)
+        self.assertEqual(previous["status"], "passed", previous)
+        group = run["commit_group"]
+        commits = {row["repo"]: row["commit"] for row in group["commits"]}
+        self.assertCountEqual(commits, self.repos)
+        self.assertEqual(previous["group"], group)
+        self.assertEqual(previous["remote_evidence"]["delivery"]["group"], group)
+        self.assertEqual(previous["remote_acceptance"]["group"], group)
+        self.assertEqual({row["repo"]: row["commit"] for row in previous["installed"]}, commits)
+        self.assertEqual([len(rows) for rows in self.forge.pulls.values()], [1, 1])
+        for step in run["workflow"]["stages"][2:]:
+            self.assertEqual(step["remote_ci"]["group"], group)
+            self.assertEqual({row["repo"]: receipt["head_sha"] for row in step["remote_ci"]["repositories"]
+                              for receipt in row["runs"] if receipt["conclusion"] == "success"}, commits)
+        evidence = self.platform.view(self.owner)["runs"][self.run]["release_evidence"]
+        self.assertTrue(evidence["passed"], evidence)
+        self.assertEqual(evidence["group"], group["id"])
+        self.assertEqual({row["repo"]: row["commit"] for row in evidence["repositories"]}, commits)
+        for repo in evidence["repositories"]:
+            self.assertGreater(repo["pull"], 0)
+            self.assertCountEqual([row["stage"] for row in repo["ci"]], ["review", "test"])
+        self.assertCountEqual([(row["repo"], row["kind"], row["passed"]) for row in evidence["contracts"]],
+                              [("one", "route", True), ("two", "call", True)])
+        scenario, = evidence["scenarios"]
+        self.assertEqual(scenario["id"], "AC-03")
+        self.assertTrue(all(scenario[stage] is True for stage in ("review", "test", "deployment")))
+        self.assertEqual(evidence["releases"][0]["id"], previous["id"])
+
+        self.start_reviewed_delivery("测试环境取消数量校验")
+        self.platform.development.propose = lambda *_: (
+            {"edits": [{"path": "check.py", "old": "before", "new": "broken"}]}, {"request": "qa"})
+        second, release = self.queue_test_deployment()
+        self.assertNotEqual(group["id"], second["commit_group"]["id"])
+        for _ in range(4):
+            self.platform.test_deployments.tick()
+        current = self.deployment_status(release)
+        self.assertEqual(current["status"], "rolled_back", current)
+        self.assertEqual(current["acceptance"]["group"], second["commit_group"]["id"])
+        self.assertEqual(current["acceptance"]["checks"][0]["returncode"], 0)
+        self.assertFalse(current["acceptance"]["passed"])
+        self.assertFalse(current["acceptance"]["scenarios"][0]["passed"])
+        self.assertEqual(current["rollback"]["target"], previous["id"])
+        self.assertEqual(current["rollback"]["group"], group["id"])
+        self.assertTrue(current["rollback"]["receipt"]["scenarios"][0]["passed"])
+        state = self.platform.view(self.owner)
+        env = state["test_environments"][self.project]
+        self.assertEqual(env["active"], previous["id"])
+        self.assertEqual(env["healthy"], previous["id"])
+        recovery = state["runs"][self.run]["release_evidence"]
+        self.assertEqual(recovery["releases"][0]["rollback"],
+                         {"target": previous["id"], "group": group["id"], "passed": True})
+        self.assertIs(recovery["scenarios"][0]["deployment"], False)
+        self.assertCountEqual([(row["stage"], row["group"]) for row in recovery["history"]],
+                              [(stage, second["commit_group"]["id"]) for stage in ("review", "test")])
+
+    def test_renaming_both_ends_still_breaks_the_reviewed_contract(self):
+        # The repositories agree with each other, but the previously approved endpoint disappeared.
+        self.platform.development.propose = lambda *_: (
+            {"edits": [{"path": "check.py", "old": "before", "new": "after"},
+                       {"path": "check.py", "old": "/orders/cancel", "new": "/orders/refund"}]},
+            {"request": "qa"})
+        self.launch()
+        run = self.drain()
+        self.assertEqual(run["workflow"]["status"], "blocked")
+        self.assertTrue(run.get("commit_group"), [step.get("detail") for step in run["workflow"]["stages"]])
+        self.assertFalse(run["test_deployment_eligible"])
+        evidence = run["release_evidence"]
+        self.assertIs(evidence["passed"], False)
+        self.assertTrue(evidence["error"])
+        self.assertIs(evidence["scenarios"][0]["review"], True)
+        self.assertCountEqual([(row["repo"], row["value"], row["passed"]) for row in evidence["contracts"]],
+                              [(repo, "POST /orders/cancel", False) for repo in self.repos])
+        with self.assertRaises(PlatformError):
+            self.op("deploy_test", run=self.run)

@@ -256,6 +256,8 @@ class IssueWorkflow:
                   "url": f"{row['url']}#issuecomment-{comment}"}
         if release:
             result.update(release=release["id"], group=release["group"]["id"])
+            if gate := release.get("release_gate"):
+                result["release_gate_sha256"] = gate["sha256"]
         _link(state, row)["writeback"] = result
 
     def _poll(self, workspace, key, captured, stopped):

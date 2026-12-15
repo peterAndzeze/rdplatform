@@ -125,6 +125,7 @@ def _archived_ci(state, run, group, policy, targets):
     for stage, receipt in verified.items():
         for row in receipt["repositories"]:
             checks[row["repo"]].append({"stage": stage, "status": "success", "at": receipt.get("at"),
+                                        **({"commit_status": row["status"]} if "status" in row else {}),
                                         "checks": [{key: item[key] for key in CI_FIELDS} for item in row["runs"]]})
 
     board = state.get("delivery_improvements", {}).get(run["key"], {})
@@ -195,7 +196,10 @@ def _delivery(state, actor, project_id, req, version):
     prs, ci_verified = _remote(state, run)
     if not prs:
         return {**result, "run": key, "status": "unrecorded"}, "未归档与该版固定提交组匹配的完整 PR 回执。"
-    return {"run": key, "status": "recorded", "prs": prs}, None if ci_verified else "固定提交组缺少完整的研发或测试 CI 回执。"
+    result = {"run": key, "status": "recorded", "prs": prs}
+    if run.get("release_policy"):
+        result["has_acceptance"] = True
+    return result, None if ci_verified else "固定提交组缺少完整的研发或测试 CI 回执。"
 
 
 def _paths(affected, tasks):

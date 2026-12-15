@@ -14,7 +14,7 @@ from uuid import uuid4
 from . import (
     access, delivery_trace, dispatch_maintenance, handoff, improvement_events, managed_development, model_approvals, native_recovery,
     precheck_diagnostics, precheck_skills, quality_gate_skills, quality_gates, quality_scan,
-    record_fields, recovery_improvements, remote_pr,
+    record_fields, recovery_improvements, release_evidence, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
 from .deployments import managed_bindings
@@ -723,6 +723,9 @@ class Dispatcher:
         step.pop("queued_at", None)
         step.update(status=running, detail=detail, lease=lease)
         snapshot = {"key": run["key"], "tasks": deepcopy(run["tasks"])}
+        if "release_policy" in run:
+            snapshot.update(release_policy=deepcopy(run["release_policy"]), release_round=flow["round"],
+                            release_stage=step["id"])
         if "quality_policy" in run:
             snapshot["quality_policy"] = run["quality_policy"]
         if (flow.get("development") or {}).get("remote_pr"):
@@ -784,6 +787,7 @@ class Dispatcher:
                 or run.get("evidence_revision", 0) != job.evidence_revision
                 or managed_bindings(run.get("tasks", ())) != managed_bindings(job.snapshot.get("tasks", ()))
                 or run.get("quality_policy") != job.snapshot.get("quality_policy")
+                or run.get("release_policy") != job.snapshot.get("release_policy")
                 or (run.get("quality_policy") and job.stage == "test"
                     and run.get("commit_group") != job.snapshot.get("commit_group"))
                 or not lease or lease["token"] != job.lease or (not allow_expired and lease["until"] <= time())
@@ -1117,13 +1121,14 @@ class Dispatcher:
             step["receipt"] = receipt
             if run.get("commit_group"):
                 run["integration_review"] = receipt
+                release_evidence.record(run, receipt)
             if "remote_ci" in receipt:
                 step["remote_ci"] = receipt["remote_ci"]
         if receipt and receipt["passed"]:
             detail = "研发岗已核对远程 PR 和同组提交的 CI" if step.get("remote_ci") else "研发岗已核对整组 Git 提交，跨仓联调通过"
             self._complete(state, run, step, detail)
         else:
-            reason = error or "跨仓联调失败，详见研发岗回执"
+            reason = error or (receipt or {}).get("release_error") or "跨仓联调失败，详见研发岗回执"
             run.update(status="tracked_failed", validation_error=reason)
             self._block(state, run, step, reason, employee)
             self._queue_repair(db, state, run, step, receipt, employee, trace=trace["id"])
@@ -1140,6 +1145,7 @@ class Dispatcher:
         passed = repo_passed and integration_passed
         if receipts:
             self.tracked.finish(state, run, receipts, actor=employee, integration=integration)
+            release_evidence.record(run, integration)
         observed = passed if receipts and (not repo_passed or integration is not None or not run.get("commit_group")) else None
         trace = delivery_trace.check(state, run, employee, "test", observed,
                                      integration=integration, repositories=receipts or ())
@@ -1176,7 +1182,8 @@ class Dispatcher:
                     run["workflow"]["test_deployment_error"] = str(error)
                     activity(state, "测试环境自动部署未排队", str(error), run["key"], actor=employee)
         else:
-            reason = error or (outcome.get("error") if isinstance(outcome, dict) else None) or "仓库预设测试或跨仓联调失败，详见回执"
+            reason = (error or (integration or {}).get("release_error")
+                      or (outcome.get("error") if isinstance(outcome, dict) else None) or "仓库预设测试或跨仓联调失败，详见回执")
             if not receipts:
                 run.update(status="tracked_failed", validation_error=reason,
                            evidence_revision=run.get("evidence_revision", 0) + 1)

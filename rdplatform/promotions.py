@@ -7,9 +7,9 @@ from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
-from . import access, quality_gates, release_access, remote_pr
+from . import access, quality_gates, release_access, release_evidence, remote_pr
 from .checks import isolation_available
-from .deployments import IN_FLIGHT, TestDeployments, _digest, managed_bindings
+from .deployments import IN_FLIGHT, TestDeployments, _digest, managed_bindings, release_gate_matches
 from .domain import PlatformError, activity, now
 from .git_workspace import segment
 
@@ -23,7 +23,8 @@ def current_test_release(state, run):
 
 def _test_source(state, run):
     group = run.get("commit_group")
-    if run["status"] != "tracked_verified" or not group or not quality_gates.deployment_passed(run):
+    if (run["status"] != "tracked_verified" or not group or not quality_gates.deployment_passed(run)
+            or not release_evidence.eligible(run)):
         return None, {}
     project = state["requirements"][run["requirement"]]["project"]
     env = state.get("test_environments", {}).get(project)
@@ -31,8 +32,11 @@ def _test_source(state, run):
         return None, {}
     source = env["releases"].get(env["active"])
     proof = source.get("acceptance") if source else None
+    gate = release_evidence.gate(run)
+    integration = run["workflow"]["development"]["integration"] if gate else None
     if (not source or source["run"] != run["key"] or source["status"] != "passed"
             or source["group"] != group or not proof or proof.get("passed") is not True
+            or not release_gate_matches(source, gate, integration)
             or proof.get("group") != group["id"] or source.get("quality_gate") != quality_gates.deployment_receipt(run)):
         return None, {}
     try:
@@ -44,8 +48,10 @@ def _test_source(state, run):
     if managed != source.get("managed_repos", {}):
         return None, {}
     metadata = {"managed_repos": managed} if managed else {}
-    if gate := source.get("quality_gate"):
-        metadata["quality_gate"] = gate
+    if quality_gate := source.get("quality_gate"):
+        metadata["quality_gate"] = quality_gate
+    if gate:
+        metadata["release_gate"] = gate
     if verification:
         sources = {task["repo"]: task["git_source"] for task in run["tasks"] if task.get("git_source")}
         if sources != source.get("git_sources"):
@@ -78,8 +84,10 @@ def _matches_source(record, source, remote):
     return (source is not None and record["test_release"] == source["id"]
             and record["group"] == source["group"] and record["test_versions"] == _versions(source["installed"])
             and record["test_acceptance_at"] == source["acceptance"]["at"]
+            and release_gate_matches(record, remote.get("release_gate"), source.get("integration"))
             and all(record.get(key) == remote.get(key)
-                    for key in ("remote_evidence", "git_sources", "test_remote_verification_sha256", "managed_repos", "quality_gate")))
+                    for key in ("remote_evidence", "git_sources", "test_remote_verification_sha256",
+                                "managed_repos", "quality_gate")))
 
 
 def public_release(record):
@@ -118,6 +126,8 @@ class PreproductionDeployments(TestDeployments):
             if previous["status"] in IN_FLIGHT or (current and previous["status"] == "passed"):
                 if previous.get("managed_repos") != remote.get("managed_repos"):
                     raise PlatformError("已晋级版本绑定的受管仓库已变化，请核对测试部署证据", 409)
+                if not release_gate_matches(previous, remote.get("release_gate"), source["integration"]):
+                    raise PlatformError("已晋级版本的契约或验收场景回执已变化", 409)
                 return previous
             if previous["status"] == WAITING:
                 if not _matches_source(previous, source, remote):

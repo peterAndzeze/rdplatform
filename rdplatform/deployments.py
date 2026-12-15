@@ -12,7 +12,7 @@ from subprocess import SubprocessError
 from uuid import uuid4
 from zipfile import BadZipFile, LargeZipFile
 
-from . import access, quality_gates, release_access, remote_pr
+from . import access, quality_gates, release_access, release_evidence, remote_pr
 from .checks import isolation_available
 from .coordination import commit_group
 from .domain import PlatformError, activity, now
@@ -28,6 +28,13 @@ def managed_bindings(tasks):
     return {task["repo"]: task["managed_repo"] for task in tasks if task.get("managed_repo")}
 
 
+def release_gate_matches(release, expected, integration):
+    if expected is None:
+        return "release_gate" not in release
+    return (release.get("release_gate") == expected and release.get("integration") == integration
+            and (release["status"] != "passed" or release_evidence.accepted(release)))
+
+
 def _release_task(release, entry):
     repo = entry["repo"]
     task = {**entry, "change": {**entry, "candidate_ref": release.get("candidate_refs", {}).get(repo)},
@@ -41,7 +48,7 @@ def release_eligible(run):
     group = run.get("commit_group")
     if run["status"] != "tracked_verified" or not group or len(group["commits"]) < 2:
         return False
-    if not quality_gates.deployment_passed(run):
+    if not quality_gates.deployment_passed(run) or not release_evidence.eligible(run):
         return False
     for key in ("integration_review", "integration_validation"):
         proof = run.get(key) or {}
@@ -134,6 +141,7 @@ class TestDeployments:
         env = environments.setdefault(project, {"active": None, "healthy": None, "releases": {}})
         managed = managed_bindings(run["tasks"])
         gate = quality_gates.deployment_receipt(run)
+        release_gate = release_evidence.gate(run)
         for release in env["releases"].values():
             if release["group"]["id"] != group["id"]:
                 continue
@@ -143,6 +151,8 @@ class TestDeployments:
                     raise PlatformError("已有部署绑定的受管仓库已变化，请核对交付证据", 409)
                 if gate != release.get("quality_gate"):
                     raise PlatformError("已有部署固定的质量门禁回执已变化", 409)
+                if not release_gate_matches(release, release_gate, integration):
+                    raise PlatformError("已有部署的契约或验收场景回执已变化", 409)
                 return release
 
         rid = "TD-" + uuid4().hex
@@ -153,6 +163,8 @@ class TestDeployments:
                    "smoke_sha256": _digest(self.smoke) if self.smoke else None}
         if gate:
             release["quality_gate"] = gate
+        if release_gate:
+            release["release_gate"] = deepcopy(release_gate)
         sources = {task["repo"]: task["git_source"] for task in run["tasks"] if task.get("git_source")}
         if sources:
             release["git_sources"] = deepcopy(sources)
@@ -194,6 +206,8 @@ class TestDeployments:
             manifest["managed_repos"] = managed
         if gate := release.get("quality_gate"):
             manifest["quality_gate"] = gate
+        if release_gate := release.get("release_gate"):
+            manifest["release_gate"] = release_gate
         return manifest
 
     def _version_rows(self, destination, release):
@@ -279,6 +293,7 @@ class TestDeployments:
 
     def _accept(self, workspace, project, release, slot):
         checks = []
+        receipt = {"group": release["group"]["id"], "checks": checks, "passed": False}
         try:
             source = self._check_installed(workspace, project, release)
             entries = [(release["integration"]["suite"], "_acceptance.py")]
@@ -292,19 +307,26 @@ class TestDeployments:
                     code, output, elapsed = self.tracked.check_snapshot(
                         binding, source, slot, isolated=True, scratch=Path(directory))
                 checks.append({"suite": suite, "returncode": code, "output": output, "elapsed_ms": elapsed})
+                if filename == "_acceptance.py" and (gate := release.get("release_gate")):
+                    rows, error = release_evidence.parse(output, receipt["group"], gate["scenarios"])
+                    receipt["scenarios"] = rows
+                    if error:
+                        receipt["error"] = error
+                        break
                 if code != 0:
                     break
             self._check_installed(workspace, project, release)
-            return {"passed": all(check["returncode"] == 0 for check in checks), "checks": checks,
-                    "group": release["group"]["id"], "at": now()}
+            receipt["passed"] = "error" not in receipt and all(check["returncode"] == 0 for check in checks)
         except (PlatformError, OSError, ValueError, SubprocessError) as error:
-            reason = str(error) if isinstance(error, PlatformError) else "测试环境制品或验收进程无法读取"
-            return {"passed": False, "checks": checks, "error": reason, "group": release["group"]["id"], "at": now()}
+            receipt["error"] = str(error) if isinstance(error, PlatformError) else "测试环境制品或验收进程无法读取"
+        return {**receipt, "at": now()}
 
     def _authorization_error(self, db, state, project, release):
         run = state["runs"].get(release["run"])
         if (not run or not release_eligible(run)
                 or not release_access.tracked_release_is_current(state, run, project, release["group"])
+                or not release_gate_matches(release, release_evidence.gate(run),
+                                            run["workflow"]["development"]["integration"])
                 or quality_gates.deployment_receipt(run) != release.get("quality_gate")):
             return "当前交付与已排队的验收提交组不一致"
         sources = {task["repo"]: task["git_source"] for task in run["tasks"] if task.get("git_source")}
@@ -394,7 +416,8 @@ class TestDeployments:
 
         previous = env["releases"].get(release["previous"])
         rollback = {"target": release["previous"], "group": previous["group"]["id"] if previous else None, "at": now()}
-        receipt = self._accept(workspace, project, previous, slot) if previous and previous["status"] == "passed" else None
+        restorable = previous and previous["status"] == "passed" and release_evidence.accepted(previous)
+        receipt = self._accept(workspace, project, previous, slot) if restorable else None
         if receipt and receipt["passed"]:
             return {"status": "rolled_back", "rollback": {**rollback, "receipt": receipt, "passed": True},
                     "finished_at": now()}, {"active": previous["id"]}, f"{self.label}已恢复上一组通过验收的版本"

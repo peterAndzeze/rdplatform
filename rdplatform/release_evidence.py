@@ -1,0 +1,240 @@
+"""Bind reviewed contracts, frozen scenario checks and releases to one Git group."""
+
+import json
+import re
+from copy import deepcopy
+from hashlib import sha256
+
+from . import api_compatibility, remote_pr, service_catalog
+from .coordination import commit_group
+from .domain import PlatformError
+
+
+def _digest(data):
+    return sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def freeze(state, run):
+    design = run.get("requirement_design") or {}
+    if len(run["tasks"]) < 2 or not design.get("catalog_sha256"):
+        return
+    sheet = state["requirement_reviews"][run["requirement"]][str(run["version"])]
+    profiles = sheet.get("service_context", {}).get("profiles")
+    if not profiles or service_catalog._hash(profiles) != design["catalog_sha256"]:
+        raise PlatformError("已批准的服务证据不完整，请重新核对设计", 409)
+    facts = {}
+    for task in run["tasks"]:
+        repo = task["repo"]
+        profile = profiles.get(repo)
+        if not profile:
+            continue
+        if profile["baseline"] != task["base"]:
+            raise PlatformError("服务契约与本次 Git 基线不一致", 409)
+        selected = [row for row in profile["facts"] if row["kind"] in api_compatibility.KINDS]
+        if selected:
+            facts[repo] = deepcopy(selected)
+    if not facts:
+        return
+    scenarios = []
+    for clause in design["clauses"]:
+        if clause["kind"] != "scenario":
+            continue
+        match = re.match(r"^\s*(?:[-*+]\s*)?(AC-[0-9]{1,8})(?![A-Za-z0-9_-])", clause["text"], re.I)
+        if not match or any(row["id"] == match[1].upper() for row in scenarios):
+            raise PlatformError("跨仓验收场景须以唯一编号开头，例如 AC-03，修改需求后请重新确认设计", 409)
+        scenarios.append({"id": match[1].upper(), "title": clause["text"][match.end():].lstrip(" ：:-")})
+    if not scenarios:
+        raise PlatformError("已核实接口的跨仓设计需要至少一条已采纳的编号验收场景", 409)
+    run["release_policy"] = {"design": design["sha256"], "facts": facts, "scenarios": scenarios}
+
+
+def _unique(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate receipt field")
+    return data
+
+
+def parse(output, group, scenarios):
+    """The last line of the base-pinned integration driver is the complete verdict."""
+    try:
+        if not isinstance(output, str) or not group or not scenarios:
+            raise ValueError()
+        record = json.loads(output.strip().splitlines()[-1], object_pairs_hook=_unique)
+        if (not isinstance(record, dict) or set(record) != {"group", "scenarios"}
+                or record["group"] != group or not isinstance(record["scenarios"], list)):
+            raise ValueError()
+        expected = [row["id"] for row in scenarios]
+        found = {}
+        for row in record["scenarios"]:
+            if (not isinstance(row, dict) or set(row) != {"id", "passed"} or type(row["passed"]) is not bool
+                    or row["id"] in found):
+                raise ValueError()
+            found[row["id"]] = row
+        if len(found) != len(expected) or set(found) != set(expected):
+            raise ValueError()
+    except (KeyError, IndexError, TypeError, ValueError, RecursionError):
+        return [], "验收回执缺失或格式错误，请核对提交组、场景编号和布尔结果"
+    rows = [found[key] for key in expected]
+    failed = [r["id"] for r in rows if not r["passed"]]
+    return rows, ("验收场景未通过 · " + "、".join(failed)) if failed else ""
+
+
+def evaluate(tracked, workspace, run, receipt, is_current):
+    policy = run.get("release_policy")
+    if not policy:
+        return
+    checks, errors = [], []
+    tasks = {t["repo"]: t for t in run["tasks"]}
+    for repo, facts in policy["facts"].items():
+        tracked._require_current(is_current)
+        result = api_compatibility.check(tracked, workspace, tasks[repo], facts)
+        checks.extend({**r, "repo": repo} for r in result["checks"])
+        if not result["passed"]:
+            errors.append(repo + " · " + result["error"])
+    tracked._require_current(is_current)
+    scenarios, error = parse(receipt["output"], receipt["group"], policy["scenarios"])
+    if error:
+        errors.append(error)
+    if receipt["returncode"] != 0:
+        errors.append("固定联调脚本执行失败")
+    receipt.update(contracts=checks, scenarios=scenarios, policy_sha256=_digest(policy),
+                   round=run["release_round"], stage=run["release_stage"], release_error="；".join(errors))
+    if errors:
+        receipt["passed"] = False
+        receipt.setdefault("failure_kind", "contract_or_scenario")
+
+
+def record(run, receipt):
+    if run.get("release_policy") and receipt:
+        row = {k: receipt[k] for k in ("stage", "group", "round", "passed", "at")}
+        row["error"] = receipt["release_error"]
+        run["release_history"] = [*run.get("release_history", [])[-49:], row]
+
+
+def _matches(run, stage, proof):
+    policy, flow, group = run["release_policy"], run["workflow"], run["commit_group"]
+    return (proof.get("round") == flow["round"] and proof.get("stage") == stage
+            and proof.get("group") == group["id"] and proof.get("commits") == group["commits"]
+            and proof.get("policy_sha256") == _digest(policy)
+            and proof.get("script_sha256") == flow["development"]["integration"]["sha256"])
+
+
+def gate(run):
+    policy = run.get("release_policy")
+    if not policy:
+        return None
+    try:
+        if policy["design"] != run["requirement_design"]["sha256"] or not policy["facts"]:
+            return None
+        required = {(repo, row["id"]): row for repo, facts in policy["facts"].items() for row in facts}
+        proofs = {}
+        for stage, key in (("review", "integration_review"), ("test", "integration_validation")):
+            proof = run[key]
+            if (not _matches(run, stage, proof) or proof["passed"] is not True or proof["returncode"] != 0
+                    or proof["release_error"] or not required or len(proof["contracts"]) != len(required)):
+                return None
+            checks = {(r["repo"], r["id"]): r for r in proof["contracts"]}
+            if checks.keys() != required.keys():
+                return None
+            for identity, fact in required.items():
+                row = checks[identity]
+                if row["passed"] is not True or any(row[k] != fact[k] for k in ("kind", "value", "path", "line")):
+                    return None
+            rows, error = parse(proof["output"], proof["group"], policy["scenarios"])
+            if error or rows != proof["scenarios"] or any(r["passed"] is not True for r in proof["scenarios"]):
+                return None
+            proofs[stage] = _digest(proof)
+        return {"sha256": _digest(proofs), "scenarios": deepcopy(policy["scenarios"])}
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return None
+
+
+def eligible(run):
+    if "release_policy" in run:
+        return gate(run) is not None
+    return not any("policy_sha256" in (run.get(key) or {}) for key in ("integration_review", "integration_validation"))
+
+
+def accepted(release):
+    if "release_gate" not in release:
+        return True
+    try:
+        proof = release["acceptance"]
+        if (proof["passed"] is not True or proof["group"] != release["group"]["id"]
+                or not proof["checks"] or any(check["returncode"] != 0 for check in proof["checks"])):
+            return False
+        rows, error = parse(proof["checks"][0]["output"], proof["group"], release["release_gate"]["scenarios"])
+        return not error and rows == proof["scenarios"] and all(r["passed"] is True for r in proof["scenarios"])
+    except (KeyError, TypeError, IndexError):
+        return False
+
+
+def _repositories(workspace, run):
+    group, flow = run.get("commit_group"), run.get("workflow") or {}
+    if not group:
+        return [{"repo": t["repo"], "commit": None, "ci": []} for t in run["tasks"]]
+    rows = {c["repo"]: {"repo": c["repo"], "commit": c["commit"], "ci": []} for c in group["commits"]}
+    policy = (flow.get("development") or {}).get("remote_pr")
+    if not policy or commit_group(workspace, run["key"], run["tasks"]) != group:
+        return list(rows.values())
+    try:
+        targets = remote_pr._targets(group, policy, run.get("remote_delivery"))
+        for task in run["tasks"]:
+            repo = task["repo"]
+            branch = f"{policy[repo]['branch_prefix']}/{workspace}/{run['key']}/{task['change']['commit']}"
+            if (targets[repo]["branch"] != branch or not task.get("git_source")
+                    or task["git_source"] != policy[repo].get("source")):
+                return list(rows.values())
+        for repo, target in targets.items():
+            rows[repo].update(repository=target["repository"], pull=target["pull"])
+        known = {}
+        for step in flow["stages"]:
+            if step["id"] not in ("review", "test") or not step.get("remote_ci"):
+                continue
+            remote_pr._require_ci_receipt(step["remote_ci"], group, policy, targets, known=known)
+            known = remote_pr.ci_floor({step["id"]: step["remote_ci"]})
+            for receipt in step["remote_ci"]["repositories"]:
+                ci = rows[receipt["repo"]]["ci"]
+                ci.extend({"stage": step["id"], **{k: r[k] for k in ("id", "workflow_id", "run_attempt", "conclusion")}}
+                          for r in receipt["runs"])
+                if status := receipt.get("status"):
+                    ci.append({"stage": step["id"], "status": status})
+    except PlatformError:
+        pass  # Never link unverified evidence.
+    return list(rows.values())
+
+
+def public(state, run, project):
+    policy = run.get("release_policy")
+    if not policy:
+        return None
+    group = (run.get("commit_group") or {}).get("id")
+    env = state.get("test_environments", {}).get(project, {})
+    releases = []
+    for release in sorted(env.get("releases", {}).values(), key=lambda r: r["created_at"], reverse=True):
+        if release["run"] != run["key"]:
+            continue
+        row = {"id": release["id"], "group": release["group"]["id"], "status": release["status"],
+               "at": release.get("finished_at", release["created_at"]),
+               "scenarios": (release.get("acceptance") or {}).get("scenarios", [])}
+        if rollback := release.get("rollback"):
+            row["rollback"] = {k: rollback[k] for k in ("target", "group", "passed")}
+        releases.append(row)
+    results, errors, contracts = {}, [], []
+    for stage, key in (("review", "integration_review"), ("test", "integration_validation")):
+        proof = run.get(key)
+        if not group or not proof or not _matches(run, stage, proof):
+            continue
+        contracts = proof["contracts"]
+        results[stage] = {r["id"]: r["passed"] for r in proof["scenarios"]}
+        if proof["release_error"]:
+            errors.append(proof["release_error"])
+    latest = next((row for row in releases if row["group"] == group), None)
+    if latest:
+        results["deployment"] = {r["id"]: r["passed"] for r in latest["scenarios"]}
+    scenarios = [{**s, **{k: results.get(k, {}).get(s["id"]) for k in ("review", "test", "deployment")}}
+                 for s in policy["scenarios"]]
+    return {"group": group, "repositories": _repositories(state["workspace"], run), "contracts": contracts,
+            "scenarios": scenarios, "releases": releases, "history": list(reversed(run.get("release_history", []))),
+            "passed": False if errors else eligible(run) if "test" in results else None, "error": "；".join(errors)}

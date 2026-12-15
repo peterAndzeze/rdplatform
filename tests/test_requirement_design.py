@@ -8,6 +8,7 @@ from unittest.mock import patch
 from rdplatform import access, maintenance
 from rdplatform.domain import Actor, PlatformError
 from rdplatform.git_workspace import GitWorkspace
+from tests.workspace_cleanup import cleanup_workspace
 from rdplatform.platform import Platform
 from rdplatform.tracked import IntegrationBinding, RepoBinding
 
@@ -20,7 +21,7 @@ SOURCE = ("# 业务规则\n库存服务发出取消事件。\n\n"
 class RequirementDesignTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
+        self.addCleanup(cleanup_workspace, folder)
         root = Path(folder.name)
         self.author = Actor("Fixture author", "requirement-design-fixture", "owner", "author")
         self.approver = Actor("Fixture independent approval", self.author.workspace, "owner", "simulation-approver")

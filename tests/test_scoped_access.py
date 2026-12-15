@@ -1,7 +1,6 @@
 import errno
 import json
 import tempfile
-import time
 import unittest
 from http.client import HTTPConnection
 from threading import Thread
@@ -10,18 +9,7 @@ from unittest.mock import Mock
 from rdplatform.platform import Platform
 from rdplatform.domain import Actor
 from rdplatform.server import build_server
-
-
-def cleanup_workspace(directory):
-    # A workstation service may populate .git/hooks between scandir and rmdir.
-    for attempt in range(3):
-        try:
-            directory.cleanup()
-            return
-        except OSError as error:
-            if error.errno != errno.ENOTEMPTY or attempt == 2:
-                raise
-            time.sleep(0.05 * (attempt + 1))
+from tests.workspace_cleanup import cleanup_workspace
 
 
 class TestWorkspaceCleanup(unittest.TestCase):

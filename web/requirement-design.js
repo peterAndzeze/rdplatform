@@ -249,12 +249,14 @@ function impactDelivery(version, evidence, {esc, table}) {
   const {run, status, prs} = evidence;
   return `<div class="rail-item"><h3>v${esc(version)} 远程 PR 与 CI</h3>
     <p class="micro">${esc(impactDeliveryStates[status] ?? "证据状态未记录")}
-      ${run ? ` · <a href="#delivery/${encodeURIComponent(run)}">打开 v${esc(version)} 交付证据</a>` : ""}</p>
+      ${run ? ` · <a href="#delivery/${encodeURIComponent(run)}">打开 v${esc(version)} 交付证据</a>` : ""}
+      ${run && evidence.has_acceptance ? ` · <a href="#delivery/${encodeURIComponent(run)}/section/acceptance">核对契约、场景与回滚</a>` : ""}</p>
     ${prs.length ? table(["仓库与 PR", "候选提交", "CI 回执"], prs.map(pr => [
       `<p class="body-text">${esc(pr.repository || pr.repo)} #${esc(pr.pull)}</p>`,
       `<code class="mono">${esc(pr.commit)}</code>`,
-      pr.ci.length ? pr.ci.map(({stage, checks}) => `<div class="rail-item"><p>${esc(impactStages[stage] ?? stage)}</p>
-        ${checks.length ? checks.map(check => `<p class="body-text">工作流 ${esc(check.workflow_id)} / ${esc(check.id)} · 第 ${esc(check.run_attempt)} 次 ·
+      pr.ci.length ? pr.ci.map(({stage, checks, commit_status:status}) => `<div class="rail-item"><p>${esc(impactStages[stage] ?? stage)}</p>
+        ${status ? `<p class="body-text">独立 CI · ${esc(status.context)} #${esc(status.id)} · ${esc(ciStates[status.state] ?? status.state)}</p>` :
+        checks.length ? checks.map(check => `<p class="body-text">工作流 ${esc(check.workflow_id)} / ${esc(check.id)} · 第 ${esc(check.run_attempt)} 次 ·
           ${esc(ciStates[check.conclusion || check.status] ?? (check.conclusion || check.status || "状态未记录"))}</p>`).join("") : "<p>无工作流运行回执</p>"}</div>`).join("")
         : "尚无匹配的 CI 回执",
     ])) : ""}</div>`;

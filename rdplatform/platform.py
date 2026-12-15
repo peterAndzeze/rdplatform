@@ -21,7 +21,7 @@ from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
-from . import delivery_metrics, service_catalog, workbench
+from . import delivery_metrics, release_evidence, service_catalog, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
@@ -322,7 +322,8 @@ class Platform:
             projected = access.visible_run(state, actor, stored)
             if projected is None:
                 continue
-            run = {key: value for key, value in projected.items() if key not in {quality_gates.RECEIPTS, "quality_policy"}}
+            run = {key: value for key, value in projected.items()
+                   if key not in {quality_gates.RECEIPTS, "quality_policy", "release_policy", "release_history"}}
             project = access.project_for_run(state, run)
             run["test_approval_required"] = (access.test_approval_required(state, project)
                                              or bool((run.get("release") or {}).get("approval")))
@@ -338,6 +339,8 @@ class Platform:
                 visible_workflows.append(stored)
                 run["workflow"] = workflow.public(run["workflow"])
             if run.get("kind") == "tracked" and access.allowed(state, actor, project, environment="test"):
+                if evidence := release_evidence.public(state, stored, project):
+                    run["release_evidence"] = evidence
                 if gate := quality_gates.view(db, state, stored, actor):
                     if source := quality_gate_skills.source_option(state, stored):
                         source["can_propose"] = bool(source["can_propose"] and owner
@@ -767,7 +770,8 @@ class Platform:
             self.store.save(db, actor.workspace, state)
             if isinstance(result, dict) and result.get("key") in state["runs"] and result.get("requirement"):
                 result = access.visible_run(state, actor, result)
-                result = {key: value for key, value in result.items() if key not in {quality_gates.RECEIPTS, "quality_policy"}}
+                result = {key: value for key, value in result.items()
+                          if key not in {quality_gates.RECEIPTS, "quality_policy", "release_policy", "release_history"}}
                 if result.get("workflow"):
                     result = {**result, "workflow": workflow.public(result["workflow"])}
         if action in {"start_workflow", "retry_workflow", "tracked_commit", "configure_employees",
@@ -792,6 +796,7 @@ class Platform:
                 raise PlatformError("交付基线必须沿用已批准设计", 409)
             run = self.tracked.start(state, req, {**payload, "baselines": baselines}, repositories=list(baselines))
             run["requirement_design"] = design
+            release_evidence.freeze(state, run)
         quality_gates.freeze(state, run)
         return run
 
@@ -871,6 +876,8 @@ class Platform:
 
     @staticmethod
     def _guard_manual_validation(run):
+        if run.get("release_policy"):
+            raise PlatformError("跨仓契约和场景须通过研发与测试双岗核对，请启动岗位接力", 409)
         if run.get("quality_policy"):
             raise PlatformError("当前交付须通过原生测试和安全质量门禁", 409)
         if run.get("workflow"):

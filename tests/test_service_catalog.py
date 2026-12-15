@@ -8,6 +8,7 @@ from unittest.mock import patch
 from rdplatform import maintenance
 from rdplatform.domain import Actor, PlatformError
 from rdplatform.git_workspace import GitWorkspace
+from tests.workspace_cleanup import cleanup_workspace
 from rdplatform.platform import Platform
 from rdplatform.tracked import RepoBinding
 
@@ -15,7 +16,7 @@ from rdplatform.tracked import RepoBinding
 class ServiceCatalogTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
+        self.addCleanup(cleanup_workspace, folder)
         self.root = Path(folder.name).resolve()
         self.owner = Actor("Owner", "catalog", "owner", "owner")
         self.reader = Actor("Reader", "catalog", "viewer", "reader")

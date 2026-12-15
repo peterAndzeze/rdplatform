@@ -146,6 +146,21 @@ class RequirementImpactTests(unittest.TestCase):
         current["workflow"]["development"]["remote_pr"]["orders"]["source"] = STOCK
         self.assertFalse(self.preview(impact=True)["impact"]["delivery"]["current"]["prs"])
 
+    def test_verified_commit_status_in_version_impact_is_not_an_actions_attempt(self):
+        run = self.start_recorded_run(2)
+        run["release_policy"] = {"design": "approved"}
+        target = run["workflow"]["history"][0]["stages"][0]["remote_ci"]["repositories"][0]
+        required = {"context": "receipt-ci", "creator_id": 32}
+        run["workflow"]["development"]["remote_pr"][target["repo"]].update(workflows=[], required_status=required)
+        target.update(runs=[], status={**required, "id": 99, "sha": target["commit"], "state": "success"})
+        delivery = self.preview(impact=True)["impact"]["delivery"]["current"]
+        self.assertTrue(delivery["has_acceptance"])
+        pr = next(pr for pr in delivery["prs"] if pr["repo"] == target["repo"])
+        self.assertEqual(pr["ci"][0]["checks"], [])
+        self.assertEqual(pr["ci"][0]["commit_status"], target["status"])
+        target["status"]["sha"] = target["base"]
+        self.assertNotIn("commit_status", str(self.preview(impact=True)["impact"]["delivery"]))
+
     def test_scenario_trace_requires_matching_frozen_design_and_authorized_pr_group(self):
         for version in (1, 2):
             run = self.start_recorded_run(version)

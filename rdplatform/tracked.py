@@ -21,7 +21,7 @@ from types import MappingProxyType
 
 from .checks import isolated_command
 from .coordination import commit_group
-from . import managed_template, remote_git
+from . import managed_template, release_evidence, remote_git
 
 if os.name == "nt":
     import msvcrt
@@ -629,6 +629,7 @@ class TrackedDelivery:
                 "output": output, "elapsed_ms": elapsed, "at": now()}
         if code != 0:
             receipt["failure_kind"] = self._integration_failure(code, output, expected["id"])
+        release_evidence.evaluate(self, workspace, run, receipt, is_current)
         return receipt
 
     @staticmethod

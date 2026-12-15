@@ -17,6 +17,7 @@ import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
 import {navIcon, searchable, filterList, deliverySections} from "./navigation.js";
 import {catalogPanel, mergeDependencies} from "./service-catalog.js";
+import {releaseEvidenceCard, releaseVerdict} from "./release-evidence.js";
 
 const views = {
   home: ["交付工作台", "⌂", "按需求版本查看研发任务、模型接力和发布状态。"],
@@ -439,7 +440,7 @@ function trackedLinks() {
   if (!runs.length) return "";
   return card("真实工程交付", searchable("runs-query", "搜索交付名称或需求编号", runs.map((run) =>
     `<div data-list-row class="rail-item"><h3>${esc(data.requirements[run.requirement].title)}</h3>
-      <p>${esc(run.requirement)} · v${run.version} · ${badge(run.status)}</p>
+      <p>${esc(run.requirement)} · v${run.version} · ${releaseVerdict(run, badge)}</p>
       ${btn("查看真实交付", "ui:open_tracked", {key: run.key}, "small")}</div>`).join("")));
 }
 
@@ -776,6 +777,13 @@ function githubSubscriptionDetail(run) {
     ${control ? `<div class="actions">${control}</div>` : ""}</div>`;
 }
 
+function ciRows(repo) {
+  if (repo.status) return [{name: `独立 CI · ${repo.status.context} #${repo.status.id}`,
+    commit:repo.status.sha, result:repo.status.state}];
+  return repo.runs.map(ci => ({name:`${ci.workflow_id} / ${ci.id} · 第 ${ci.run_attempt} 次`,
+    commit:ci.head_sha, result:ci.conclusion}));
+}
+
 function remoteDeliveryCard(run) {
   const workflow = run.workflow;
   if (!workflow?.development?.remote_pr) return "";
@@ -810,9 +818,9 @@ function remoteDeliveryCard(run) {
       ]))}</details>
     ` : ""}
     ${checks.map((step) => `<div class="rail-item"><h3>${esc(step.role)}岗核对</h3>
-      ${table(["仓库", "工作流与运行", "CI 提交", "结果"], step.remote_ci.repositories.flatMap((repo) =>
-        repo.runs.map((ci) => [esc(repo.repository), esc(ci.workflow_id + " / " + ci.id + " · 第 " + ci.run_attempt + " 次"),
-          shortVersion(ci.head_sha), ci.conclusion === "success" ? "通过" : esc(ci.conclusion)])))}</div>`).join("")}
+      ${table(["仓库", "CI 回执", "CI 提交", "结果"], step.remote_ci.repositories.flatMap((repo) =>
+        ciRows(repo).map(ci => [esc(repo.repository), esc(ci.name),
+          shortVersion(ci.commit), ci.result === "success" ? "通过" : esc(ci.result)])))}</div>`).join("")}
   `);
 }
 
@@ -897,8 +905,8 @@ function deploymentRemoteEvidence(release) {
       <span class="mono">${esc(release.test_remote_verification_sha256)}</span></p>` : ""}
     ${phases.map(([label, receipt]) => `<details class="details"><summary>${label} · ${receipt ? "已核验" : "无通过回执"}</summary>
       ${receipt ? table(["仓库", "PR", "CI 运行", "固定提交"], receipt.repositories.flatMap((repo) =>
-        repo.runs.map((run) => [esc(repo.repository), esc("#" + repo.pull), esc(run.workflow_id + " / " + run.id + " · 第 " + run.run_attempt + " 次"),
-          shortVersion(run.head_sha)]))) : "<p>该阶段暂无已通过的远程回执。</p>"}</details>`).join("")}
+        ciRows(repo).map(ci => [esc(repo.repository), esc("#" + repo.pull), esc(ci.name),
+          shortVersion(ci.commit)]))) : "<p>该阶段暂无已通过的远程回执。</p>"}</details>`).join("")}
     </div>`;
 }
 
@@ -1125,7 +1133,8 @@ function trackedDetails(run) {
   const req = data.requirements[run.requirement];
   const isCurrent = run.status !== "superseded";
   const readTest = runPermission(data, run, "test", "read");
-  const validate = btn("运行仓库测试", "tracked_validate", {run: run.key}, "primary",
+  const validate = run.release_evidence ? "" :
+    btn("运行仓库测试", "tracked_validate", {run: run.key}, "primary",
     isCurrent && runPermission(data, run, "test", "test") && !run.workflow &&
     run.tasks.every((task) => task.change));
   const rows = run.tasks.map((task) => [
@@ -1149,10 +1158,11 @@ function trackedDetails(run) {
   return heading("交付中心", req.title, validate + link("查看本轮需求", `requirements/${encodeURIComponent(req.id)}/${run.version}`) +
     btn("回到交付列表", "ui:close_tracked")) +
     deliverySections(run.key, [
-      ["overview", "提交与需求", `${card(`${run.id} · 需求 v${run.version}`, table(["仓库", "开发基线", "关联提交", "状态", "操作"], rows), badge(run.status),
+      ["overview", "提交与需求", `${card(`${run.id} · 需求 v${run.version}`, `<div class="re-commits">${table(["仓库", "开发基线", "关联提交", "状态", "操作"], rows)}</div>`, releaseVerdict(run, badge),
         `${source} · 测试在固定提交的独立快照上执行`)}
       ${githubIssueEvidence(data, req.id, caseUI(), run.version)}
       ${readTest ? frozenRequirementDesign(run, {esc, card, table, time}) : ""}`],
+      ["acceptance", "跨仓验收", readTest ? releaseEvidenceCard(run, caseUI()) : ""],
       ["workflow", "执行与联调", readTest ? workflowCard(run) + repairCard(run) + developmentCard(run) +
         integrationCard(run) + remoteDeliveryCard(run) + handoffCard(run) : ""],
       ["approval", "门禁与审批", (readTest ? qualityGateCard(run, caseUI()) +
@@ -1943,10 +1953,15 @@ function render({followCapabilityLink = false} = {}) {
   const reviewsOpen = app.querySelector("[data-review-summary]")?.open;
   const revealFailures = followCapabilityLink && activeElement?.classList.contains("dm-cause");
   const workbenchFilter = activeElement?.dataset.workbenchFilter;
-  const detailRows = "[data-improvement-child], [data-template-change], [data-precheck-evaluation], [data-precheck-skill], [data-issue-diff]";
+  const detailRows = "[data-improvement-child], [data-template-change], [data-precheck-evaluation], [data-precheck-skill], [data-issue-diff], [data-release-evidence]";
   const detailId = element => element.dataset.improvementChild ?? element.dataset.templateChange ??
-    element.dataset.precheckEvaluation ?? element.dataset.precheckSkill ?? element.dataset.issueDiff;
-  const expanded = new Set([...app.querySelectorAll(detailRows)].filter(element => element.open).map(detailId));
+    element.dataset.precheckEvaluation ?? element.dataset.precheckSkill ?? element.dataset.issueDiff ??
+    element.dataset.releaseEvidence;
+  const expanded = new Map([...app.querySelectorAll(detailRows)]
+    .filter(element => element.open || element.hasAttribute("data-release-evidence"))
+    .map(element => [detailId(element), element.open]));
+  const focusedEvidence = !followCapabilityLink && activeElement?.matches("[data-release-evidence] > summary")
+    ? activeElement.parentElement.dataset.releaseEvidence : null;
   const page = currentPage();
   const view = {home: dashboard, requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings,
     metrics: () => renderMetrics(data, readSelection(pathParts()), {esc, heading})}[page];
@@ -1964,7 +1979,9 @@ function render({followCapabilityLink = false} = {}) {
       <div class="actions">${badge("本地研发环境")} ${btn("新建需求", "ui:create", {}, "small", canEdit() && !!Object.keys(data.projects).length)}</div>
     </header><div class="content">${view()}</div></main></div><dialog class="dialog" aria-labelledby="dialog-title" id="dialog"></dialog>`;
   for (const element of app.querySelectorAll(detailRows)) {
-    if (expanded.has(detailId(element))) element.open = true;
+    const key = detailId(element);
+    if (expanded.has(key)) element.open = expanded.get(key);
+    if (element.dataset.releaseEvidence === focusedEvidence) element.querySelector("summary").focus({preventScroll: true});
   }
   app.setAttribute("aria-busy", "false");
   for (const query of queries) {

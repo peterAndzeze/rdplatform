@@ -49,6 +49,12 @@ class SubscriptionRateLimited(PlatformError):
 
 
 @dataclass(frozen=True)
+class RequiredStatus:
+    context: str
+    creator_id: int
+
+
+@dataclass(frozen=True)
 class Publication:
     api_url: str
     repository: str
@@ -56,17 +62,39 @@ class Publication:
     workflows: tuple[int, ...]
     git_authorization_env: str | None
     api_token_env: str | None
+    required_status: RequiredStatus | None = None
 
     @property
     def identity(self):
-        return sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
+        fields = asdict(self)
+        if self.required_status is None:
+            # Keep historic Actions plans bound to their original publication identity.
+            fields.pop("required_status")
+        return sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def _ci_requirement(scope):
+    workflows = scope.get("workflows")
+    if "required_status" in scope:
+        required = scope["required_status"]
+        if (workflows != [] or not isinstance(required, dict) or set(required) != {"context", "creator_id"}
+                or type(required["creator_id"]) is not int or required["creator_id"] <= 0
+                or not isinstance(required["context"], str) or not 1 <= len(required["context"]) <= 255
+                or not required["context"].isprintable() or required["context"] != required["context"].strip()):
+            raise ValueError("独立 CI 须固定提交状态名称和发布者编号，并显式配置空工作流列表")
+        return RequiredStatus(**required)
+    if (not isinstance(workflows, list) or not 1 <= len(workflows) <= 8
+            or any(type(item) is not int or item <= 0 for item in workflows)
+            or len(set(workflows)) != len(workflows)):
+        raise ValueError("请配置 1 至 8 个不同的 GitHub Actions 工作流编号")
+    return None
 
 
 def configure(value, git_url, target):
     if value is None:
         return None
     if not isinstance(value, dict) or set(value) - {
-            "api_url", "repository", "branch_prefix", "workflows", "git_authorization_env", "api_token_env"}:
+            "api_url", "repository", "branch_prefix", "workflows", "required_status", "git_authorization_env", "api_token_env"}:
         raise ValueError("PR 和 CI 配置字段不合法")
     url, repo, prefix = (value.get(key) for key in ("api_url", "repository", "branch_prefix"))
     if not isinstance(url, str) or len(url) > 1000 or any(c.isspace() or ord(c) < 32 for c in url):
@@ -83,17 +111,13 @@ def configure(value, git_url, target):
     prefix = segment(prefix)
     if target == prefix or target.startswith(prefix + "/"):
         raise ValueError("候选分支前缀必须与目标分支分离")
-    workflows = value.get("workflows")
-    if (not isinstance(workflows, list) or not 1 <= len(workflows) <= 8
-            or any(type(item) is not int or item <= 0 for item in workflows)
-            or len(set(workflows)) != len(workflows)):
-        raise ValueError("请配置 1 至 8 个不同的 GitHub Actions 工作流编号")
+    required = _ci_requirement(value)
     push, api = (value.get(field) for field in ("git_authorization_env", "api_token_env"))
     if any(item is not None and (not isinstance(item, str) or not ENV_NAME.fullmatch(item)) for item in (push, api)):
         raise ValueError("远程写入凭据须使用环境变量")
     if (loopback and (push or api)) or (not loopback and not (push and api)):
         raise ValueError("HTTPS 发布须配置 Git 写入和 PR 凭据，本机测试不使用外部凭据")
-    return Publication(url.rstrip("/"), repo, prefix, tuple(workflows), push, api)
+    return Publication(url.rstrip("/"), repo, prefix, tuple(value["workflows"]), push, api, required)
 
 
 def plan(tracked, workspace, tasks):
@@ -110,6 +134,8 @@ def plan(tracked, workspace, tasks):
                                   "repository": remote.publication.repository, "target": remote.branch,
                                   "branch_prefix": remote.publication.branch_prefix,
                                   "workflows": list(remote.publication.workflows)}
+        if remote.publication.required_status:
+            frozen[task["repo"]]["required_status"] = asdict(remote.publication.required_status)
     return frozen
 
 
@@ -278,8 +304,11 @@ def publish_repository(binding, workspace, run, task, result, current, authorize
         number = _verified_pull(config, pulls[0], target)
     else:
         with authorized("create_pr", target):
-            response = _request(config, "/pulls", payload={"head": branch, "base": remote.branch,
-                "title": f"AI RD {run} / {repo}", "body": f"Frozen candidate {commit}\nFrozen base {base}"})
+            payload = {"head": branch, "base": remote.branch, "title": f"AI RD {run} / {repo}",
+                       "body": f"Frozen candidate {commit}\nFrozen base {base}"}
+            if urlsplit(config.api_url).hostname == "api.github.com":
+                payload["draft"] = True
+            response = _request(config, "/pulls", payload=payload)
             number = _verified_pull(config, response, target)
     return {**target, "pull": number, "at": now()}
 
@@ -300,6 +329,13 @@ def _by_repository(rows):
     return result if len(result) == len(rows) else {}
 
 
+def _frozen_requirement(scope):
+    try:
+        return _ci_requirement(scope if isinstance(scope, dict) else {})
+    except ValueError as error:
+        raise PlatformError("远程 CI 策略与已冻结的工作流或提交状态不一致", 409) from error
+
+
 def _targets(group, policy, delivery):
     if not isinstance(delivery, dict) or delivery.get("group") != group:
         raise PlatformError("远程 PR 回执与固定提交组不一致", 409)
@@ -309,9 +345,8 @@ def _targets(group, policy, delivery):
         raise PlatformError("远程 PR 回执未覆盖本轮仓库", 409)
     for repo, target in targets.items():
         item, scope = expected[repo], policy[repo]
-        if (not isinstance(scope, dict) or not isinstance(scope.get("workflows"), list)
-                or not scope["workflows"] or any(type(workflow) is not int for workflow in scope["workflows"])
-                or not isinstance(scope.get("branch_prefix"), str)
+        _frozen_requirement(scope)
+        if (not isinstance(scope.get("branch_prefix"), str)
                 or type(target.get("pull")) is not int or target["pull"] <= 0
                 or not isinstance(target.get("branch"), str)
                 or any(target.get(field) != item[field] for field in ("base", "commit"))
@@ -321,7 +356,7 @@ def _targets(group, policy, delivery):
     return targets
 
 
-def _require_ci_receipt(receipt, group, policy, targets):
+def _require_ci_receipt(receipt, group, policy, targets, *, known=None):
     if not isinstance(receipt, dict) or receipt.get("group") != group:
         raise PlatformError("远程 CI 回执与固定提交组不一致", 409)
     repos = _by_repository(receipt.get("repositories"))
@@ -330,9 +365,20 @@ def _require_ci_receipt(receipt, group, policy, targets):
     for repo, target in targets.items():
         recorded = repos[repo]
         runs = recorded.get("runs")
+        required = _frozen_requirement(policy[repo])
         workflows = policy[repo]["workflows"]
-        if (any(recorded.get(key) != value for key, value in target.items())
-                or not isinstance(runs, list) or len(runs) != len(workflows)
+        if any(recorded.get(key) != value for key, value in target.items()) or type(recorded.get("pull")) is not int:
+            raise PlatformError(f"远程 CI 回执与本轮 PR 不一致 · {repo}", 409)
+        if required:
+            status = recorded.get("status")
+            previous = (known or {}).get(repo, {}).get("status")
+            if (runs != [] or not isinstance(status, dict) or type(status.get("id")) is not int or status["id"] <= 0
+                    or type(status.get("creator_id")) is not int
+                    or status != {**asdict(required), "sha": target["commit"], "id": status["id"], "state": "success"}
+                    or previous and status["id"] < previous["id"]):
+                raise PlatformError(f"远程 CI 缺少固定提交和指定发布者的成功状态 · {repo}", 409)
+            continue
+        if ("status" in recorded or not isinstance(runs, list) or len(runs) != len(workflows)
                 or any(not isinstance(run, dict) or run.get("head_sha") != target["commit"]
                        or run.get("head_branch") != target["branch"]
                        or type(run.get("workflow_id")) is not int
@@ -358,7 +404,7 @@ def deployment_evidence(run):
     for stage in ("review", "test"):
         step = next((step for step in workflow["stages"] if step["id"] == stage and step["status"] == "completed"), {})
         receipt = step.get("remote_ci")
-        _require_ci_receipt(receipt, group, policy, targets)
+        _require_ci_receipt(receipt, group, policy, targets, known=ci_floor(checks))
         checks[stage] = receipt
     frozen = {"policy": policy, "delivery": delivery, "checks": checks}
     return {**frozen, "sha256": sha256(json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
@@ -374,8 +420,10 @@ def deployment_verification(release, evidence):
     policy = evidence["policy"]
     targets = _targets(group, policy, evidence["delivery"])
     checks = {phase: release.get(phase) for phase in ("remote_preflight", "remote_acceptance")}
-    for receipt in checks.values():
-        _require_ci_receipt(receipt, group, policy, targets)
+    prior = dict(evidence["checks"])
+    for phase, receipt in checks.items():
+        _require_ci_receipt(receipt, group, policy, targets, known=ci_floor(prior))
+        prior[phase] = receipt
         if not isinstance(receipt.get("at"), str) or not receipt["at"]:
             raise PlatformError("测试部署的远程复核缺少时间", 409)
     return sha256(json.dumps(checks, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -404,7 +452,10 @@ def verify_bundle(tracked, workspace, run, tasks, policy, delivery, current, *, 
             if pending is None or error.priority > pending.priority:
                 pending = error
         else:
-            receipts.append({**target, "runs": checks})
+            if config.required_status:
+                receipts.append({**target, "runs": [], "status": checks})
+            else:
+                receipts.append({**target, "runs": checks})
     current()
     if pending:
         raise pending
@@ -484,11 +535,59 @@ def ci_floor(checks):
     for bundle in checks.values():
         for target in bundle["repositories"]:
             streams = known.setdefault(target["repo"], {})
+            status = target.get("status")
+            if status and ("status" not in streams or status["id"] > streams["status"]["id"]):
+                streams["status"] = status
             for receipt in target["runs"]:
                 workflow = receipt["workflow_id"]
                 if workflow not in streams or ci_order(receipt) > ci_order(streams[workflow]):
                     streams[workflow] = receipt
     return known
+
+
+def _verify_status(config, target, current, previous, *, ci_read):
+    required = config.required_status
+    commit = target["commit"]
+    current()
+    page = _request(config, f"/commits/{commit}/status", query={"per_page": 100}, ci_read=ci_read)
+    rows = page.get("statuses") if isinstance(page, dict) else None
+    if (not isinstance(rows, list) or page.get("sha") != commit
+            or "repository" in page and not _matches_repo(page["repository"], config.repository)
+            or any(not isinstance(row, dict) or not isinstance(row.get("context"), str) for row in rows)
+            or type(page.get("total_count", len(rows))) is not int or page.get("total_count", len(rows)) != len(rows)
+            or page.get("state") not in ("pending", "success", "failure", "error")):
+        raise PlatformError("远程 CI 提交状态与仓库或候选提交不一致", 409)
+    matching = [row for row in rows if row["context"].casefold() == required.context.casefold()]
+    label = f"{config.repository} · {required.context}"
+    if not matching:
+        raise CIPending(f"等待固定候选提交的 CI 状态 · {label}", 409)
+    status = matching[0]
+    identifier, state = status.get("id"), status.get("state")
+    if (len(matching) != 1 or status["context"] != required.context or type(identifier) is not int or identifier <= 0
+            or state not in ("pending", "success", "failure", "error") or status.get("sha", commit) != commit):
+        raise PlatformError(f"远程 CI 的提交状态编号、名称或结果不合法 · {label}", 409)
+    if "creator" not in status:
+        # The combined endpoint can omit creator. Bind the newest entry of this
+        # context to the very same status ID before trusting its creator.
+        current()
+        details = _request(config, f"/commits/{commit}/statuses", query={"per_page": 100}, ci_read=ci_read)
+        if not isinstance(details, list) or any(not isinstance(row, dict) for row in details):
+            raise PlatformError("远程 CI 提交状态明细格式不合法", 409)
+        status = next((row for row in details if row.get("context") == required.context), {})
+        if (type(status.get("id")) is not int or status["id"] != identifier or status.get("state") != state
+                or status.get("sha", commit) != commit):
+            raise PlatformError(f"远程 CI 提交状态明细与最新回执不一致 · {label}", 409)
+    creator = status.get("creator")
+    if (not isinstance(creator, dict) or type(creator.get("id")) is not int
+            or creator["id"] != required.creator_id):
+        raise PlatformError(f"远程 CI 提交状态发布者不符合冻结策略 · {label}", 409)
+    if previous and identifier < previous["id"]:
+        raise CIPending(f"远程 CI 返回较早的提交状态，等待已确认轮次 · {label}", 409)
+    if state in ("failure", "error") or page["state"] in ("failure", "error"):
+        raise CIFailed(f"固定候选提交的远程 CI 未通过，等待同组重跑 · {label}", 409)
+    if state == "pending" or page["state"] == "pending":
+        raise CIPending(f"远程 CI 正在运行 · {label}", 409)
+    return {"id": identifier, "sha": commit, "state": state, **asdict(required)}
 
 
 def verify_ci(config, target, current, *, observations=None, known=None):
@@ -501,6 +600,12 @@ def verify_ci(config, target, current, *, observations=None, known=None):
     result = []
     pending = None
     known = known or {}
+    if config.required_status:
+        if config.workflows:
+            raise PlatformError("独立 CI 与 Actions 工作流不能混用", 409)
+        return _verify_status(config, target, current, known.get("status"), ci_read=ci_read)
+    if not config.workflows:
+        raise PlatformError("未登记远程 CI 工作流或提交状态", 409)
     for workflow in config.workflows:
         current()
         # The subprocess protocol transfers workflow IDs as JSON object keys.
