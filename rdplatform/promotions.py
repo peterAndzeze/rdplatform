@@ -21,6 +21,13 @@ def current_test_release(state, run):
     return _test_source(state, run)[0]
 
 
+def _transitioning(env):
+    # Staging retains the previous healthy target until the entire group is ready.
+    return (env.get("active") != env.get("healthy") or any(
+        row.get("status") in IN_FLIGHT and ("rollout" in row or (row.get("release_gate") or {}).get("services"))
+        for row in env.get("releases", {}).values()))
+
+
 def _test_source(state, run):
     group = run.get("commit_group")
     if (run["status"] != "tracked_verified" or not group or not quality_gates.deployment_passed(run)
@@ -28,7 +35,7 @@ def _test_source(state, run):
         return None, {}
     project = state["requirements"][run["requirement"]]["project"]
     env = state.get("test_environments", {}).get(project)
-    if not env or env["active"] != env["healthy"]:
+    if not env or _transitioning(env):
         return None, {}
     source = env["releases"].get(env["active"])
     proof = source.get("acceptance") if source else None
@@ -52,6 +59,11 @@ def _test_source(state, run):
         metadata["quality_gate"] = quality_gate
     if gate:
         metadata["release_gate"] = gate
+    if "rollout" in source:
+        digest = release_evidence._digest(source["rollout"])
+        if not (gate and gate.get("services") and proof.get("rollout_sha256") == digest):
+            return None, {}
+        metadata["test_rollout_sha256"] = digest
     if verification:
         sources = {task["repo"]: task["git_source"] for task in run["tasks"] if task.get("git_source")}
         if sources != source.get("git_sources"):
@@ -87,15 +99,16 @@ def _matches_source(record, source, remote):
             and release_gate_matches(record, remote.get("release_gate"), source.get("integration"))
             and all(record.get(key) == remote.get(key)
                     for key in ("remote_evidence", "git_sources", "test_remote_verification_sha256",
-                                "managed_repos", "quality_gate")))
+                                "managed_repos", "quality_gate", "test_rollout_sha256")))
 
 
 def public_release(record):
     evidence = record.get("remote_evidence")
-    if not evidence:
-        return record
-    result = {key: value for key, value in record.items() if key != "git_sources"}
-    result["remote_evidence"] = {"sha256": evidence["sha256"]}
+    result = {key: value for key, value in record.items() if key not in {"git_sources", "rollout"}}
+    if evidence:
+        result["remote_evidence"] = {"sha256": evidence["sha256"]}
+    if gate := record.get("release_gate"):
+        result["release_gate"] = {key: value for key, value in gate.items() if key != "services"}
     return result
 
 
@@ -128,6 +141,8 @@ class PreproductionDeployments(TestDeployments):
                     raise PlatformError("已晋级版本绑定的受管仓库已变化，请核对测试部署证据", 409)
                 if not release_gate_matches(previous, remote.get("release_gate"), source["integration"]):
                     raise PlatformError("已晋级版本的契约或验收场景回执已变化", 409)
+                if previous.get("test_rollout_sha256") != remote.get("test_rollout_sha256"):
+                    raise PlatformError("分服务测试部署回执已变化，请重新核对晋级来源", 409)
                 return previous
             if previous["status"] == WAITING:
                 if not _matches_source(previous, source, remote):
@@ -168,7 +183,7 @@ class PreproductionDeployments(TestDeployments):
             if not self._request_authorized(db, state, project, repos, record["requested"]):
                 raise PlatformError("预发布申请人的权限已失效，请重新申请", 403)
             test = state.get("test_environments", {}).get(project, {})
-            if test.get("healthy") == record["test_release"] and test.get("active") != test.get("healthy"):
+            if test.get("healthy") == record["test_release"] and _transitioning(test):
                 raise PlatformError("测试环境正在验收或恢复，请待当前版本稳定后再审批")
             source, remote = _test_source(state, run)
             if not _matches_source(record, source, remote):
@@ -221,6 +236,8 @@ class PreproductionDeployments(TestDeployments):
 
     def _manifest(self, release):
         manifest = super()._manifest(release)
+        if rollout := release.get("test_rollout_sha256"):
+            manifest.update(test_release=release["test_release"], test_rollout_sha256=rollout)
         if verification := release.get("test_remote_verification_sha256"):
             manifest.update(test_release=release["test_release"], test_remote_verification_sha256=verification)
         return manifest

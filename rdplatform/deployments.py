@@ -13,7 +13,7 @@ from subprocess import SubprocessError
 from uuid import uuid4
 from zipfile import BadZipFile, LargeZipFile
 
-from . import access, quality_gates, release_access, release_evidence, remote_pr
+from . import access, quality_gates, release_access, release_evidence, remote_pr, service_rollout
 from .checks import isolation_available
 from .coordination import commit_group
 from .domain import PlatformError, activity, now
@@ -91,7 +91,7 @@ def _matching_artifacts(state, env, run, release, plan):
             or not run["release_policy"].get("iteration_sha256")):
         return {}
     previous = env["releases"].get(env["healthy"])
-    target = release["id"] if release["status"] == "accepting" else env["healthy"]
+    target = release["id"] if release["status"] == "accepting" and "rollout" not in release else env["healthy"]
     if (not previous or previous["id"] != env["healthy"] or env["active"] != target
             or previous["status"] != "passed" or previous["run"] != plan.get("previous_run")
             or previous["id"] != plan["previous_release"] or previous["group"]["id"] != plan["previous_group"]
@@ -225,6 +225,11 @@ class TestDeployments:
                 return release
 
         rid = "TD-" + uuid4().hex
+        staged = "services" in (release_gate or {})
+        if any(r["status"] in IN_FLIGHT and (staged or "rollout" in r) for r in env["releases"].values()):
+            raise PlatformError("分服务发布期间测试环境只允许一组候选，请等待当前版本稳定", 409)
+        if staged and env["active"] != env["healthy"]:
+            raise PlatformError("测试环境尚未恢复到健康版本", 409)
         release = {"id": rid, "run": run["key"], "status": "queued", "group": group,
                    "created_at": now(), "previous": None, "installed": [], "acceptance": None,
                    "integration": deepcopy(integration), "executor": executor,
@@ -234,6 +239,8 @@ class TestDeployments:
             release["quality_gate"] = gate
         if release_gate:
             release["release_gate"] = deepcopy(release_gate)
+        if staged:
+            release["rollout"] = service_rollout.initial(release, env["healthy"])
         sources = {task["repo"]: task["git_source"] for task in run["tasks"] if task.get("git_source")}
         if sources:
             release["git_sources"] = deepcopy(sources)
@@ -381,13 +388,36 @@ class TestDeployments:
                 self._publish_bundle(workspace, project, release, staging, destination)
         return [{**row, "installed_at": now()} for row in rows]
 
-    def _check_installed(self, workspace, project, release):
+    def _check_bundle(self, workspace, project, release):
         destination = self._release_path(workspace, project, release)
         actual = self._integrity(destination, release)
         expected = [{key: value for key, value in row.items() if key != "installed_at"} for row in release["installed"]]
         if actual != expected:
             raise PlatformError("已安装的仓库制品和部署回执不一致")
         return destination / "source"
+
+    def _check_installed(self, workspace, project, release):
+        source = self._check_bundle(workspace, project, release)
+        if release.get("rollout") and release["status"] in {"accepting", "passed"}:
+            service_rollout.verify_ready(self, workspace, project, release)
+        return source
+
+    def serving_group(self, workspace, project):
+        """Resolve all routes for one request from one healthy, sealed local snapshot."""
+        with self.store.transaction(write=False) as db:
+            state = self.store.load(db, workspace)
+            env = state.get(self.state_key, {}).get(project, {})
+            active = env.get("active")
+            release = env.get("releases", {}).get(active)
+        if (not active or active != env.get("healthy") or not release or release["id"] != active
+                or release["status"] != "passed" or not release_evidence.accepted(release)):
+            raise PlatformError("测试入口尚无整组健康版本", 503)
+        if "rollout" in release:
+            paths = service_rollout.verify_ready(self, workspace, project, release)
+        else:
+            source = self._check_installed(workspace, project, release)
+            paths = {row["repo"]: source / segment(row["repo"]) for row in release["installed"]}
+        return {"release": active, "group": release["group"]["id"], "repositories": paths}
 
     def _accept(self, workspace, project, release, slot):
         checks = []
@@ -441,6 +471,9 @@ class TestDeployments:
         try:
             release_access.require_test(db, state, run, release.get("approval"))
             env = state.get(self.state_key, {}).get(project)
+            if ("services" in (release.get("release_gate") or {}) or "rollout" in release):
+                if not service_rollout.matches_environment(env, release):
+                    return "服务发布顺序、检查回执或健康版本已变化"
             if _reuse_receipts(state, env, run, release) != release.get("artifact_reuse", {}):
                 return "排队后的跨版本制品摘要已变化，请重新发起部署"
         except PlatformError as error:
@@ -469,6 +502,8 @@ class TestDeployments:
                                        evidence["delivery"], current, known=remote_pr.ci_floor(checks))
 
     def _blocked_phase(self, release, reason, completed=None):
+        if "rollout" in release and (release["status"] == "accepting" or release.get("installed")):
+            return service_rollout.withdraw(release, reason, completed)
         fields = {"status": "failed", "error": reason, "finished_at": now()}
         pointer = {}
         if release["status"] == "accepting":
@@ -483,9 +518,14 @@ class TestDeployments:
     def _phase(self, workspace, project, env, release, slot):
         current = release["id"]
         status = release["status"]
+        staged = "rollout" in release
+        if staged and status == "rolling_back":
+            return service_rollout.compensate(self, workspace, project, env, release, slot)
         if status == "queued":
             return {"status": "installing", "previous": env["healthy"], "started_at": now()}, {}, None
         if status == "installing":
+            if staged and release["installed"]:
+                return service_rollout.advance(self, workspace, project, release, slot)
             preflight = {}
             try:
                 if remote := self._remote_check(workspace, project, release):
@@ -494,6 +534,8 @@ class TestDeployments:
             except (PlatformError, OSError, ValueError, SubprocessError, BadZipFile, LargeZipFile) as error:
                 reason = str(error) if isinstance(error, PlatformError) else "无法安装或核对 Git 制品"
                 return {"status": "failed", "error": reason, "finished_at": now(), **preflight}, {}, f"{self.label}安装失败"
+            if staged:
+                return {"installed": rows, **preflight}, {}, "整组制品已核对，等待按依赖安装"
             return {"status": "accepting", "installed": rows, **preflight}, {"active": current}, f"{self.label}已安装整组制品"
         if status == "accepting":
             receipt = self._accept(workspace, project, release, slot)
@@ -501,6 +543,8 @@ class TestDeployments:
             if receipt["passed"]:
                 try:
                     remote = self._remote_check(workspace, project, release)
+                    if staged:
+                        service_rollout.verify_ready(self, workspace, project, release)
                 except (PlatformError, OSError, ValueError, SubprocessError) as error:
                     reason = str(error) if isinstance(error, PlatformError) else "无法复核安装后的远程 CI 证据"
                     receipt.update(passed=False, error=reason)
@@ -508,7 +552,15 @@ class TestDeployments:
                 fields = {"status": "passed", "acceptance": receipt, "finished_at": now()}
                 if remote:
                     fields["remote_acceptance"] = remote
+                if staged:
+                    rollout = {**release["rollout"], "traffic": "switched"}
+                    fields["rollout"] = rollout
+                    receipt["rollout_sha256"] = release_evidence._digest(rollout)
+                    return fields, {"active": current, "healthy": current}, "验收通过，测试入口已整组切换"
                 return fields, {"healthy": current}, f"{self.label}部署验收通过"
+            if staged:
+                return service_rollout.withdraw(release, receipt.get("error") or "整组场景验收失败",
+                                                {"acceptance": receipt})
             if not release["previous"]:
                 fields = {"status": "failed", "acceptance": receipt, "finished_at": now(),
                           "error": f"首次部署验收失败，{self.label}无可回滚版本"}

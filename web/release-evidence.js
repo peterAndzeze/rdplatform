@@ -1,5 +1,19 @@
 import {searchable} from "./navigation.js";
 
+export function stagedServicesOption(run, retry) {
+  if (retry || run.workflow || !run.release_evidence || !run.requirement_design || !(run.tasks?.length >= 2)) return "";
+  return `<div class="re-stage-option">
+    <label class="checkbox"><input type="checkbox" name="staged_services" aria-describedby="stage-policy">
+      测试环境按服务分步发布</label>
+    <p id="stage-policy" class="micro">按依赖逐仓检查，验收通过后整组切换。失败时逆序撤回候选服务。此设置也适用于手动部署。</p>
+  </div>`;
+}
+
+export function stagedPolicy(run) {
+  return run.workflow?.staged_services === true
+    ? '<p class="re-stage-note"><b>分服务发布</b>按依赖逐仓检查，验收通过后整组切换。</p>' : "";
+}
+
 export function reuseOption(run, {esc, prior}) {
   const plan = run.release_evidence?.iteration;
   if (run.workflow || !plan?.previous_release) return "";
@@ -196,14 +210,99 @@ function scenario(row, {esc}) {
   </div>`;
 }
 
+const serviceStates = {
+  pending:["待检查",""], ready:["已就绪","success"], failed:["检查失败","danger"], reverted:["已撤回","warning"],
+  skipped:["未执行",""]
+};
+
+function verifiedSwitch(release) {
+  const {traffic, services, reverted, error} = release.rollout;
+  if (traffic !== "switched" || release.status !== "passed" || error || !Array.isArray(reverted) || reverted.length ||
+      !Array.isArray(services) || services.length < 2) return false;
+  const commits = release.group?.commits;
+  if (commits && commits.length !== services.length) return false;
+  const ready = new Set();
+  for (const row of services) {
+    if (row.status !== "ready" || row.error || !row.repo || ready.has(row.repo) ||
+        !Number.isSafeInteger(row.elapsed_ms) || row.elapsed_ms < 0 ||
+        !Array.isArray(row.requires) || !row.requires.every(repo=>ready.has(repo)) ||
+        !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(row.commit) ||
+        (commits && !commits.some(c=>c.repo===row.repo && c.commit===row.commit))) return false;
+    ready.add(row.repo);
+  }
+  return true;
+}
+
+export function deploymentState(release) {
+  if (release.rollout && release.status === "passed" && !verifiedSwitch(release)) return ["切换待核实","warning"];
+  return Object.hasOwn(deployments,release.status) ? deployments[release.status] : ["状态待核实"];
+}
+
+function trafficLabel(release) {
+  switch (release.rollout.traffic) {
+    case "held": return tag("保持上版","info");
+    case "closed": return tag("入口关闭","warning");
+    case "switched": if (verifiedSwitch(release)) return tag("已整组切换","success"); break;
+    case "restored":
+      if (release.status === "rolled_back" && release.rollback?.passed === true) return tag("恢复上版","success");
+  }
+  return tag("入口待核实","warning");
+}
+
+function serviceStep(service, index, stopped, {esc}) {
+  const status = stopped && service.status === "pending" ? "skipped" :
+    Object.hasOwn(serviceStates,service.status) ? service.status : "unknown";
+  const elapsed = Number.isFinite(service.elapsed_ms) && service.elapsed_ms >= 0 ? `${service.elapsed_ms} ms` : "";
+  const deps = Array.isArray(service.requires) && service.requires.length ? `上游 · ${esc(service.requires.join("、"))}` : "无上游依赖";
+  const commit = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(service.commit)
+    ? `<code title="${service.commit}">${service.commit.slice(0,12)}</code>` : "提交待核实";
+  return `<li class="re-service" data-service-state="${status}">
+    <span class="re-step" aria-hidden="true">${index+1}</span>
+    <div><b>${esc(service.repo)}</b><small>${deps} · ${commit}</small></div>
+    <div class="re-check">${tag(...(serviceStates[status] ?? ["状态待核实"]))}${elapsed ? `<small>${elapsed}</small>` : ""}</div>
+    ${service.error ? `<p class="re-step-error">${esc(service.error)}</p>` : ""}
+  </li>`;
+}
+
+export function serviceRollout(release, ui) {
+  if (!release.rollout) return "";
+  const {services=[], reverted=[], error} = release.rollout;
+  const done = services.filter(row=>row.status === "ready" || row.status === "reverted").length;
+  const stopped = ["failed","rolling_back","rolled_back","rollback_failed"].includes(release.status);
+  const duplicate = services.some(row=>row.error && (row.error === error || `${row.repo} · ${row.error}` === error));
+  return `<section class="re-rollout" aria-label="分服务发布">
+    <header><b>分服务发布</b><span>通过检查 ${done}/${services.length}</span>
+      <span class="re-traffic">当次入口 ${trafficLabel(release)}</span></header>
+    <ol>${services.map((item,index)=>serviceStep(item,index,stopped,ui)).join("")}</ol>
+    ${error && !duplicate ? `<p class="re-step-error">${ui.esc(error)}</p>` : ""}
+    ${reverted.length ? `<p class="re-reverted"><b>逆序撤回</b> ${ui.esc(reverted.join(" → "))}</p>` : ""}
+  </section>`;
+}
+
+// Archived attempts can show past switches. Only live pointers identify the current group.
+export function activeRelease(environment) {
+  const current = environment?.releases?.[environment.active];
+  return environment?.active && environment.active === environment.healthy && current?.group?.id &&
+    current.status === "passed" && (!current.rollout || verifiedSwitch(current)) ? current : null;
+}
+
+export function liveGroup(environment, {esc}) {
+  if (!environment) return "";
+  const current = activeRelease(environment);
+  const body = current ? `<b>当前运行组</b><code>${esc(current.group.id)}</code>`
+    : `<b>测试环境</b><span>${environment.active ? "运行组待核实" : "暂无运行组"}</span>`;
+  return `<div class="re-live">${body}</div>`;
+}
+
 function deployment(row, group, ui) {
   const {esc} = ui;
   const rollback = row.rollback;
-  const state = Object.hasOwn(deployments, row.status) ? deployments[row.status] : ["状态待核实"];
+  const state = deploymentState(row);
   const target = rollback?.group || rollback?.target;
   return `<div class="re-item">
     <div><b>${esc(row.id)}</b>${tag(...state)}${stamp(row.at,ui)}</div>
     <small>${row.group && row.group === group ? "本提交组" : "部署提交组"} · ${esc(row.group ?? "未记录")}</small>
+    ${serviceRollout(row, ui)}
     ${row.scenarios?.length ? `<div>${row.scenarios.map(s=>`<span>${esc(s.id)} ${verdict(s.passed)}</span>`).join("")}</div>` : ""}
     ${rollback ? `<div class="re-recovery">${verdict(rollback.passed,"恢复验证通过","恢复失败")}
       <span>${rollback.passed === true ? "已恢复至" : "恢复目标"} ${esc(rollback.target ?? (target ? "" : "初始状态"))}</span>
@@ -238,7 +337,8 @@ export function releaseVerdict(run, fallback) {
   if (!evidence || run.status !== "tracked_verified") return fallback(run.status);
   const current = evidence.releases?.find(row => row.group === evidence.group);
   if (current && Object.hasOwn(deployments, current.status)) {
-    return tag(current.status === "passed" ? "测试部署通过" : deployments[current.status][0], deployments[current.status][1]);
+    const [state, tone] = deploymentState(current);
+    return tag(current.status === "passed" && tone === "success" ? "测试部署通过" : state, tone);
   }
   return evidence.passed === true ? tag("联调通过 · 待部署","info") : tag("待核对");
 }
@@ -248,7 +348,7 @@ function recoveryNote(release, esc, route) {
   const failed = (release.scenarios ?? []).filter(s => s.passed === false).map(s => esc(s.id));
   const recovered = release.status === "rolled_back" && release.rollback?.passed === true;
   const summary = recovered ? "部署未通过，已恢复上一组" : deployments[release.status][0];
-  const detail = recovered ? "恢复后已重新验收，当前运行上一组提交。" : "请在部署记录中核对失败原因和环境状态。";
+  const detail = recovered ? "上版在本次恢复后重新验收通过。" : "请在部署记录中核对失败原因和环境状态。";
   return `<div class="re-notice"><div><b>${summary}</b>
     <span>${failed.length ? failed.join("、")+" 未通过。 " : ""}${detail}</span></div>
     <a href="${route}release">查看部署详情 →</a></div>`;
@@ -272,9 +372,12 @@ export function releaseEvidenceCard(run, ui) {
     failed ? `${failed} 项失败` : ""
   ].filter(Boolean).join(" · ") : "待核对";
   const latest = releases.find(r=>r.group===group);
+  const staged = run.workflow?.staged_services === true || latest?.rollout;
   const current = `<div class="re-current"><b>本轮候选提交组</b><code>${esc(group || "等待提交组")}</code></div>`;
   const body = `<div class="release-evidence">
     ${recoveryNote(latest,esc,route)}
+    ${staged ? liveGroup(ui.environment,ui) : ""}
+    ${staged && !latest?.rollout ? stagedPolicy(run) : ""}
     ${current}${evidence.error ? `<p class="re-error">${esc(evidence.error)}</p>` : ""}
     ${migration(run,ui)}
     ${section(id,"01","提交与 PR / CI", coverage,
@@ -293,7 +396,7 @@ export function releaseEvidenceCard(run, ui) {
   </div>`;
   const passed = failed || evidence.passed===false ? false : verified===contracts.length ? evidence.passed : null;
   const outcome = latest && Object.hasOwn(deployments,latest.status)
-    ? tag(...deployments[latest.status]) : verdict(passed,"交付前核对通过","交付前核对失败");
+    ? tag(...deploymentState(latest)) : verdict(passed,"交付前核对通过","交付前核对失败");
   return card("跨仓验收", body, outcome,
     `需求 v${esc(run.version)} · 按提交组追溯双岗核对和部署回执`);
 }

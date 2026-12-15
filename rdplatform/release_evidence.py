@@ -5,7 +5,7 @@ import re
 from copy import deepcopy
 from hashlib import sha256
 
-from . import api_compatibility, remote_pr, service_catalog
+from . import api_compatibility, remote_pr, service_catalog, service_rollout
 from .coordination import commit_group
 from .domain import PlatformError
 
@@ -134,7 +134,8 @@ def gate(run):
     if not policy:
         return None
     try:
-        if policy["design"] != run["requirement_design"]["sha256"] or not policy["facts"]:
+        if (policy["design"] != run["requirement_design"]["sha256"] or not policy["facts"]
+                or not service_rollout.policy_matches(run)):
             return None
         plan = run.get("iteration_plan") or {}
         if "iteration_sha256" in policy or plan.get("reuse"):
@@ -168,7 +169,10 @@ def gate(run):
             if error or rows != proof["scenarios"] or any(r["passed"] is not True for r in proof["scenarios"]):
                 return None
             proofs[stage] = _digest(proof)
-        return {"sha256": _digest(proofs), "scenarios": deepcopy(policy["scenarios"])}
+        gate = {"sha256": _digest(proofs), "scenarios": deepcopy(policy["scenarios"])}
+        if "services" in policy:
+            gate["services"] = deepcopy(policy["services"])
+        return gate
     except (KeyError, TypeError, AttributeError, ValueError):
         return None
 
@@ -181,9 +185,17 @@ def eligible(run):
 
 def accepted(release):
     if "release_gate" not in release:
-        return True
+        return "rollout" not in release
     try:
         proof = release["acceptance"]
+        if "rollout" in release or "services" in release["release_gate"]:
+            if release.get("test_release") and release["id"].startswith("PP-"):
+                if not release.get("test_rollout_sha256"):
+                    return False
+            elif (not service_rollout.intact(release, ready=True)
+                  or release["rollout"]["traffic"] != "switched"
+                  or proof.get("rollout_sha256") != _digest(release["rollout"])):
+                return False
         if (proof["passed"] is not True or proof["group"] != release["group"]["id"]
                 or not proof["checks"] or any(check["returncode"] != 0 for check in proof["checks"])):
             return False
@@ -243,6 +255,10 @@ def public(state, run, project):
                "scenarios": (release.get("acceptance") or {}).get("scenarios", [])}
         if rollback := release.get("rollback"):
             row["rollback"] = {k: rollback[k] for k in ("target", "group", "passed")}
+        if release.get("rollout"):
+            row["rollout"] = deepcopy(release["rollout"])
+            if release.get("error") and not row["rollout"].get("error"):
+                row["rollout"]["error"] = release["error"]
         releases.append(row)
     results, errors, contracts = {}, [], []
     for stage, key in (("review", "integration_review"), ("test", "integration_validation")):

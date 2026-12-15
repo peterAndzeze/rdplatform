@@ -6,6 +6,44 @@
 .re-opt-in ul {margin:6px 0 5px; padding-left:22px; font-size:13px}
 .re-opt-in .micro {margin:0}
 .re-opt-in button {margin-top:8px}
+.re-stage-option {background:#f5f8fc; padding:9px 12px; border-radius:8px}
+.re-stage-option .micro {margin:3px 0 0 24px}
+.re-stage-note {font-size:13px; margin:6px 0; color:#465e7a}
+.re-stage-note b {margin-right:9px; color:#234aa0}
+.re-live {
+  display:flex; align-items:center; flex-wrap:wrap; gap:6px 12px; padding:10px 13px;
+  font-size:13px; background:#edf7f3; color:#165744; border-radius:8px; overflow-wrap:anywhere;
+}
+.re-live code {font-size:12px; user-select:all}
+.re-live:has(span) {color:#40546d; background:#f1f5f9}
+.re-rollout {
+  margin:8px 0; padding:10px 12px; background:#f6f8fc; border-radius:9px; min-width:0;
+  font-size:13px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere;
+}
+.re-rollout header {display:flex; align-items:center; gap:6px 11px; flex-wrap:wrap}
+.re-rollout header span:not(.badge),.re-service small {font-size:12px; color:var(--muted)}
+.re-traffic {margin-left:auto}
+.re-traffic .badge {margin-left:4px}
+.re-rollout ol {list-style:none; padding:0; margin:7px 0 0}
+.re-service {
+  display:grid; align-items:start; position:relative; gap:3px 9px; padding:8px 0;
+  grid-template-columns:22px minmax(0,1fr) auto;
+}
+.re-service:not(:last-child)::before {
+  content:""; position:absolute; top:31px; bottom:-6px; left:10px; width:2px; background:#dbe4ee;
+}
+.re-step {
+  display:grid; place-items:center; background:#e4ebf4; color:#345077;
+  border-radius:50%; font-size:12px; width:22px; height:22px; font-weight:700;
+}
+.re-service[data-service-state=ready] .re-step {background:#d8f1e7; color:#0e5b41}
+.re-service[data-service-state=failed] .re-step {background:#fae3e0; color:#8c3026}
+.re-service[data-service-state=reverted] .re-step {background:#fceccd; color:#814308}
+.re-service small {display:block; margin-top:1px}
+.re-check {text-align:right}
+.re-rollout .re-step-error {grid-column:2/-1; color:#943a28; margin:4px 0}
+.re-rollout .re-reverted {background:#fff6e7; color:#814308; border-radius:6px; padding:6px 9px}
+.re-reverted b {margin-right:6px}
 .release-evidence {
   display:grid; grid-template-columns:minmax(0,1fr); gap:9px;
   font-size:13px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere;
@@ -40,6 +78,7 @@
 .re-section>summary>span {color:#455c79; font-size:12px; text-align:right}
 .re-body {padding:0 14px; max-height:390px; overflow:auto}
 .re-body:has(>.re-iteration):not(:has([data-search-area])) {max-height:none}
+.re-body:has(.re-rollout) {max-height:none}
 .re-body>.micro,.re-repo,.re-item,.re-scenario {padding:11px 0; border-top:1px solid #e9edf5}
 .re-body [data-search-area]>.quick-filter {margin:9px 0; position:sticky; top:0; background:#fff; padding:5px 0}
 .re-repo,.re-scenario {display:grid; align-items:center; gap:9px 20px}
@@ -106,6 +145,11 @@
   .re-repo>div:first-child,.re-scenario>div:first-child {grid-column:1/-1}
 }
 @media(max-width:580px) {
+  .re-service {gap:4px 7px}
+  .re-traffic {margin-left:0}
+  .re-rollout {padding:9px 8px}
+  .re-service code {display:inline-block}
+  .re-live {padding:9px 10px}
   .card:has(>.release-evidence)>.card-head {flex-wrap:wrap}
   .re-section>summary {padding:10px; grid-template-columns:25px minmax(0,1fr) 10px; gap:3px 9px}
   .re-section>summary i {grid-row:1/3}

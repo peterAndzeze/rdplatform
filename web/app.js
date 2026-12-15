@@ -17,7 +17,8 @@ import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
 import {navIcon, searchable, filterList, deliverySections} from "./navigation.js";
 import {catalogPanel, mergeDependencies} from "./service-catalog.js";
-import {bindReuseOption, releaseEvidenceCard, releaseVerdict, reuseOption} from "./release-evidence.js";
+import {activeRelease, bindReuseOption, deploymentState, liveGroup, releaseEvidenceCard, releaseVerdict,
+  reuseOption, serviceRollout, stagedPolicy, stagedServicesOption} from "./release-evidence.js";
 
 const views = {
   home: ["交付工作台", "⌂", "按需求版本查看研发任务、模型接力和发布状态。"],
@@ -689,7 +690,7 @@ function workflowCard(run) {
       [esc(row.repo), shortVersion(row.commit)])) : ""}</div>` : "";
   const handoffView = handoffs.length ? table(["接棒时间", "原模型", "接任模型", "继续仓库"], handoffs.map((entry) =>
     [esc(time(entry.at)), esc(entry.from_model.label), esc(entry.to_model.label), esc(entry.next_repository)])) : "";
-  return card("岗位接力", model + plan + checkpointView + handoffView + templateSnapshot(workflow.template) + stages(workflow.stages) + history,
+  return card("岗位接力", model + stagedPolicy(run) + plan + checkpointView + handoffView + templateSnapshot(workflow.template) + stages(workflow.stages) + history,
     `<div class="actions">${badge("flow_" + workflow.status)}${retry}</div>`,
     `需求 v${run.version} · 第 ${workflow.round} 轮`);
 }
@@ -917,6 +918,9 @@ function deploymentAttempt(release, releases, open, {
   environment = "test", status = badge("test_deploy_" + release.status), extra = "",
 } = {}) {
   const installed = new Map((release.installed ?? []).map((item) => [item.repo, item]));
+  if (release.rollout && release.status === "passed" && deploymentState(release)[1] !== "success") {
+    status = `<span class="badge warning">${deploymentState(release)[0]}</span>`;
+  }
   const rollback = release.rollback ?? (release.status === "rolling_back" ? {target: release.previous} : null);
   const canReplay = canEdit() && ["passed", "rolled_back", "failed", "rollback_failed"].includes(release.status);
   const replay = btn("复盘此部署", "replay_release_skill", {run: release.run, environment, release: release.id}, "small", canReplay);
@@ -930,12 +934,14 @@ function deploymentAttempt(release, releases, open, {
         <small>制品 SHA-256 · <span class="mono">${esc(item.artifact_sha256)}</span></small>
         <small>树 SHA-256 · <span class="mono">${esc(item.tree_sha256)}</span></small></details>` : "未记录"];
   });
-  return `<details class="details"${open ? " open" : ""}>
+  return `<details class="details" data-release-evidence="attempt-${esc(release.id)}"${open ? " open" : ""}>
     <summary>${esc(time(release.created_at))} · ${status}</summary>
     <p class="micro body-text">部署 ${esc(release.id)} · 提交组 ${esc(release.group.id)}</p>
     ${release.approval ? `<p class="micro body-text">审批记录 · <code class="mono">${esc(release.approval)}</code></p>` : ""}
+    ${release.test_rollout_sha256 ? `<p class="micro body-text">来源测试环境分服务回执 SHA-256 · <code class="mono">${esc(release.test_rollout_sha256)}</code></p>` : ""}
     ${extra}
-    ${release.error ? `<p class="body-text">${esc(release.error)}</p>` : ""}
+    ${serviceRollout(release,{esc})}
+    ${release.error && release.error !== release.rollout?.error ? `<p class="body-text">${esc(release.error)}</p>` : ""}
     ${table(["仓库", "基线", "计划提交", "安装提交与回执"], rows)}
     ${deploymentRemoteEvidence(release)}
     ${deploymentChecks("自动验收", release.acceptance)}
@@ -958,6 +964,8 @@ function testDeploymentCard(run) {
     .reverse().sort((a, b) => b.created_at.localeCompare(a.created_at));
   const currentGroup = [active, healthy].some((release) => release?.group.id === group.id);
   const lastAttempt = attempts.find((release) => release.group.id === group.id);
+  const staged = run.workflow?.staged_services === true || lastAttempt?.rollout;
+  const running = staged ? activeRelease(env) : active;
   const eligible = run.test_deployment_eligible ?? (run.status === "tracked_verified" && run.integration_validation?.passed);
   const ready = eligible && group.commits.length > 1 && !deploying && !currentGroup;
   const approval = run.test_approval_required ? approvedTestRelease(run) : null;
@@ -968,11 +976,12 @@ function testDeploymentCard(run) {
   const deploy = btn(deployLabel, "deploy_test", payload, "primary small", canDeploy) ||
     testApprovalRequest(data, run, caseUI(), ready);
   return card("测试环境部署", `<div class="stack">
-    <div class="rail-item"><div class="actions"><h3>当前完整组</h3>${active ? badge("test_deploy_" + active.status) : ""}</div>
-      ${active ? `
-      <p class="mono">${esc(active.group.id)}</p>
-      ${table(["仓库", "基线", "当前提交"], active.group.commits.map(({repo, base, commit}) =>
-        [esc(repo), shortVersion(base), shortVersion(commit)]))}` : "<p>当前无完整部署。</p>"}
+    <div class="rail-item">
+      ${staged ? stagedPolicy(run) + liveGroup(env,{esc}) : `<div class="actions"><h3>当前完整组</h3>${active ? badge("test_deploy_" + active.status) : ""}</div>`}
+      ${running ? `
+      ${staged ? "" : `<p class="mono">${esc(running.group.id)}</p>`}
+      ${table(["仓库", "基线", "当前提交"], running.group.commits.map(({repo, base, commit}) =>
+        [esc(repo), shortVersion(base), shortVersion(commit)]))}` : staged && env ? "" : "<p>当前无完整部署。</p>"}
       ${healthy && healthy.id !== active?.id ? `<p class="micro body-text">最近验收通过组 · ${esc(healthy.group.id)}</p>` : ""}
       ${deploying && deploying.run !== run.key ? `<p>此项目正在处理另一项测试环境部署。${badge("test_deploy_" + deploying.status)}</p>` : ""}</div>
     ${run.workflow?.test_deployment_error ? `<p class="body-text">自动部署未排队 · ${esc(run.workflow.test_deployment_error)}</p>` : ""}
@@ -1165,7 +1174,7 @@ function trackedDetails(run) {
         `${source} · 测试在固定提交的独立快照上执行`)}
       ${githubIssueEvidence(data, req.id, caseUI(), run.version)}
       ${readTest ? frozenRequirementDesign(run, {esc, card, table, time}) : ""}`],
-      ["acceptance", "跨仓验收", readTest ? releaseEvidenceCard(run, caseUI()) : ""],
+      ["acceptance", "跨仓验收", readTest ? releaseEvidenceCard(run, {...caseUI(), environment:testEnvironment(data,run)}) : ""],
       ["workflow", "执行与联调", readTest ? workflowCard(run) + repairCard(run) + developmentCard(run) +
         integrationCard(run) + remoteDeliveryCard(run) + handoffCard(run) : ""],
       ["approval", "门禁与审批", (readTest ? qualityGateCard(run, caseUI()) +
@@ -2127,6 +2136,7 @@ function modelDialog(name, payload) {
       ${modelScopeFields(run, frozen)}
       ${reuseOption(run, {esc, prior})}
       <p>本地模型会收到已确认的需求及所列源码文件。${run.tasks.length > 1 ? "下游仓库还可读取已通过检查且获授权的上游变更。" : ""}本地模型不可用时暂停开发。</p>
+      ${stagedServicesOption(run, retry)}
       ${launch.fields}`, launch.payload, retry ? "重试" : "启动");
     bindReuseOption(document.querySelector("#dialog form"), prior);
     return true;
@@ -2741,6 +2751,8 @@ app.addEventListener("submit", async (event) => {
   }
   const deploy = form.querySelector('input[type="checkbox"][name="deploy_to_test"]');
   if (deploy) payload.deploy_to_test = deploy.checked;
+  const staged = form.querySelector('input[type="checkbox"][name="staged_services"]');
+  if (staged) payload.staged_services = staged.checked;
   const publish = form.querySelector('input[type="checkbox"][name="publish_pull_requests"]');
   if (publish) payload.publish_pull_requests = publish.checked;
   const reuse = form.querySelector('input[type="checkbox"][name="reuse_previous"]');

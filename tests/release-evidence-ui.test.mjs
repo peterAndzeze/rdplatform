@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {releaseEvidenceCard, releaseVerdict, reuseOption} from "../web/release-evidence.js";
+import {activeRelease, releaseEvidenceCard, releaseVerdict, reuseOption, serviceRollout,
+  stagedServicesOption} from "../web/release-evidence.js";
 
 const esc = value => String(value ?? "").replaceAll("&","&amp;").replaceAll('"',"&quot;").replaceAll("<","&lt;").replaceAll(">","&gt;");
 const ui = {esc, card:(title, body, tag, note) => [title, tag, note, body].join("\n"), time:value=>value};
@@ -15,6 +16,112 @@ const run = () => ({key:"run-1", requirement:"REQ-1", version:2, release_evidenc
     rollback:{target:"D1",group:"CG-previous",passed:true}, scenarios:[{id:"AC-03",passed:false}]}],
   history:[{group:"CG-failed",stage:"review",passed:false,error:"接口被移除",round:1,at:"2026-12-15T09:00:00Z"}]
 }});
+
+test("service staging is an explicit first-launch choice for a reviewed multi-repository run",()=>{
+  const data={...run(),tasks:[{},{}],requirement_design:{}};
+  const html=stagedServicesOption(data, false);
+  assert.match(html,/name="staged_services"/);
+  assert.match(html,/验收通过后整组切换/);
+  assert.doesNotMatch(html,/checked/);
+  assert.equal(stagedServicesOption(data, true),"");
+  for(const change of [{tasks:[{}]},{release_evidence:null},{requirement_design:null},{workflow:{}}])
+    assert.equal(stagedServicesOption({...data,...change}, false),"");
+});
+
+function staged() {
+  const data=run();
+  data.workflow={staged_services:true};
+  data.status="tracked_verified";
+  data.release_evidence.releases[0].rollout={traffic:"restored",reverted:["store-order","stock"],services:[
+    {repo:"stock",commit:"f".repeat(40),requires:[],status:"reverted",elapsed_ms:0},
+    {repo:"store-order",commit:"a".repeat(64),requires:["stock"],status:"reverted",elapsed_ms:71}
+  ]};
+  return data;
+}
+
+test("the deployment and evidence pages share ordered rollout receipts and reverse recovery",()=>{
+  const data=staged(), release=data.release_evidence.releases[0];
+  const detail=serviceRollout(release,ui);
+  assert.ok(detail && releaseEvidenceCard(data,ui).includes(detail));
+  for(const part of ["分服务发布","上游 · stock","0 ms","71 ms","已撤回","逆序撤回","store-order → stock",
+    "恢复上版","f".repeat(12),"a".repeat(12)]) assert.ok(detail.includes(part),part);
+  assert.ok(detail.indexOf("stock")<detail.indexOf("store-order"));
+  assert.doesNotMatch(detail,/已整组切换|当前运行|undefined/);
+  assert.equal(serviceRollout(run().release_evidence.releases[0],ui),"");
+  assert.doesNotMatch(releaseEvidenceCard(run(),ui),/re-rollout|分服务发布/);
+});
+
+test("failed service checks keep the earlier group distinct and escape all diagnostics",()=>{
+  const data=staged(), release=data.release_evidence.releases[0];
+  Object.assign(release,{status:"rolling_back",rollback:null});
+  Object.assign(release.rollout,{traffic:"held",reverted:[],error:"<svg>安装中止"});
+  Object.assign(release.rollout.services[0],{status:"ready"});
+  Object.assign(release.rollout.services[1],{repo:"<script>",requires:["<stock>"],status:"failed",error:"<img>未就绪"});
+  const environment={active:"D1",healthy:"D1",releases:{D1:{status:"passed",group:{id:"CG-running"}}}};
+  const html=releaseEvidenceCard(data,{...ui,environment});
+  for(const part of ["保持上版","已就绪","检查失败","&lt;script&gt;","&lt;stock&gt;","&lt;img&gt;","&lt;svg&gt;",
+    "当前运行组","CG-running",group]) assert.ok(html.includes(part),part);
+  assert.doesNotMatch(html,/<img>|<script>|<stock>|<svg>|已整组切换|已恢复至/);
+  assert.doesNotMatch(releaseEvidenceCard(data,ui),/CG-running|当前运行组/);
+  environment.healthy=null;
+  assert.doesNotMatch(releaseEvidenceCard(data,{...ui,environment}),/CG-running/);
+});
+
+test("a pending, incomplete or inconsistent rollout cannot claim a switch or a verified release",()=>{
+  const data=staged(), release=data.release_evidence.releases[0];
+  Object.assign(release,{status:"accepting",rollback:null});
+  Object.assign(release.rollout,{traffic:"closed",reverted:[]});
+  for(const service of release.rollout.services) service.status="ready";
+  assert.match(releaseEvidenceCard(data,ui),/入口关闭/);
+  release.rollout.traffic="switched";
+  assert.doesNotMatch(releaseEvidenceCard(data,ui),/已整组切换|部署通过/);
+  release.status="passed";
+  release.rollout.services[1].status="pending";
+  assert.match(releaseEvidenceCard(data,ui),/待检查/);
+  assert.doesNotMatch(releaseEvidenceCard(data,ui),/已整组切换|部署通过/);
+  assert.doesNotMatch(releaseVerdict(data,String),/部署通过/);
+  release.rollout.services[1].status="ready";
+  assert.match(releaseEvidenceCard(data,ui),/已整组切换/);
+  assert.match(releaseVerdict(data,String),/测试部署通过/);
+});
+
+test("a historical rollout cannot supply a live group, and only a verified rollback claims recovery",()=>{
+  const data=staged(), release=data.release_evidence.releases[0];
+  release.rollback.passed=false;
+  const html=releaseEvidenceCard(data,ui);
+  assert.doesNotMatch(html,/恢复上版|已恢复至|当前运行/);
+  data.release_evidence.releases=[];
+  assert.match(releaseEvidenceCard(data,ui),/分服务发布/);
+  assert.doesNotMatch(releaseEvidenceCard(data,ui),/已整组切换|当前运行/);
+});
+
+test("do not identify a mismatched or incomplete service receipt as the live group",()=>{
+  const release=staged().release_evidence.releases[0];
+  Object.assign(release,{status:"passed",rollback:null,group:{id:group,
+    commits:release.rollout.services.map(({repo,commit})=>({repo,commit}))}});
+  Object.assign(release.rollout,{traffic:"switched",reverted:[]});
+  for(const row of release.rollout.services) row.status="ready";
+  const env={active:"D2",healthy:"D2",releases:{D2:release}};
+  assert.equal(activeRelease(env),release);
+  const [provider, consumer]=release.rollout.services;
+  for(const change of [{repo:provider.repo},{commit:"0".repeat(64)},{elapsed_ms:-2},{requires:["other"]}]){
+    release.rollout.services[1]={...consumer,...change};
+    assert.equal(activeRelease(env),null);
+    assert.doesNotMatch(serviceRollout(release,ui),/已整组切换/);
+  }
+});
+
+test("failed first installation explains unstarted steps and deduplicates worker errors",()=>{
+  const release=staged().release_evidence.releases[0];
+  Object.assign(release,{status:"failed",rollback:null});
+  Object.assign(release.rollout,{traffic:"closed",reverted:[],error:"stock · 检查中止"});
+  Object.assign(release.rollout.services[0],{status:"failed",error:"检查中止"});
+  release.rollout.services[1].status="pending";
+  const html=serviceRollout(release,ui);
+  assert.match(html,/未执行/);
+  assert.equal(html.split("检查中止").length,2);
+  assert.doesNotMatch(html,/待检查|保持上版|已整组切换/);
+});
 
 test("reuse needs an explicit opt-in before launch, naming only authorized eligible repositories",()=>{
   const current = run();

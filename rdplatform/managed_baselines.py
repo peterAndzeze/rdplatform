@@ -68,6 +68,8 @@ def _source(state, run, project):
 def _source_digest(release):
     proof = {key: release.get(key) for key in ("group", "integration", "candidate_refs", "managed_repos",
                                              "acceptance", "installed", "smoke_sha256")}
+    if "rollout" in release:
+        proof["rollout"] = release["rollout"]
     return sha256(json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 

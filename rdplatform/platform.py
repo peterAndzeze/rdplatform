@@ -21,7 +21,7 @@ from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
-from . import delivery_metrics, iteration, release_evidence, service_catalog, workbench
+from . import delivery_metrics, iteration, release_evidence, service_catalog, service_rollout, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
@@ -653,6 +653,8 @@ class Platform:
                         else:
                             options = self._development_options(db, state, run, payload, actor)
                             iteration.authorize(state, run, options, payload.get("reuse_previous", False))
+                            staged = payload.get("staged_services", False)
+                            service_rollout.freeze(self.tracked, actor.workspace, run, options, staged)
                             project = state["requirements"][run["requirement"]]["project"]
                             self._reconcile_conversation_improvements(state, project)
                             frozen = template_improvements.freeze(state, project)
@@ -665,9 +667,13 @@ class Platform:
                             )
                             result = workflow.start(run, state, actor, options, test_deploy=automatic, template=frozen,
                                                     repair_authority=access.subject(db, state, actor, project))
+                            if staged:
+                                run["workflow"]["staged_services"] = result["staged_services"] = True
                     else:
                         options = None
                         flow = run.get("workflow", {})
+                        if "staged_services" in payload:
+                            raise PlatformError("测试服务发布方式已冻结，不能在重试时修改", 409)
                         if "reuse_previous" in payload or ((run.get("iteration_plan") or {}).get("reuse")
                                 and any(k in payload for k in ("development_model", "source_paths", "model_approval"))):
                             raise PlatformError("版本迁移重试须沿用本轮已冻结的模型、文件授权和复用计划", 409)
