@@ -143,6 +143,53 @@ class WorkbenchTests(unittest.TestCase):
         item = next(row for row in self.view(OWNER)["items"] if row["kind"] == "execution")
         self.assertEqual(item["at"], DATE)
 
+    def stopped_canary(self):
+        run = self.add_run()
+        alert = {"at": DATE, "reason": "候选版本返回 HTTP 503，停止扩量"}
+        release = {"id": "TD-STOP", "run": run["key"], "status": "rolling_back", "created_at": DATE,
+                   "group": run["commit_group"], "rollout": {"canary": {"state": "stopped", "alert": alert}}}
+        self.state["test_environments"] = {"P-REAL": {"releases": {release["id"]: release}}}
+        return release
+
+    def test_canary_stop_is_one_scoped_alert_through_withdrawal_and_recovery(self):
+        row = self.stopped_canary()
+        self.grant(VIEWER, ("orders", "stock"), environments={"test": ["read"]})
+        for status, expected in (("rolling_back", "回滚中"), ("rollback_failed", "回滚失败"),
+                                 ("rolled_back", "已恢复上版，待排查")):
+            row.update(status=status, rollback={"passed": status == "rolled_back"})
+            item, = self.view(VIEWER)["items"]
+            self.assertEqual((item["id"], item["kind"], item["at"], item["path"]),
+                             ("release:TD-STOP", "attention", DATE, "delivery/req-real-v1"))
+            for text in ("灰度告警", "HTTP 503", expected):
+                self.assertIn(text, item["detail"])
+        self.grant(VIEWER, ("orders", "stock"), environments={"preproduction": ["read"]})
+        self.assertEqual(self.view(VIEWER)["items"], [])
+        self.grant(VIEWER, ("orders",), environments={"test": ["read"]})
+        self.assertEqual(self.view(VIEWER)["items"], [])
+
+    def test_canary_stop_follows_current_group_until_a_successful_retry(self):
+        row = self.stopped_canary()
+        row.update(status="rolled_back", rollback={"passed": True})
+        releases = self.state["test_environments"]["P-REAL"]["releases"]
+        self.grant(VIEWER, ("orders", "stock"), environments={"test": ["read"]})
+        retry = releases["TD-RETRY"] = {**row, "id": "TD-RETRY", "status": "accepting", "rollout": {}}
+        item, = self.view(VIEWER)["items"]
+        self.assertIn("HTTP 503", item["detail"])
+        self.assertIn("重试", item["detail"])
+        retry.update(status="rolling_back", rollout=deepcopy(row["rollout"]))
+        retry["rollout"]["canary"]["alert"]["reason"] = "候选请求耗时 1200 ms，停止扩量"
+        item, = self.view(VIEWER)["items"]
+        self.assertEqual(item["id"], "release:TD-RETRY")
+        self.assertIn("1200 ms", item["detail"])
+        self.assertNotIn("503", item["detail"])
+        retry["status"] = "rolled_back"
+        releases["TD-GREEN"] = {"id": "TD-GREEN", "run": row["run"], "group": row["group"],
+                                "status": "passed", "created_at": DATE}
+        self.assertEqual(self.view(VIEWER)["items"], [])
+        del releases["TD-GREEN"]
+        self.state["runs"][row["run"]]["commit_group"] = {"id": "CG-OTHER", "commits": []}
+        self.assertEqual(self.view(VIEWER)["items"], [])
+
     def test_workflow_lists_legacy_requirement_without_title_or_revision_documents(self):
         run = self.add_run()
         self.req.pop("title")

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {activeRelease, releaseEvidenceCard, releaseVerdict, reuseOption, serviceRollout,
+import {activeRelease, bindCanaryOption, liveGroup, releaseEvidenceCard, releaseVerdict, reuseOption, serviceRollout,
   stagedServicesOption} from "../web/release-evidence.js";
 
 const esc = value => String(value ?? "").replaceAll("&","&amp;").replaceAll('"',"&quot;").replaceAll("<","&lt;").replaceAll(">","&gt;");
@@ -38,6 +38,93 @@ function staged() {
   ]};
   return data;
 }
+
+test("canary routing needs explicit staging, and removing staging clears the selection",()=>{
+  const html=stagedServicesOption({...run(),tasks:[{},{}],requirement_design:{}}, false);
+  assert.match(html,/name="canary_enabled"[^>]+disabled/);
+  for (const text of ["灰度发布","10%","50%","本机测试网关","5 分钟","20 次请求"]) assert.ok(html.includes(text),text);
+  const staged_services=Object.assign(new EventTarget(),{checked:false});
+  const canary_enabled={checked:false,disabled:true};
+  bindCanaryOption({elements:{staged_services,canary_enabled}});
+  staged_services.checked=true;
+  staged_services.dispatchEvent(new Event("change"));
+  assert.equal(canary_enabled.disabled,false);
+  assert.equal(canary_enabled.checked,false);
+  canary_enabled.checked=true;
+  staged_services.checked=false;
+  staged_services.dispatchEvent(new Event("change"));
+  assert.equal(canary_enabled.disabled,true);
+  assert.equal(canary_enabled.checked,false);
+  bindCanaryOption({elements:{}});
+});
+
+function canaryExample() {
+  const data=staged(), release=data.release_evidence.releases[0];
+  data.workflow.canary_enabled=true;
+  Object.assign(release,{status:"accepting",previous:"D1",rollback:null,scenarios:[{id:"AC-03",passed:true}]});
+  const canary={state:"observing",weight:50,windows:[
+    {weight:10,total:20,candidate:2,errors:0,max_ms:40,started_at:release.at,closed_at:release.at},
+    {weight:50,total:6,candidate:3,errors:0,max_ms:86,started_at:release.at}
+  ]};
+  Object.assign(release.rollout,{traffic:"held",reverted:[],canary});
+  for(const service of release.rollout.services) service.status="ready";
+  const environment={active:"D1",healthy:"D1",releases:{D1:{status:"passed",group:{id:"CG-old"}},
+    D2:{...release,group:{id:group}}}};
+  return {data,release,canary,environment};
+}
+
+test("only an active observation displays both groups and the current request window",()=>{
+  const {data,environment,release}=canaryExample();
+  const html=releaseEvidenceCard(data,{...ui,environment});
+  for(const text of ["灰度观察中","上版 50%","候选 50%", "10%", "20/20", "6/20", "86 ms","CG-old",group])
+    assert.ok(html.includes(text),text);
+  assert.match(releaseVerdict(data,String),/灰度观察中/);
+  assert.doesNotMatch(html,/保持上版|部署通过|已整组切换/);
+  assert.ok(liveGroup(environment,ui).includes(group));
+  delete environment.releases.D2;
+  assert.ok(!liveGroup(environment,ui).includes(group));
+  assert.doesNotMatch(serviceRollout(release,ui),/当前运行组/);
+});
+
+test("a stopped window records its escaped alert once and waits for a separate recovery proof",()=>{
+  const {data,release,canary}=canaryExample();
+  const reason="响应 <503> 异常";
+  Object.assign(canary,{state:"stopped",weight:0,alert:{at:release.at,reason}});
+  Object.assign(canary.windows[1],{total:5,errors:1,closed_at:release.at});
+  release.rollout.error=reason;
+  release.status="rolling_back";
+  const html=serviceRollout(release,ui);
+  for(const text of ["灰度告警","已停止扩量","候选 0%","错误 1","响应 &lt;503&gt; 异常"]) assert.ok(html.includes(text),text);
+  assert.equal(html.split("响应 &lt;503&gt; 异常").length,2);
+  assert.doesNotMatch(html,/恢复上版|恢复验证通过|<503>/);
+  release.status="rolled_back";
+  release.rollout.traffic="restored";
+  release.rollback={passed:true,target:"D1",group:"CG-old"};
+  const recovered=releaseEvidenceCard(data,ui);
+  assert.match(recovered,/恢复验证通过/);
+  assert.match(recovered,/灰度告警/);
+  assert.doesNotMatch(recovered,/部署通过|已整组切换/);
+});
+
+test("complete observation windows still need a final switch, incomplete metrics never claim success",()=>{
+  const {data,release,canary}=canaryExample();
+  Object.assign(canary,{state:"passed",weight:100});
+  Object.assign(canary.windows[1],{total:20,candidate:10,closed_at:release.at});
+  assert.match(releaseVerdict(data,String),/等待最终复核/);
+  assert.doesNotMatch(serviceRollout(release,ui),/已整组切换|候选 100%/);
+  release.status="passed";
+  release.rollout.traffic="switched";
+  assert.match(releaseVerdict(data,String),/测试部署通过/);
+  const second=canary.windows[1];
+  for (const change of [{total:19},{candidate:9},{weight:10},{errors:1},{max_ms:1001},{max_ms:-1},{max_ms:"<svg>"},
+    {closed_at:null},{closed_at:"2026-12-15T10:05:00Z"}]){
+    canary.windows[1]={...second,...change};
+    assert.doesNotMatch(releaseVerdict(data,String),/部署通过/);
+    assert.doesNotMatch(serviceRollout(release,ui),/已整组切换|候选 100%|<svg>/);
+  }
+  canary.windows=[null];
+  assert.match(serviceRollout(release,ui),/待核实/);
+});
 
 test("the deployment and evidence pages share ordered rollout receipts and reverse recovery",()=>{
   const data=staged(), release=data.release_evidence.releases[0];

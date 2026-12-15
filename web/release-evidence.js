@@ -5,11 +5,29 @@ export function stagedServicesOption(run, retry) {
   return `<div class="re-stage-option">
     <label class="checkbox"><input type="checkbox" name="staged_services" aria-describedby="stage-policy">
       测试环境按服务分步发布</label>
-    <p id="stage-policy" class="micro">按依赖逐仓检查，验收通过后整组切换。失败时逆序撤回候选服务。此设置也适用于手动部署。</p>
+    <p id="stage-policy" class="micro">按依赖逐仓检查，默认在验收通过后整组切换。失败时逆序撤回候选服务。手动部署同样生效。</p>
+    <div class="re-canary-option">
+      <label class="checkbox"><input type="checkbox" name="canary_enabled" disabled aria-describedby="canary-policy">
+        灰度发布 · 10% → 50% → 全量</label>
+      <p id="canary-policy" class="micro">需勾选分步发布，有可用上版并接入本机测试网关。每档观察 20 次请求，5 分钟内未收齐会回滚。候选响应非 2xx 或超过 1 秒立即停止扩量并回滚。</p>
+    </div>
   </div>`;
 }
 
+export function bindCanaryOption(form) {
+  const {staged_services: staged, canary_enabled: canary} = form.elements;
+  if (!staged || !canary) return;
+  const sync = () => {
+    canary.disabled = !staged.checked;
+    if (!staged.checked) canary.checked = false;
+  };
+  staged.addEventListener("change", sync);
+  sync();
+}
+
 export function stagedPolicy(run) {
+  if (run.workflow?.canary_enabled === true)
+    return '<p class="re-stage-note"><b>分服务灰度发布</b>验收通过后经本机测试网关按 10% → 50% → 全量切换。每档 5 分钟内需收到 20 次请求。</p>';
   return run.workflow?.staged_services === true
     ? '<p class="re-stage-note"><b>分服务发布</b>按依赖逐仓检查，验收通过后整组切换。</p>' : "";
 }
@@ -66,7 +84,7 @@ function verdict(value, success="通过", failed="失败") {
   return tag("待回执");
 }
 
-function stamp(at, {time, esc}) {
+function stamp(at, {time=value=>value, esc}) {
   return at && Number.isFinite(Date.parse(at)) ? `<small>${esc(time(at))}</small>` : "";
 }
 
@@ -215,8 +233,64 @@ const serviceStates = {
   skipped:["未执行",""]
 };
 
+function validWindow(row, index) {
+  return row && index < 2 && row.weight === [10,50][index] && Number.isFinite(Date.parse(row.started_at)) &&
+    [row.total,row.candidate,row.errors,row.max_ms].every(n => Number.isSafeInteger(n) && n >= 0) &&
+    row.total <= 20 && row.candidate === Math.ceil(row.total*row.weight/100) && row.errors <= row.candidate;
+}
+
+function completeWindow(row, index) {
+  if (!validWindow(row,index)) return false;
+  const elapsed = Date.parse(row.closed_at) - Date.parse(row.started_at);
+  return row.total === 20 && row.errors === 0 && row.max_ms <= 1000 && elapsed >= 0 && elapsed < 300000;
+}
+
+function completeCanary(canary) {
+  return canary?.state === "passed" && canary.weight === 100 && !canary.alert &&
+    Array.isArray(canary.windows) && canary.windows.length === 2 && canary.windows.every(completeWindow) &&
+    canary.windows[0].closed_at === canary.windows[1].started_at;
+}
+
+function observing(release) {
+  const canary = release.rollout?.canary;
+  if (release.status !== "accepting" || release.rollout?.traffic !== "held" ||
+      canary?.state !== "observing" || canary.alert || !Array.isArray(canary.windows)) return false;
+  const rows = canary.windows, current = rows.at(-1);
+  return [1,2].includes(rows.length) && rows.slice(0,-1).every(completeWindow) &&
+    validWindow(current,rows.length-1) && current.weight === canary.weight &&
+    !current.closed_at && current.total < 20 && !current.errors && current.max_ms <= 1000;
+}
+
+function windowMetrics(row,index) {
+  if (!validWindow(row,index)) return '<li class="re-window">窗口指标待核实</li>';
+  return `<li class="re-window">
+    <div><b>${row.weight}%</b><span>请求 ${row.total}/20</span></div>
+    <progress aria-label="${row.weight}% 灰度请求" value="${row.total}" max="20"></progress>
+    <div><span>候选 ${row.candidate} 次</span><span>错误 ${row.errors}</span>
+      <span>最慢 ${row.candidate ? row.max_ms+" ms" : "—"}</span></div>
+  </li>`;
+}
+
+function canaryReceipt(release, ui) {
+  const canary = release.rollout.canary;
+  if (!canary) return "";
+  const {windows, state, alert} = canary;
+  const stopped = state === "stopped" && canary.weight === 0;
+  const status = observing(release) ? tag("灰度观察中","info")
+    : stopped ? tag("已停止扩量 · 候选 0%","danger")
+    : completeCanary(canary) ? tag("两档观察通过","success") : tag("灰度回执待核实","warning");
+  return `<section class="re-canary" aria-label="灰度监控">
+    <header><b>灰度监控</b>${status}</header>
+    ${alert ? `<div class="re-canary-alert"><header><b>灰度告警</b>${stamp(alert.at,ui)}</header>
+      <div>${ui.esc(alert.reason)}</div></div>` : ""}
+    ${Array.isArray(windows) ? `<ol>${windows.map(windowMetrics).join("")}</ol>` : ""}
+    <small>每档 5 分钟内观察 20 次请求。错误与最慢耗时仅统计候选，非 2xx 或超过 1 秒触发回滚。</small>
+  </section>`;
+}
+
 function verifiedSwitch(release) {
-  const {traffic, services, reverted, error} = release.rollout;
+  const {traffic, services, reverted, error, canary} = release.rollout;
+  if (Object.hasOwn(release.rollout,"canary") && !completeCanary(canary)) return false;
   if (traffic !== "switched" || release.status !== "passed" || error || !Array.isArray(reverted) || reverted.length ||
       !Array.isArray(services) || services.length < 2) return false;
   const commits = release.group?.commits;
@@ -234,11 +308,19 @@ function verifiedSwitch(release) {
 }
 
 export function deploymentState(release) {
+  if (release.status === "accepting" && release.rollout?.canary) {
+    if (observing(release)) return ["灰度观察中","info"];
+    if (completeCanary(release.rollout.canary)) return ["等待最终复核","info"];
+    return ["灰度回执待核实","warning"];
+  }
   if (release.rollout && release.status === "passed" && !verifiedSwitch(release)) return ["切换待核实","warning"];
   return Object.hasOwn(deployments,release.status) ? deployments[release.status] : ["状态待核实"];
 }
 
 function trafficLabel(release) {
+  if (release.status === "accepting" && release.rollout.canary) {
+    return observing(release) ? tag(`候选 ${release.rollout.canary.weight}%`,"info") : tag(...deploymentState(release));
+  }
   switch (release.rollout.traffic) {
     case "held": return tag("保持上版","info");
     case "closed": return tag("入口关闭","warning");
@@ -269,10 +351,12 @@ export function serviceRollout(release, ui) {
   const {services=[], reverted=[], error} = release.rollout;
   const done = services.filter(row=>row.status === "ready" || row.status === "reverted").length;
   const stopped = ["failed","rolling_back","rolled_back","rollback_failed"].includes(release.status);
-  const duplicate = services.some(row=>row.error && (row.error === error || `${row.repo} · ${row.error}` === error));
+  const duplicate = release.rollout.canary?.alert?.reason === error ||
+    services.some(row=>row.error && (row.error === error || `${row.repo} · ${row.error}` === error));
   return `<section class="re-rollout" aria-label="分服务发布">
     <header><b>分服务发布</b><span>通过检查 ${done}/${services.length}</span>
       <span class="re-traffic">当次入口 ${trafficLabel(release)}</span></header>
+    ${canaryReceipt(release,ui)}
     <ol>${services.map((item,index)=>serviceStep(item,index,stopped,ui)).join("")}</ol>
     ${error && !duplicate ? `<p class="re-step-error">${ui.esc(error)}</p>` : ""}
     ${reverted.length ? `<p class="re-reverted"><b>逆序撤回</b> ${ui.esc(reverted.join(" → "))}</p>` : ""}
@@ -289,6 +373,15 @@ export function activeRelease(environment) {
 export function liveGroup(environment, {esc}) {
   if (!environment) return "";
   const current = activeRelease(environment);
+  const candidate = Object.values(environment.releases ?? {}).find(r=>observing(r) && r.previous === environment.active);
+  if (current && candidate?.group?.id) {
+    const weight = candidate.rollout.canary.weight;
+    return `<div class="re-live re-split" data-weight="${weight}">
+      <b>当前灰度流量</b><div aria-hidden="true"></div>
+      <b>上版 ${100-weight}%</b><code>${esc(current.group.id)}</code>
+      <b>候选 ${weight}%</b><code>${esc(candidate.group.id)}</code>
+    </div>`;
+  }
   const body = current ? `<b>当前运行组</b><code>${esc(current.group.id)}</code>`
     : `<b>测试环境</b><span>${environment.active ? "运行组待核实" : "暂无运行组"}</span>`;
   return `<div class="re-live">${body}</div>`;
@@ -347,7 +440,8 @@ function recoveryNote(release, esc, route) {
   if (!release || !["rolled_back","rollback_failed","rolling_back","failed"].includes(release.status)) return "";
   const failed = (release.scenarios ?? []).filter(s => s.passed === false).map(s => esc(s.id));
   const recovered = release.status === "rolled_back" && release.rollback?.passed === true;
-  const summary = recovered ? "部署未通过，已恢复上一组" : deployments[release.status][0];
+  const alert = release.rollout?.canary?.alert;
+  const summary = (alert ? "灰度告警 · " : "") + (recovered ? "部署未通过，已恢复上一组" : deployments[release.status][0]);
   const detail = recovered ? "上版在本次恢复后重新验收通过。" : "请在部署记录中核对失败原因和环境状态。";
   return `<div class="re-notice"><div><b>${summary}</b>
     <span>${failed.length ? failed.join("、")+" 未通过。 " : ""}${detail}</span></div>

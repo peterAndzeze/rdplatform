@@ -13,6 +13,7 @@ from subprocess import SubprocessError
 from uuid import uuid4
 from zipfile import BadZipFile, LargeZipFile
 
+from . import canary, canary_traffic
 from . import access, quality_gates, release_access, release_evidence, remote_pr, service_rollout
 from .checks import isolation_available
 from .coordination import commit_group
@@ -228,6 +229,8 @@ class TestDeployments:
         staged = "services" in (release_gate or {})
         if any(r["status"] in IN_FLIGHT and (staged or "rollout" in r) for r in env["releases"].values()):
             raise PlatformError("分服务发布期间测试环境只允许一组候选，请等待当前版本稳定", 409)
+        if "canary" in (release_gate or {}):
+            canary_traffic.require_previous(env)
         if staged and env["active"] != env["healthy"]:
             raise PlatformError("测试环境尚未恢复到健康版本", 409)
         release = {"id": rid, "run": run["key"], "status": "queued", "group": group,
@@ -402,6 +405,12 @@ class TestDeployments:
             service_rollout.verify_ready(self, workspace, project, release)
         return source
 
+    def route_request(self, workspace, project, forward):
+        """The caller supplies a bounded, trusted local HTTP transport, never client telemetry."""
+        if self.environment != "test":
+            raise PlatformError("仅测试环境可使用灰度入口", 403)
+        return canary_traffic.route(self, workspace, project, forward)
+
     def serving_group(self, workspace, project):
         """Resolve all routes for one request from one healthy, sealed local snapshot."""
         with self.store.transaction(write=False) as db:
@@ -474,6 +483,12 @@ class TestDeployments:
             if ("services" in (release.get("release_gate") or {}) or "rollout" in release):
                 if not service_rollout.matches_environment(env, release):
                     return "服务发布顺序、检查回执或健康版本已变化"
+                if "canary" in release["release_gate"]:
+                    canary_traffic.require_previous(env)
+                    if reason := canary_traffic.problem(release):
+                        return reason
+                elif "canary" in release["rollout"]:
+                    return "灰度策略未在启动时冻结"
             if _reuse_receipts(state, env, run, release) != release.get("artifact_reuse", {}):
                 return "排队后的跨版本制品摘要已变化，请重新发起部署"
         except PlatformError as error:
@@ -498,6 +513,8 @@ class TestDeployments:
         checks = dict(evidence["checks"])
         if release.get("remote_preflight"):
             checks["preflight"] = release["remote_preflight"]
+        if release.get("remote_acceptance"):
+            checks["observed"] = release["remote_acceptance"]
         return remote_pr.verify_bundle(self.tracked, workspace, release["run"], tasks, evidence["policy"],
                                        evidence["delivery"], current, known=remote_pr.ci_floor(checks))
 
@@ -553,9 +570,16 @@ class TestDeployments:
                 if remote:
                     fields["remote_acceptance"] = remote
                 if staged:
+                    if "canary" in release["release_gate"] and "canary" not in release["rollout"]:
+                        fields.update(status="accepting", rollout={**release["rollout"], "canary": canary.begin()})
+                        fields.pop("finished_at")
+                        fields["canary_sha256"] = release_evidence.canary_digest({**release, **fields})
+                        return fields, {}, "验收通过，开始 10% 灰度观察"
                     rollout = {**release["rollout"], "traffic": "switched"}
                     fields["rollout"] = rollout
                     receipt["rollout_sha256"] = release_evidence._digest(rollout)
+                    if "canary" in rollout:
+                        fields["canary_sha256"] = release_evidence.canary_digest({**release, **fields})
                     return fields, {"active": current, "healthy": current}, "验收通过，测试入口已整组切换"
                 return fields, {"healthy": current}, f"{self.label}部署验收通过"
             if staged:
@@ -596,6 +620,11 @@ class TestDeployments:
                         continue
                     checking = release["status"] != "rolling_back"
                     reason = self._authorization_error(db, state, project, release) if checking else None
+                    if not reason and checking and release.get("canary_pending"):
+                        reason = "上一条灰度请求中断，未收到完整回执"
+                    if (not reason and checking and release.get("rollout", {}).get("canary", {}).get("state")
+                            == "observing"):
+                        continue
                 fields, pointer, title = (self._blocked_phase(release, reason) if reason else
                                           self._phase(workspace, project, env, release, slot))
                 with self.store.transaction() as db:

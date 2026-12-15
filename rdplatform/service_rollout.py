@@ -3,7 +3,7 @@
 from copy import deepcopy
 from subprocess import SubprocessError
 
-from . import service_slots
+from . import canary, service_slots
 from .domain import PlatformError, now
 
 
@@ -25,7 +25,9 @@ def _order(run, config):
     return result
 
 
-def freeze(tracked, workspace, run, config, enabled):
+def freeze(tracked, workspace, run, config, enabled, *, canary_enabled=False):
+    if type(canary_enabled) is not bool or (canary_enabled and enabled is not True):
+        raise PlatformError("灰度发布必须显式启用分服务发布", 400)
     if type(enabled) is not bool:
         raise PlatformError("请选择是否按依赖分步发布测试服务", 400)
     if not enabled:
@@ -42,11 +44,17 @@ def freeze(tracked, workspace, run, config, enabled):
         binding = tracked.binding_for_task(workspace, tasks[row["repo"]])
         row["check_sha256"] = service_slots.check_digest(binding)
     run["release_policy"]["services"] = services
+    if canary_enabled:
+        run["release_policy"]["canary"] = canary.policy()
 
 
 def policy_matches(run):
     services = run["release_policy"].get("services")
     flow = run["workflow"]
+    if "canary" in run["release_policy"] or "canary_enabled" in flow:
+        if (not services or flow.get("canary_enabled") is not True
+                or run["release_policy"].get("canary") != canary.policy()):
+            return False
     if services is None:
         return "services" not in run["release_policy"] and not flow.get("staged_services")
     return (flow.get("staged_services") is True and flow["development"]["model"]["destination"] == "local"
@@ -119,6 +127,15 @@ def withdraw(release, reason, completed=None):
     rollout.update(error=reason, traffic="held" if release.get("previous") else "closed")
     outcome = {k: fields[k] for k in ("installed", "acceptance", "remote_preflight") if k in fields}
     outcome.update(status="rolling_back", rollout=rollout, error=reason)
+    if "canary" in rollout:
+        if canary.valid(rollout["canary"]):
+            rollout["canary"] = canary.stop(rollout["canary"], reason)
+        else:
+            rollout["canary"] = canary.stop(canary.begin(), "灰度监控回执无效，已停止扩量")
+        from . import release_evidence
+        outcome["canary_pending"] = False
+        outcome["canary_sha256"] = release_evidence.canary_digest({**release, **outcome})
+        return outcome, {}, "灰度告警 · " + reason
     return outcome, {}, "候选服务未切流，开始按依赖逆序撤回"
 
 

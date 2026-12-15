@@ -8,6 +8,7 @@ from rdplatform.coordination import commit_group
 from rdplatform.domain import PlatformError
 from rdplatform.git_workspace import GitWorkspace
 from rdplatform.tracked import RepoBinding, TrackedDelivery
+from tests.workspace_cleanup import cleanup_workspace
 
 
 class QualityScanTests(unittest.TestCase):
@@ -17,7 +18,7 @@ class QualityScanTests(unittest.TestCase):
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
+        self.addCleanup(cleanup_workspace, scratch)
         self.root = Path(scratch.name)
         self.git = GitWorkspace(self.root)
         self.bases = {name: self.git.ensure(self.workspace, name) for name in ("orders", "audit")}

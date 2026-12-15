@@ -17,7 +17,7 @@ import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
 import {navIcon, searchable, filterList, deliverySections} from "./navigation.js";
 import {catalogPanel, mergeDependencies} from "./service-catalog.js";
-import {activeRelease, bindReuseOption, deploymentState, liveGroup, releaseEvidenceCard, releaseVerdict,
+import {activeRelease, bindCanaryOption, bindReuseOption, deploymentState, liveGroup, releaseEvidenceCard, releaseVerdict,
   reuseOption, serviceRollout, stagedPolicy, stagedServicesOption} from "./release-evidence.js";
 
 const views = {
@@ -918,8 +918,9 @@ function deploymentAttempt(release, releases, open, {
   environment = "test", status = badge("test_deploy_" + release.status), extra = "",
 } = {}) {
   const installed = new Map((release.installed ?? []).map((item) => [item.repo, item]));
-  if (release.rollout && release.status === "passed" && deploymentState(release)[1] !== "success") {
-    status = `<span class="badge warning">${deploymentState(release)[0]}</span>`;
+  if (release.rollout?.canary || (release.rollout && release.status === "passed" && deploymentState(release)[1] !== "success")) {
+    const [label, tone] = deploymentState(release);
+    status = `<span class="badge ${tone ?? ""}">${label}</span>`;
   }
   const rollback = release.rollback ?? (release.status === "rolling_back" ? {target: release.previous} : null);
   const canReplay = canEdit() && ["passed", "rolled_back", "failed", "rollback_failed"].includes(release.status);
@@ -940,7 +941,7 @@ function deploymentAttempt(release, releases, open, {
     ${release.approval ? `<p class="micro body-text">审批记录 · <code class="mono">${esc(release.approval)}</code></p>` : ""}
     ${release.test_rollout_sha256 ? `<p class="micro body-text">来源测试环境分服务回执 SHA-256 · <code class="mono">${esc(release.test_rollout_sha256)}</code></p>` : ""}
     ${extra}
-    ${serviceRollout(release,{esc})}
+    ${serviceRollout(release,{esc,time})}
     ${release.error && release.error !== release.rollout?.error ? `<p class="body-text">${esc(release.error)}</p>` : ""}
     ${table(["仓库", "基线", "计划提交", "安装提交与回执"], rows)}
     ${deploymentRemoteEvidence(release)}
@@ -2138,7 +2139,9 @@ function modelDialog(name, payload) {
       <p>本地模型会收到已确认的需求及所列源码文件。${run.tasks.length > 1 ? "下游仓库还可读取已通过检查且获授权的上游变更。" : ""}本地模型不可用时暂停开发。</p>
       ${stagedServicesOption(run, retry)}
       ${launch.fields}`, launch.payload, retry ? "重试" : "启动");
-    bindReuseOption(document.querySelector("#dialog form"), prior);
+    const form = document.querySelector("#dialog form");
+    bindReuseOption(form, prior);
+    bindCanaryOption(form);
     return true;
   }
   if (name === "ui:request_model_approval") {
@@ -2753,6 +2756,8 @@ app.addEventListener("submit", async (event) => {
   if (deploy) payload.deploy_to_test = deploy.checked;
   const staged = form.querySelector('input[type="checkbox"][name="staged_services"]');
   if (staged) payload.staged_services = staged.checked;
+  const canary = form.querySelector('input[type="checkbox"][name="canary_enabled"]');
+  if (canary) payload.canary_enabled = staged?.checked === true && canary.checked;
   const publish = form.querySelector('input[type="checkbox"][name="publish_pull_requests"]');
   if (publish) payload.publish_pull_requests = publish.checked;
   const reuse = form.querySelector('input[type="checkbox"][name="reuse_previous"]');

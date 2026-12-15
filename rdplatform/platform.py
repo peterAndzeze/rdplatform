@@ -654,7 +654,9 @@ class Platform:
                             options = self._development_options(db, state, run, payload, actor)
                             iteration.authorize(state, run, options, payload.get("reuse_previous", False))
                             staged = payload.get("staged_services", False)
-                            service_rollout.freeze(self.tracked, actor.workspace, run, options, staged)
+                            canary_enabled = payload.get("canary_enabled", False)
+                            service_rollout.freeze(self.tracked, actor.workspace, run, options, staged,
+                                                   canary_enabled=canary_enabled)
                             project = state["requirements"][run["requirement"]]["project"]
                             self._reconcile_conversation_improvements(state, project)
                             frozen = template_improvements.freeze(state, project)
@@ -669,10 +671,12 @@ class Platform:
                                                     repair_authority=access.subject(db, state, actor, project))
                             if staged:
                                 run["workflow"]["staged_services"] = result["staged_services"] = True
+                            if canary_enabled:
+                                run["workflow"]["canary_enabled"] = result["canary_enabled"] = True
                     else:
                         options = None
                         flow = run.get("workflow", {})
-                        if "staged_services" in payload:
+                        if "staged_services" in payload or "canary_enabled" in payload:
                             raise PlatformError("测试服务发布方式已冻结，不能在重试时修改", 409)
                         if "reuse_previous" in payload or ((run.get("iteration_plan") or {}).get("reuse")
                                 and any(k in payload for k in ("development_model", "source_paths", "model_approval"))):

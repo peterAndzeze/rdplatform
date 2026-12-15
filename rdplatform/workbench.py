@@ -151,11 +151,35 @@ def _workflow_item(req, run, path):
                  flow.get("started_at"))
 
 
+def _canary_alerts(ordered, project, runs):
+    """Keep the latest stop visible during retries, scoped to this run and commit group."""
+    pending = {}
+    for release in reversed(ordered):
+        key = release["run"]
+        if key not in runs:
+            continue
+        req, run, _ = runs[key]
+        if req["project"] != project or not run.get("commit_group") or release.get("group") != run["commit_group"]:
+            continue
+        if release["status"] == "passed":
+            pending.pop(key, None)
+            continue
+        rollout = release.get("rollout")
+        canary = rollout.get("canary") if isinstance(rollout, dict) else None
+        if not isinstance(canary, dict) or canary.get("state") != "stopped":
+            continue
+        alert = canary.get("alert")
+        if isinstance(alert, dict) and isinstance(alert.get("reason"), str) and alert["reason"].strip():
+            pending[key] = release["id"], alert
+    return pending
+
+
 def _release_items(state, actor, environment, workspace, runs):
     label = "测试环境" if environment == "test" else "预发布环境"
     for project, scoped in workspace[f"{environment}_environments"].items():
         latest = set()
         ordered = sorted(reversed(list(scoped["releases"].values())), key=lambda row: row["created_at"], reverse=True)
+        alerts = _canary_alerts(ordered, project, runs) if environment == "test" else {}
         for release in ordered:
             if release["run"] not in runs:
                 continue
@@ -172,7 +196,19 @@ def _release_items(state, actor, environment, workspace, runs):
                     yield _item(f"preproduction-approval:{release['id']}", req, "approval", "预发布晋级待审批",
                                 path, release["requested"].get("at"))
                 continue
-            if status in RELEASE_STATES and (status in IN_FLIGHT or run["key"] not in latest):
+            if status in RELEASE_STATES and run["key"] in alerts and release.get("group") == run.get("commit_group"):
+                if run["key"] in latest:
+                    continue
+                identifier, alert = alerts[run["key"]]
+                phase = RELEASE_STATES[status]
+                if status == "rolled_back" and (release.get("rollback") or {}).get("passed") is True:
+                    phase = "已恢复上版，待排查"
+                if release["id"] != identifier:
+                    phase = "重试 · " + phase
+                detail = f"{label}灰度告警 · {phase} · {alert['reason']}"
+                yield _item(f"release:{identifier}", req, "attention", detail, path,
+                            alert.get("at"), release.get("finished_at"), release["created_at"])
+            elif status in RELEASE_STATES and (status in IN_FLIGHT or run["key"] not in latest):
                 if status in IN_FLIGHT or release.get("group") == run.get("commit_group"):
                     kind = "execution" if status in IN_FLIGHT else "attention"
                     yield _item(f"release:{release['id']}", req, kind, f"{label} · {RELEASE_STATES[status]}", path,

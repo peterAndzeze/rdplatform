@@ -5,7 +5,7 @@ import re
 from copy import deepcopy
 from hashlib import sha256
 
-from . import api_compatibility, remote_pr, service_catalog, service_rollout
+from . import api_compatibility, canary, remote_pr, service_catalog, service_rollout
 from .coordination import commit_group
 from .domain import PlatformError
 
@@ -172,6 +172,8 @@ def gate(run):
         gate = {"sha256": _digest(proofs), "scenarios": deepcopy(policy["scenarios"])}
         if "services" in policy:
             gate["services"] = deepcopy(policy["services"])
+        if "canary" in policy:
+            gate["canary"] = deepcopy(policy["canary"])
         return gate
     except (KeyError, TypeError, AttributeError, ValueError):
         return None
@@ -183,6 +185,15 @@ def eligible(run):
     return not any("policy_sha256" in (run.get(key) or {}) for key in ("integration_review", "integration_validation"))
 
 
+def canary_digest(release):
+    # Withdrawal mutates service rows after the incident, never its sealed observation.
+    rollout = release["rollout"]
+    if (rollout.get("canary") or {}).get("state") == "stopped":
+        rollout = rollout["canary"]
+    return _digest([release["id"], release["previous"], release["group"], release["release_gate"],
+                    rollout, release["acceptance"], release.get("remote_preflight"), release.get("remote_acceptance")])
+
+
 def accepted(release):
     if "release_gate" not in release:
         return "rollout" not in release
@@ -192,6 +203,12 @@ def accepted(release):
             if release.get("test_release") and release["id"].startswith("PP-"):
                 if not release.get("test_rollout_sha256"):
                     return False
+            elif ("canary" in release["release_gate"] or "canary" in release["rollout"]) and (
+                    release["release_gate"].get("canary") != canary.policy()
+                    or not canary.valid(release["rollout"].get("canary"))
+                    or release["rollout"]["canary"]["state"] != "passed" or release.get("canary_pending")
+                    or release.get("canary_sha256") != canary_digest(release)):
+                return False
             elif (not service_rollout.intact(release, ready=True)
                   or release["rollout"]["traffic"] != "switched"
                   or proof.get("rollout_sha256") != _digest(release["rollout"])):

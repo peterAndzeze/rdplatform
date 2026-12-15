@@ -8,6 +8,11 @@
 .re-opt-in button {margin-top:8px}
 .re-stage-option {background:#f5f8fc; padding:9px 12px; border-radius:8px}
 .re-stage-option .micro {margin:3px 0 0 24px}
+.re-canary-option {border-top:1px solid #dce5f1; padding-top:8px; margin-top:8px}
+.re-canary-option label:has(:disabled) {color:var(--muted)}
+.re-canary-option:has(:checked) label {color:#234aa0}
+.re-stage-option .checkbox {cursor:pointer; min-height:28px}
+.re-stage-option .checkbox:has(:disabled) {cursor:default}
 .re-stage-note {font-size:13px; margin:6px 0; color:#465e7a}
 .re-stage-note b {margin-right:9px; color:#234aa0}
 .re-live {
@@ -16,6 +21,17 @@
 }
 .re-live code {font-size:12px; user-select:all}
 .re-live:has(span) {color:#40546d; background:#f1f5f9}
+.re-live.re-split {
+  display:grid; grid-template-columns:auto minmax(0,1fr); font-variant-numeric:tabular-nums;
+  background:#f2f6fc; color:#31435f;
+}
+.re-split div {
+  --share:90%; height:7px; border-radius:4px;
+  background:linear-gradient(90deg,#218268 var(--share),#3658ce var(--share));
+}
+.re-split[data-weight="50"] div {--share:50%}
+.re-split b:nth-of-type(2) {color:#126249}
+.re-split b:last-of-type {color:#234aa0}
 .re-rollout {
   margin:8px 0; padding:10px 12px; background:#f6f8fc; border-radius:9px; min-width:0;
   font-size:13px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere;
@@ -25,6 +41,18 @@
 .re-traffic {margin-left:auto}
 .re-traffic .badge {margin-left:4px}
 .re-rollout ol {list-style:none; padding:0; margin:7px 0 0}
+.re-canary {margin:10px 0 4px; padding:10px; background:#fff; border:1px solid var(--edge); border-radius:8px}
+.re-canary ol {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(225px,100%),1fr)); gap:10px 20px}
+.re-window {min-width:0; font-size:12px; color:#455c79}
+.re-window div {display:flex; align-items:baseline; gap:1px 10px; flex-wrap:wrap}
+.re-window b {color:#234aa0; font-size:15px}
+.re-window progress {display:block; width:100%; height:9px; accent-color:#315ecc; margin:2px 0 4px}
+.re-canary>small {display:block; color:var(--muted); font-size:12px; margin-top:7px}
+.re-canary-alert {
+  padding:7px 10px; color:#842c1f; background:#fff1ed; border-left:3px solid #c65439;
+  border-radius:5px; margin-top:8px;
+}
+.re-canary-alert header small {color:#923b32; font-size:12px}
 .re-service {
   display:grid; align-items:start; position:relative; gap:3px 9px; padding:8px 0;
   grid-template-columns:22px minmax(0,1fr) auto;

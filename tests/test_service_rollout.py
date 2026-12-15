@@ -68,7 +68,7 @@ class ServiceRolloutTests(unittest.TestCase):
     queue = reuse.DeploymentReuseTests.queue
     tick = reuse.DeploymentReuseTests.tick
 
-    def prepare(self, value="next"):
+    def prepare(self, value="next", *, canary=False):
         from rdplatform import service_rollout
         for key, binding in self.tracked.repos.items():
             self.tracked.repos[key] = replace(binding, test_command=(
@@ -80,7 +80,9 @@ class ServiceRolloutTests(unittest.TestCase):
         run["requirement_design"]["tasks"] = [{**row, "baseline": tasks[row["repo"]]["base"]} for row in plan]
         config = run["workflow"]["development"]
         config.update(repositories=plan, model={"destination": "local"})
-        service_rollout.freeze(self.tracked, "lab", run, config, True)
+        service_rollout.freeze(self.tracked, "lab", run, config, True, canary_enabled=canary)
+        if canary:
+            run["workflow"]["canary_enabled"] = True
         run["workflow"]["staged_services"] = True
         for role, field in (("review", "integration_review"), ("test", "integration_validation")):
             run[field] = self.tracked.integrate("lab", dict(run, release_stage=role), ())
