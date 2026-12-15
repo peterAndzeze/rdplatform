@@ -817,7 +817,23 @@ class MultiRepositoryWorkflowTests(unittest.TestCase):
         self.assertEqual(env["releases"][promotion["id"]]["status"], "obsolete")
         self.assertIsNone(env["active"])
 
-    def test_template_snapshot_controls_default_real_deployment_and_survives_edits(self):
+    def test_external_cicd_is_default_even_with_legacy_automatic_template(self):
+        world = self.platform.view(self.actor)
+        project = world["requirements"][world["runs"][self.key]["requirement"]]["project"]
+        self.grant_automatic_test_deployment()
+        self.action("template_override", project=project, version=1, project_revision=0,
+                    node="test_deploy_policy", text="automatic")
+        with patch("rdplatform.development.codex_executable", return_value="/fake/codex"):
+            first = self.action("start_workflow", run=self.key, development_model="codex",
+                                source_paths="consumer:api.py\nprovider:api.py", dependencies="consumer:provider",
+                                template_version=1, template_project_revision=1)
+            self.assertFalse(first.get("deploy_to_test"))
+            run = self.pump()
+        self.assertEqual(run["workflow"]["status"], "completed")
+        self.assertFalse(self.platform.view(self.actor)["test_environments"].get(project, {}).get("releases"))
+        self.assertTrue(run["completion"]["confirmation"])
+
+    def test_template_snapshot_survives_edits_for_explicit_test_deployment(self):
         world = self.platform.view(self.actor)
         project = world["requirements"][world["runs"][self.key]["requirement"]]["project"]
         self.grant_automatic_test_deployment()
@@ -828,7 +844,8 @@ class MultiRepositoryWorkflowTests(unittest.TestCase):
                        "source_paths": "consumer:api.py\nprovider:api.py", "dependencies": "consumer:provider"}
             with self.assertRaisesRegex(PlatformError, "模板已变化"):
                 self.action("start_workflow", **options, template_version=1, template_project_revision=0)
-            first = self.action("start_workflow", **options, template_version=1, template_project_revision=1)
+            first = self.action("start_workflow", **options, template_version=1, template_project_revision=1,
+                                deploy_to_test=True)
             self.action("template_override", project=project, version=1, project_revision=1,
                         node="test_deploy_policy", text="manual")
             self.action("publish_template", project=project, version=1, node="integration_review", text="另一版")

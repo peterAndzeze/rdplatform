@@ -73,7 +73,7 @@ class ManagedBaselineAdoptionTests(unittest.TestCase):
               patch("rdplatform.tracked.isolated_command", side_effect=lambda command, *_: command)):
             yield
 
-    def verified_run(self):
+    def verified_run(self, *, external=False):
         run = self.start()
         self.start_development(run)
         with self.fixture_checks():
@@ -82,6 +82,11 @@ class ManagedBaselineAdoptionTests(unittest.TestCase):
                     break
             run = self.platform.view(self.owner)["runs"][run["key"]]
             self.assertEqual(run["status"], "tracked_verified", run.get("workflow"))
+            if external:
+                self.assertFalse(run["managed_baseline"]["eligible"])
+                self.action("complete_delivery", **run["completion"]["confirmation"])
+                run = self.platform.view(self.owner)["runs"][run["key"]]
+                return run, run["managed_baseline"]["deployment"]
             release = self.action("deploy_test", run=run["key"])["id"]
             for _ in range(8):
                 if not self.platform.test_deployments.tick():
@@ -107,6 +112,31 @@ class ManagedBaselineAdoptionTests(unittest.TestCase):
         project = self.platform.view(self.owner)["projects"][self.project]
         self.assertEqual({row["name"]: row["baseline"] for row in project["repos"]}, expected)
         self.assertEqual(project.get("baseline_generation", 0), generation)
+
+    def test_external_confirmation_and_two_role_checks_allow_next_baseline_without_deployment(self):
+        run, source = self.verified_run(external=True)
+        self.assertTrue(source.startswith("MC-"))
+        request = self.request(run, source)
+        with self.assertRaises(PlatformError):
+            self.decide(run, request, actor=self.requester)
+        self.assertEqual(self.decide(run, request)["status"], "approved")
+        expected = {t["repo"]: t["change"]["commit"] for t in run["tasks"]}
+        self.assertEqual(self.bases(self.start()), expected)
+        view = self.platform.view(self.owner)
+        self.assertFalse(view["test_environments"].get(self.project, {}).get("releases"))
+        self.assertFalse(view["preproduction_environments"].get(self.project, {}).get("releases"))
+
+    def test_external_confirmation_does_not_bypass_a_changed_integration_receipt(self):
+        run, source = self.verified_run(external=True)
+        request = self.request(run, source)
+        with self.platform.store.transaction() as db:
+            state = self.platform.store.load(db, self.workspace)
+            state["runs"][run["key"]]["integration_validation"]["passed"] = False
+            self.platform.store.save(db, self.workspace, state)
+        self.assertFalse(self.platform.view(self.approver)["runs"][run["key"]]["managed_baseline"]["can_decide"])
+        with self.assertRaises(PlatformError):
+            self.decide(run, request)
+        self.assert_active_bases(self.bases(run), generation=0)
 
     def test_approved_complete_group_is_the_next_default_while_history_stays_fixed(self):
         run, release = self.verified_run()

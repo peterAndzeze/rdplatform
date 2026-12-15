@@ -1,10 +1,10 @@
-"""Adopt a verified managed test release as the project's next Git baseline."""
+"""Adopt a verified group of managed Git candidates after independent approval."""
 
 import json
 from hashlib import sha256
 from uuid import uuid4
 
-from . import access, deployments, maintenance, promotions, release_access
+from . import access, deployments, maintenance, manual_completion, promotions, release_access
 from .domain import PlatformError, activity, now, text
 from .git_workspace import GitWorkspace
 
@@ -39,7 +39,7 @@ def _scope_allowed(db, state, project, subject, repos, permission):
                                          permission=permission, write_repos=repos if permission == "approve" else ()))
 
 
-def _source(state, run, project):
+def _source(state, run, project, *, db=None, actor=None):
     if project["mode"] != "new" or not deployments.release_eligible(run):
         return None
     if run.get("managed_baseline_generation", 0) != project.get("baseline_generation", 0):
@@ -54,20 +54,43 @@ def _source(state, run, project):
         return None
     release = promotions.current_test_release(state, run)
     candidate_refs = {task["repo"]: task["change"].get("candidate_ref") for task in tasks}
-    if (not release or not release_access.tracked_release_is_current(state, run, project["id"], release["group"])
-            or release.get("candidate_refs") != candidate_refs or not all(candidate_refs.values())):
+    group = run["commit_group"]
+    if not all(candidate_refs.values()) or not release_access.tracked_release_is_current(state, run, project["id"], group):
         return None
     integration = ((run.get("workflow") or {}).get("development") or {}).get("integration")
-    if not integration or release["integration"] != integration or any(
+    if not integration or any(
         run[key].get("script_sha256") != integration["sha256"] for key in ("integration_review", "integration_validation")
     ):
         return None
-    return release
+    if release:
+        if (release["group"] != group or release.get("candidate_refs") != candidate_refs
+                or release["integration"] != integration):
+            return None
+        return release
+
+    # Recovery archives still require actual installed artifacts. A failed or stale
+    # local rollout must never turn into an externally confirmed baseline by fallback.
+    if db is None or not run.get(manual_completion.RECORDS):
+        return None
+    env = state.get("test_environments", {}).get(project["id"], {})
+    if any(r["run"] == run["key"] for r in env.get("releases", {}).values()):
+        return None
+    confirmation = manual_completion.view(db, state, run, actor)["current"]
+    if (not confirmation or confirmation["group"] != group
+            or manual_completion.blocker(db, state, run, actor, group)
+            or not release_access.delivery_authorized(db, state, run)):
+        return None
+    proof = {key: confirmation[key] for key in ("version", "revision", "at", "actor", "group")}
+    key = sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()
+    return {"id": "MC-" + key, "group": group, "integration": integration, "candidate_refs": candidate_refs,
+            "external": proof, "review": run["integration_review"], "validation": run["integration_validation"]}
 
 
 def _source_digest(release):
     proof = {key: release.get(key) for key in ("group", "integration", "candidate_refs", "managed_repos",
                                              "acceptance", "installed", "smoke_sha256")}
+    if "external" in release:
+        proof.update({key: release[key] for key in ("external", "review", "validation")})
     if "rollout" in release:
         proof["rollout"] = release["rollout"]
     return sha256(json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -85,10 +108,11 @@ class ManagedBaselines:
 
     def _verified_candidates(self, state, run, project, release):
         workspace = state["workspace"]
-        try:
-            self.test_environment._check_installed(workspace, project["id"], release)
-        except (OSError, ValueError, PlatformError) as error:
-            raise PlatformError("当前测试环境的制品已变化或无法核对", 409) from error
+        if "external" not in release:
+            try:
+                self.test_environment._check_installed(workspace, project["id"], release)
+            except (OSError, ValueError, PlatformError) as error:
+                raise PlatformError("当前测试环境的制品已变化或无法核对", 409) from error
         return [self.tracked.managed_baseline_candidate(workspace, run["key"], task) for task in run["tasks"]]
 
     def apply(self, db, state, run, actor, action, payload):
@@ -103,9 +127,9 @@ class ManagedBaselines:
         records = _records(state, project_id, run)
         if requesting:
             deployment = text(payload, "deployment", 80)
-            release = _source(state, run, project)
+            release = _source(state, run, project, db=db, actor=actor)
             if not release or release["id"] != deployment:
-                raise PlatformError("仅当前健康且覆盖所有项目仓库的托管测试部署可以申请为基线", 409)
+                raise PlatformError("仅当前健康且覆盖所有项目仓库的托管测试部署或已联调并确认上线的提交组可以申请为基线", 409)
             generation = project.get("baseline_generation", 0)
             self._verified_candidates(state, run, project, release)
             previous = next((record for record in records if record["deployment"] == deployment
@@ -115,7 +139,7 @@ class ManagedBaselines:
                         and _current_record(previous, project, release)
                         and _scope_allowed(db, state, project_id, previous["requested"], repos, "request")):
                     return _record_view(previous)
-                raise PlatformError("本次测试部署已有基线申请", 409)
+                raise PlatformError("当前提交组已有基线申请", 409)
             record = {"id": "MB-" + uuid4().hex, "status": "pending", "deployment": deployment,
                       "group": release["group"]["id"], "generation": generation, "requested": subject,
                       "repositories": release["group"]["commits"], "source_sha256": _source_digest(release)}
@@ -137,7 +161,7 @@ class ManagedBaselines:
             raise PlatformError("托管基线申请已经处理", 409)
         if not _scope_allowed(db, state, project_id, record["requested"], repos, "request"):
             raise PlatformError("托管基线申请人的授权已变化", 403)
-        release = _source(state, run, project)
+        release = _source(state, run, project, db=db, actor=actor)
         if not _current_record(record, project, release):
             raise PlatformError("测试部署、验收证据或项目基线已变化", 409)
         if action == APPROVE:
@@ -167,7 +191,7 @@ class ManagedBaselines:
         subject = access.subject(db, state, actor, project_id)
         generation = project.get("baseline_generation", 0)
         frozen_generation = run.get("managed_baseline_generation", 0)
-        release = _source(state, run, project)
+        release = _source(state, run, project, db=db, actor=actor)
         deployment = release["id"] if release else None
         records = _records(state, project_id, run)
         record = records[-1] if records else None

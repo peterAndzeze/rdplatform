@@ -41,7 +41,7 @@ function clientSummary(dispatch, esc) {
 function workItem(item, projectName, workspace, {esc, time}) {
   const base = actionPath(item.path);
   const category = item.id?.split(":")[0];
-  const section = {workflow: "workflow", release: "release", "model-approval": "approval",
+  const section = {completion: "overview", workflow: "workflow", release: "release", "model-approval": "approval",
     "test-approval": "release", "preproduction-approval": "release"}[category];
   const path = section && base.startsWith("#delivery/") ? `${base}/section/${section}` : base;
   const [, key, version] = base.split("/");
@@ -49,7 +49,7 @@ function workItem(item, projectName, workspace, {esc, time}) {
   const req = workspace.requirements?.[run?.requirement ?? key];
   const context = [req?.id, run?.version || version ? `v${run?.version ?? version}` : "",
     item.title !== projectName ? projectName : ""].filter(Boolean).join(" · ");
-  const action = {execution:"查看进度", attention:"处理阻塞", confirmation:"核对需求", approval:"查看审批"}[item.kind];
+  const action = category === "completion" ? "确认上线" : {execution:"查看进度", attention:"处理阻塞", confirmation:"核对需求", approval:"查看审批"}[item.kind];
   const timestamp = typeof item.at === "string" && Number.isFinite(Date.parse(item.at))
     ? `<time datetime="${esc(item.at)}">${esc(time(item.at))}</time>` : "";
   const contents = `<div class="real-workbench-item-copy">
@@ -105,6 +105,16 @@ export function renderWorkbench(workspace, {project = "all", kind = "all"}, {esc
     currentKind === "all" ? "显示全部事项" : `显示${kinds[currentKind]}事项`);
   const caseLink = sampleAvailable
     ? '<footer class="real-workbench-case"><a href="#home/case">查看门店订单部分取消案例</a></footer>' : "";
+  const completions = (workspace.workbench?.recent_completions ?? []).filter(row =>
+    projectNames.has(row.project) && (currentProject === "all" || row.project === currentProject)
+    && workspace.runs?.[row.run]?.completion?.current).slice(0, 4);
+  const online = completions.length ? `<div class="recent-versions">${card("最近人工确认上线", completions.map(row => {
+    const run = workspace.runs[row.run];
+    const title = workspace.requirements?.[run.requirement]?.title || run.requirement;
+    return `<a href="#delivery/${encodeURIComponent(row.run)}/section/overview"><span><b>${esc(title)}</b>
+      <small>${esc(projectNames.get(row.project))} · ${esc(run.requirement)} · v${esc(run.version)} · ${esc(time(row.at))}</small></span>
+      <span>上线记录 →</span></a>`;
+  }).join(""), "", "按人工确认时间排序")}</div>` : "";
   const recent = (workspace.delivery_metrics ?? []).filter(row => row.run && row.accepted &&
     (currentProject === "all" || row.project === currentProject)).slice(0, 4);
   const history = recent.length ? `<div class="recent-versions">${card("最近通过验收", recent.map(row =>
@@ -117,6 +127,7 @@ export function renderWorkbench(workspace, {project = "all", kind = "all"}, {esc
       projectsLink + `<a class="btn primary" href="#metrics/${encodeURIComponent(currentProject)}/all/30/all">查看交付效能</a>` : "")}
     ${scope}
     ${projects.length ? filters + queue : noProjects}
+    ${online}
     ${history}
     ${caseLink}
   </div>`;

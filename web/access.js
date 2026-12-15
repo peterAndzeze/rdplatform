@@ -13,6 +13,7 @@ const environmentPermissions = {
   test: Object.keys(permissions),
   preproduction: ["read", "request", "approve"],
 };
+const completionHelp = '<p class="micro">确认上线需要空间管理员，或能查看本次交付全部仓库且拥有预发布环境「审批发布」权限的编辑者。点击「完成」仅记录外部 CI/CD 的上线结果。</p>';
 const subjectTypes = {member: "工作空间成员", employee: "AI 员工"};
 
 export function environmentPermission(data, project, environment, permission) {
@@ -70,7 +71,8 @@ function effectiveCard(data, {esc, card, table, empty}) {
     });
     return [[esc(project.name), esc(grant.repos.join("、") || "无"), esc(writable.join("、") || "无"), ...actions]];
   });
-  return card("我的项目权限", rows.length ? table(["业务项目", "可查看仓库", "可改动 Git", ...Object.values(environments)], rows) :
+  return card("我的项目权限", rows.length ? table(["业务项目", "可查看仓库", "可改动 Git", ...Object.values(environments)], rows) +
+    (editor ? completionHelp : "") :
     empty("当前没有项目授权。"));
 }
 
@@ -140,8 +142,9 @@ export function projectAccessCard(data, selection, ui) {
     empty(subjectList.length ? "选择成员或 AI 员工后配置授权。" :
       kind === "member" ? "邀请工作空间成员后可以配置授权。" : "配置 AI 员工后可以分配项目权限。");
   return card("项目访问权限", `<div class="stack">${selectors}${edit}
+    ${kind === "member" ? completionHelp : ""}
     <div class="rail-item access-policy"><div><h3>测试发布审批</h3>
-      <p>${policy ? "部署前需要另一位有权限的成员批准。" : "拥有部署权限的成员可以直接发布。"}</p></div>
+      <p>${policy ? "本地测试部署前需要另一位有权限的成员批准。" : "拥有部署权限的成员可以直接部署到本地测试环境。"}</p></div>
       <div class="actions">${badge(policy ? "需要审批" : "直接发布")}
         ${btn(policy ? "关闭测试发布审批" : "开启测试发布审批", "ui:set_test_approval_policy",
           {project: project.id, required: !policy}, "small")}</div></div>
@@ -306,7 +309,7 @@ export function managedBaselineCard(run, data, ui) {
     `<p class="micro body-text">${role} · ${esc(user.name || user.id)}${at ? ` · ${esc(time(at))}` : ""}</p>`).join("") : "";
   const history = request ? `<div class="rail-item" data-baseline-request="${esc(request.id)}">
     <p>${badge(managedBaselineStatuses[request.status] ?? request.status)} · <code class="mono">${esc(request.id)}</code></p>
-    <p class="micro">申请基线代次 ${esc(request.generation)} · 测试部署 <code class="mono">${esc(request.deployment)}</code></p>
+    <p class="micro">申请基线代次 ${esc(request.generation)} · ${request.deployment.startsWith("MC-") ? "上线确认" : "测试部署"} <code class="mono">${esc(request.deployment)}</code></p>
     <p class="micro">固定提交组 <code class="mono">${esc(request.group)}</code></p>${people}
     ${baselineRepositoryTable(request.repositories, ui, request.status === "approved")}
     ${request.status === "pending" && self ? '<p class="micro">请由另一位已登记且具备审批权限的成员处理。</p>' : ""}${review}</div>` : "";
@@ -328,7 +331,10 @@ export function managedBaselineDialog(action, payload, run, actor, ui) {
   if (action === "request_managed_baseline") {
     if (!requestable || payload.deployment !== baseline.deployment) return;
     return ui.dialog(title, action,
-      `<p>请另一位已登记且具备审批权限的成员审核整组通过测试部署验收的提交。部署编号 <code class="mono">${ui.esc(baseline.deployment)}</code></p>`,
+      baseline.deployment.startsWith("MC-")
+        ? `<p>请另一位成员审核已通过双岗联调并由人工确认上线的整组提交。</p>
+          <p class="micro">确认编号 <code class="mono">${ui.esc(baseline.deployment)}</code></p>`
+        : `<p>请另一位已登记且具备审批权限的成员审核整组通过测试部署验收的提交。部署编号 <code class="mono">${ui.esc(baseline.deployment)}</code></p>`,
       {run: run.key, deployment: baseline.deployment}, "提交申请");
   }
   if (!reviewable || payload.baseline_request !== baseline.request.id) return;

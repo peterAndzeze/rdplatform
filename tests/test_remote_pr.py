@@ -812,7 +812,7 @@ class RemotePublicationTests(RemotePublicationFixture):
         later = self.op("start_delivery", requirement=fixture["id"], version=1)
         flow = self.op("start_workflow", run=later["key"], development_model=self.model,
                        source_paths="one:check.py\ntwo:check.py", dependencies="two:one",
-                       template_version=1, template_project_revision=1)
+                       template_version=1, template_project_revision=1, deploy_to_test=True)
         self.assertTrue(flow["deploy_to_test"])
         self.assertEqual(flow["template"]["nodes"]["test_deploy_policy"]["improvement"], proposal["id"])
         changed = {"repository": {"full_name": target["repository"]}, "action": "edited",

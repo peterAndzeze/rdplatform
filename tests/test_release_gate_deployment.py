@@ -6,7 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from rdplatform import github_issues, issue_workflow, maintenance, promotions, release_access, release_evidence, service_catalog
+from rdplatform import github_issues, issue_workflow, maintenance, manual_completion, promotions, release_access, release_evidence, service_catalog
 from rdplatform.checks import isolation_available
 from rdplatform.coordination import commit_group
 from rdplatform.deployments import TestDeployments
@@ -143,6 +143,24 @@ class ApprovalEvidenceTests(unittest.TestCase):
                        "scenarios": [{"id": "AC-03", "passed": True}]})
         self.state["test_environments"]["P-A"].update(active=release["id"], healthy=release["id"])
         return release
+
+    def test_manual_completion_requires_the_current_reviewed_contract_and_scenarios_without_deployment(self):
+        payload = manual_completion.view(self.db, self.state, self.run, self.requester)["confirmation"]
+        self.assertTrue(payload)
+        review = self.run["integration_review"]
+        proof = self.run["integration_validation"]
+        for row, field, invalid in ((proof, "round", 0), (review, "group", "other"), (proof, "output", ""),
+                                    (review["contracts"][0], "passed", False),
+                                    (proof["scenarios"][0], "passed", False)):
+            with self.subTest(field=field), patch.dict(row, {field: invalid}), self.assertRaises(PlatformError):
+                manual_completion.complete(self.db, self.state, self.run, self.requester, payload)
+        with patch.dict(self.run):
+            self.run.pop("release_policy")
+            with self.assertRaises(PlatformError):
+                manual_completion.complete(self.db, self.state, self.run, self.requester, payload)
+        record = manual_completion.complete(self.db, self.state, self.run, self.requester, payload)
+        self.assertEqual(record["group"], self.run["commit_group"])
+        self.assertFalse(self.state.get("test_environments"))
 
     def test_failed_review_cannot_request_approval_or_queue_even_without_approval_policy(self):
         self.run["integration_review"]["contracts"][0]["passed"] = False

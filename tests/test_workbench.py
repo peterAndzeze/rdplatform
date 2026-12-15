@@ -118,6 +118,33 @@ class WorkbenchTests(unittest.TestCase):
         self.state["runs"][key] = run
         return run
 
+    def test_manual_confirmation_tracks_only_current_authorized_projection(self):
+        run = self.add_run()
+        self.grant(EDITOR, ("orders", "stock"))
+        self.grant(VIEWER, ("orders", "stock"))
+        # Stored history by itself must not turn into an actionable task or a recent confirmation.
+        run["manual_completions"] = [{"pipeline": "private", "note": "hidden"}]
+        self.assertEqual(self.view(EDITOR)["recent_completions"], [])
+        self.assertEqual(self.view(EDITOR)["items"], [])
+        run["completion"] = {"confirmation": {"snapshot": "form-secret"}, "current": None}
+        pending = self.view(EDITOR)
+        [item] = pending["items"]
+        self.assertEqual((item["id"], item["path"], item["kind"]),
+                         ("completion:req-real-v1", "delivery/req-real-v1", "confirmation"))
+        self.assertNotIn("form-secret", str(pending))
+        self.assertEqual(self.view(VIEWER)["items"], [])
+        run["completion"] = {"confirmation": None, "current": {"at": DATE, "note": "hidden"}}
+        for actor in (EDITOR, VIEWER):
+            completed = self.view(actor)
+            self.assertEqual(completed["items"], [])
+            self.assertEqual(completed["recent_completions"], [
+                {"project": "P-REAL", "run": "req-real-v1", "at": DATE}])
+            self.assertNotIn("hidden", str(completed))
+        self.grant(EDITOR, ("orders",))
+        self.assertEqual(self.view(EDITOR)["recent_completions"], [])
+        run["status"] = "superseded"
+        self.assertEqual(self.view(VIEWER)["recent_completions"], [])
+
     def test_blocked_workflow_and_live_release_visible_to_read_only_account(self):
         run = self.add_run()
         run["workflow"] = {"id": "WF-TEST", "status": "blocked", "started_at": DATE, "stages": [

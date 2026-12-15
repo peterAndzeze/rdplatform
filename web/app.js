@@ -18,14 +18,18 @@ import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
 import {navIcon, searchable, filterList, deliverySections} from "./navigation.js";
 import {catalogPanel, mergeDependencies} from "./service-catalog.js";
+import {completionCard, completionDialog, completionLabel, rehearsalOptions, rehearsalPanel} from "./manual-completion.js";
 import {activeRelease, bindCanaryOption, bindReuseOption, deploymentState, liveGroup, releaseEvidenceCard, releaseVerdict,
   reuseOption, serviceRollout, stagedPolicy, stagedServicesOption} from "./release-evidence.js";
+
+import {mountDocuments, resetDocuments, canLeaveDocuments} from "./documents.js";
 
 const views = {
   home: ["交付工作台", "⌂", "按需求版本查看研发任务、模型接力和发布状态。"],
   projects: ["项目管理", "▱", "创建业务项目，管理仓库基线和工单。"],
   requirements: ["需求中心", "▤", "录入需求文档，确认规则版本并追踪变更。"],
-  delivery: ["交付中心", "◇", "查看多仓任务、Git 变更、联调结果与发布回执。"],
+  documents: ["文档中心", "▥", "编写项目文档，按需求版本追溯。"],
+  delivery: ["交付中心", "◇", "关联 Git 提交、核对联调结果，并确认外部流水线上线。"],
   metrics: ["交付效能", "▥", "按需求版本查看验收、返工与耗时。"],
   knowledge: ["业务知识", "⌕", "按项目和版本查找业务规则、代码证据与验收结果。"],
   employees: ["AI 员工", "♙", "查看岗位、工作原则、任务责任和能力履历。"],
@@ -365,6 +369,10 @@ function requirements() {
       canEdit() && project?.delivery_repositories_accessible !== false) : "";
   const design = btn("需求核对与设计", "preview_requirement_design", {requirement: req.id, version: rev.number, impact: true}, "",
     !req.sample && project?.delivery_repositories_accessible !== false);
+  const writeDoc = data.document_projects?.includes(req.project)
+    ? link("编写文档", `documents/${routeKey}/${rev.number}`) : "";
+  const related = (data.documents ?? []).filter(doc =>
+    doc.source?.requirement === req.id && doc.source.version === rev.number);
   const setupMessage = !req.sample && !run && canEdit() && !setup.ready &&
     (req.active === rev.number || project?.delivery_repositories_accessible === false)
     ? `<p class="micro">${esc(setup.message)}</p>` : "";
@@ -383,9 +391,12 @@ function requirements() {
     `<div class="stack">
       ${card("需求版本", `<div class="actions">${versions}</div><div class="actions lead">
         ${isCase && rev.number === 2 ? link("对比 v1 和 v2", anchor + "/versions") +
-          link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${classify}${confirm}${design}${start}</div>${setupMessage}`,
+          link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${classify}${confirm}${design}${writeDoc}${start}</div>${setupMessage}
+        ${related.length ? '<div class="actions lead">关联文档' + related.map(doc =>
+          link(doc.title + " · v" + doc.version, "documents/" + encodeURIComponent(doc.id), "small")).join("") + "</div>" : ""}`,
         badge(rev.status), (req.active ? `当前已确认版本 v${req.active}` : "等待产品确认") +
           (rev.work_type ? ` · ${workTypes[rev.work_type]}` : ""))}
+      ${completionCard(run, caseUI())}
       ${githubIssueEvidence(data, req.id, caseUI(), rev.number)}
       <div class="requirement-summary"><div>${isCase ? caseRequirement(data, req, rev, run, route, casePreview, caseControls) : generic}</div>${list}</div>
     </div>`;
@@ -449,7 +460,7 @@ function trackedLinks() {
   if (!runs.length) return "";
   return card("真实工程交付", searchable("runs-query", "搜索交付名称或需求编号", runs.map((run) =>
     `<div data-list-row class="rail-item"><h3>${esc(data.requirements[run.requirement].title)}</h3>
-      <p>${esc(run.requirement)} · v${run.version} · ${releaseVerdict(run, badge)}</p>
+      <p>${esc(run.requirement)} · v${run.version} · ${completionLabel(run) || releaseVerdict(run, badge)}</p>
       ${btn("查看真实交付", "ui:open_tracked", {key: run.key}, "small")}</div>`).join("")));
 }
 
@@ -1156,7 +1167,7 @@ function trackedDetails(run) {
   const isCurrent = run.status !== "superseded";
   const readTest = runPermission(data, run, "test", "read");
   const validate = run.release_evidence ? "" :
-    btn("运行仓库测试", "tracked_validate", {run: run.key}, "primary",
+    btn("运行仓库测试", "tracked_validate", {run: run.key}, "",
     isCurrent && runPermission(data, run, "test", "test") && !run.workflow &&
     run.tasks.every((task) => task.change));
   const rows = run.tasks.map((task) => [
@@ -1180,7 +1191,8 @@ function trackedDetails(run) {
   return heading("交付中心", req.title, validate + link("查看本轮需求", `requirements/${encodeURIComponent(req.id)}/${run.version}`) +
     btn("回到交付列表", "ui:close_tracked")) +
     deliverySections(run.key, [
-      ["overview", "提交与需求", `${card(`${run.id} · 需求 v${run.version}`, `<div class="re-commits">${table(["仓库", "开发基线", "关联提交", "状态", "操作"], rows)}</div>`, releaseVerdict(run, badge),
+      ["overview", "提交与需求", `${completionCard(run, caseUI())}
+      ${card(`${run.id} · 需求 v${run.version}`, `<div class="re-commits">${table(["仓库", "开发基线", "关联提交", "状态", "操作"], rows)}</div>`, badge(run.status),
         `${source} · 测试在固定提交的独立快照上执行`)}
       ${githubIssueEvidence(data, req.id, caseUI(), run.version)}
       ${readTest ? frozenRequirementDesign(run, {esc, card, table, time}) : ""}`],
@@ -1191,8 +1203,8 @@ function trackedDetails(run) {
       ["approval", "门禁与审批", (readTest ? qualityGateCard(run, caseUI()) +
         qualityGateSkillSource(run, caseUI(), req.project, data.quality_gate_skills?.[req.project]) : "") +
         modelApprovalsCard(run)],
-      ["release", "部署与基线", testDeploymentCard(run) + (readTest ? managedBaselineCard(run, data, caseUI()) : "") +
-        preproductionCard(run)],
+      ["release", "演练与基线", rehearsalPanel(testDeploymentCard(run) + preproductionCard(run), run.key, esc,
+        pathParts()[2] === "section" && pathParts()[3] === "release") + (readTest ? managedBaselineCard(run, data, caseUI()) : "")],
       ["tests", "代码与测试", `<div class="grid-two">${card("实际代码差异", change || empty("登记 Git 提交后可查看实际代码差异。"))}
       ${readTest ? `<div id="delivery/${esc(encodeURIComponent(run.key))}/quality-gates/tests" tabindex="-1">
         ${card("本地测试回执", evidence || empty(run.validation_error || "登记提交后可运行仓库预设测试。"))}</div>` : ""}</div>`],
@@ -1989,6 +2001,7 @@ function render({followCapabilityLink = false} = {}) {
     ? activeElement.parentElement.dataset.releaseEvidence : null;
   const page = currentPage();
   const view = {home: dashboard, requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings,
+    documents: () => '<div id="documents"></div>',
     metrics: () => renderMetrics(data, readSelection(pathParts()), {esc, heading})}[page];
   const section = parentViews[page] ?? page;
   const space = data.maintenance?.name ?? data.workspace;
@@ -2004,9 +2017,16 @@ function render({followCapabilityLink = false} = {}) {
       <div class="actions">${badge("本地研发环境")} ${btn("新建需求", "ui:create", {}, "small", canEdit() && !!Object.keys(data.projects).length)}
         ${btn("退出登录", "ui:logout", {}, "small subtle sign-out")}</div>
     </header><div class="content">${view()}</div></main></div><dialog class="dialog" aria-labelledby="dialog-title" id="dialog"></dialog>`;
+  if (page === "documents") {
+    mountDocuments(document.getElementById("documents"), {
+      data, esc, time, notify, expire: () => showLogin({expired:true}),
+      api: async (action, payload) => (await api("/api/actions", {action, payload})).result,
+    });
+  }
   for (const element of app.querySelectorAll(detailRows)) {
     const key = detailId(element);
     if (expanded.has(key)) element.open = expanded.get(key);
+    if (followCapabilityLink && element.classList.contains("mc-rehearsal") && pathParts()[3] === "release") element.open = true;
     if (element.dataset.releaseEvidence === focusedEvidence) element.querySelector("summary").focus({preventScroll: true});
   }
   app.setAttribute("aria-busy", "false");
@@ -2094,20 +2114,17 @@ function templateLaunchPreview(run) {
        template_sha256: data.template_runtime_sha256?.[project]} : null;
 }
 
-function modelLaunchOptions(run, retry) {
+function modelLaunchOptions(run, retry, staging = "") {
   if (retry) return {fields: "", payload: {run: run.key}};
   const project = data.requirements[run.requirement]?.project;
-  const template = data.project_templates?.[project];
   const paused = data.template_suspensions?.[project]?.includes("test_deploy_policy");
-  const policy = paused ? "manual" : template?.nodes?.test_deploy_policy?.effective;
   const freeze = templateLaunchPreview(run);
-  const deploy = run.tasks.length > 1 ? `<label class="checkbox"><input type="checkbox" name="deploy_to_test"${policy === "manual" ? "" : " checked"}${paused ? " disabled" : ""}>
-    联调通过后自动部署到测试环境</label>${paused ? '<p class="micro">模板改进待复核，联调通过后可手动申请测试部署。</p>' : ""}` : "";
+  const deploy = run.tasks.length > 1 ? rehearsalOptions(staging, paused) : "";
   const remotes = data.remote_git_repositories ?? [];
   const publish = run.tasks.every((task) => remotes.some((item) => item.repo === task.repo
     && item.id === task.git_source?.id && item.publication_ready)) ?
     '<label class="checkbox"><input type="checkbox" name="publish_pull_requests">推送候选分支并创建远程 PR</label>' : "";
-  return {payload: {run: run.key, ...freeze}, fields: deploy + publish + (freeze ? `<p class="micro">启动时冻结模板 v${esc(freeze.template_version)}
+  return {payload: {run: run.key, ...freeze}, fields: publish + deploy + (freeze ? `<p class="micro">启动时冻结模板 v${esc(freeze.template_version)}
     · 项目修订 ${esc(freeze.template_project_revision)}</p>` : "")};
 }
 
@@ -2143,14 +2160,13 @@ function modelDialog(name, payload) {
     }
     const options = models.map((model) => `<option value="${esc(!retry && model === defaultModel ? "default" : model.id)}"${model === selected ? " selected" : ""}>
       ${esc(model.label)}${model === defaultModel ? "（默认 · 本机）" : "（本机）"}</option>`).join("");
-    const launch = modelLaunchOptions(run, retry);
+    const launch = modelLaunchOptions(run, retry, stagedServicesOption(run, retry));
     const prior = data.runs[run.release_evidence?.iteration?.previous_run]?.workflow?.development;
     dialog(retry ? "重试模型开发" : "启动模型开发", mode,
       `<label>开发模型<select name="development_model" required>${selected ? "" : '<option value="">选择本地模型</option>'}${options}</select></label>
       ${modelScopeFields(run, frozen)}
       ${reuseOption(run, {esc, prior})}
       <p>本地模型会收到已确认的需求及所列源码文件。${run.tasks.length > 1 ? "下游仓库还可读取已通过检查且获授权的上游变更。" : ""}本地模型不可用时暂停开发。</p>
-      ${stagedServicesOption(run, retry)}
       ${launch.fields}`, launch.payload, retry ? "重试" : "启动");
     const form = document.querySelector("#dialog form");
     bindReuseOption(form, prior);
@@ -2366,7 +2382,7 @@ async function action(name, payload, button) {
     }
     render();
     if (result?.access_token) showMaintenanceToken(result, {esc, btn});
-    const success = {sync_git_repository: "已同步 Git 分支并固定提交",
+    const success = {complete_delivery: "已记录人工上线确认", sync_git_repository: "已同步 Git 分支并固定提交",
       acknowledge_canary_alert: "已认领灰度告警",
       record_delivery_feedback: "人工反馈已保存",
       review_delivery_friction: "摩擦复核已保存",
@@ -2431,7 +2447,15 @@ async function action(name, payload, button) {
         return;
       }
     }
-    const refreshOnConflict = ["restore_directory_grant", "revoke_access_grant", "set_access_grant", "set_member_status", "accept_handoff", "activate_release_skill", "rollback_release_skill",
+    if (name === "complete_delivery" && error.status === 400) {
+      const message = document.querySelector("[data-completion-error]");
+      if (message) {
+        message.hidden = false;
+        message.textContent = error.message;
+        return;
+      }
+    }
+    const refreshOnConflict = ["complete_delivery", "restore_directory_grant", "revoke_access_grant", "set_access_grant", "set_member_status", "accept_handoff", "activate_release_skill", "rollback_release_skill",
       "acknowledge_canary_alert",
       "approve_repair_skill", "rollback_repair_skill", "approve_precheck_skill", "rollback_precheck_skill",
       "request_precheck_evaluation", "preview_precheck_evaluation",
@@ -2555,7 +2579,7 @@ app.addEventListener("click", async (event) => {
     return;
   }
   if (name === "ui:logout") {
-    if (busy) return;
+    if (busy || !canLeaveDocuments()) return;
     busy = target.disabled = true;
     try {
       await api("/api/logout", {});
@@ -2729,6 +2753,11 @@ app.addEventListener("click", async (event) => {
   if (name === "ui:prepare_handoff") dialog("新建交接包", "prepare_handoff",
     '<label>接手岗位<select name="target_role"><option>产品</option><option>业务系统开发</option><option>研发</option><option>测试</option><option>发布</option></select></label>' +
     '<label>下一步<textarea name="next_step" maxlength="500" required></textarea></label>', payload);
+  if (name === "ui:complete_delivery") {
+    notification.hidden = true;
+    const run = data.runs[payload.run];
+    return completionDialog(run, data.requirements[run?.requirement]?.title, dialog, esc);
+  }
   if (name === "ui:tracked_commit") {
     const task = data.runs[payload.run]?.tasks.find(item => item.repo === payload.repo);
     const length = task?.base?.length === 64 ? 64 : 40;
@@ -2743,6 +2772,11 @@ app.addEventListener("click", async (event) => {
       {mode}, "预览基线");
   }
   if (name === "ui:create") {
+    if (currentPage() === "documents" && !canLeaveDocuments()) return;
+    if (currentPage() === "documents") {
+      history.replaceState(null, "", "#requirements");
+      render();
+    }
     requirementIntake = null;
     editRequirementIntake({project: payload.project});
   }
@@ -2951,7 +2985,16 @@ function visibleWorkflowRuns(workspace) {
   }
   const page = currentPage();
   const issues = workspace.github_issues;
-  if (page === "projects" || page === "requirements") return issues?.sources.length || issues?.subscriptions.length ? [issues] : [];
+  if (page === "projects" || page === "requirements") {
+    const visible = issues?.sources.length || issues?.subscriptions.length ? [issues] : [];
+    if (page === "requirements") {
+      const id = pathParts()[1] || selectedRequirement;
+      for (const run of Object.values(workspace.runs)) {
+        if (run.requirement === id && run.completion) visible.push(run.completion);
+      }
+    }
+    return visible;
+  }
   if (!["delivery", "release", "home"].includes(page)) return [];
   if (page === "home") {
     const {mode, clients} = workspace.native_dispatch ?? {};
@@ -2959,15 +3002,16 @@ function visibleWorkflowRuns(workspace) {
     return [workspace.workbench, ...Object.values(workspace.runs).filter((run) => run.kind !== "tracked")];
   }
   const key = pathParts()[1];
+  const summaries = key ? [] : Object.values(workspace.runs).filter(r => r.completion).map(r => [r.key, r.status, r.completion]);
   const run = key ? workspace.runs[key] : Object.values(workspace.runs)
     .filter((item) => item.kind !== "tracked").sort((a, b) => b.version - a.version)[0];
-  if (!run) return [];
+  if (!run) return summaries;
   return run.kind === "tracked"
     ? [run, run.commit_group ? testEnvironment(workspace, run) : null, preproductionEnvironment(workspace, run),
         precheckEventLinks(workspace, run), managedBaselineFollowers(run, workspace.runs).map(item => item.key),
         issues?.subscriptions.filter(row => row.requirement === run.requirement),
         run.quality_gate?.skill_source ? workspace.quality_gate_skills?.[workspace.requirements[run.requirement]?.project] : null]
-    : [run];
+    : [run, ...summaries];
 }
 
 function effectiveScope(workspace) {
@@ -2976,7 +3020,7 @@ function effectiveScope(workspace) {
 
 async function refreshWorkflows() {
   if (!data || busy || refreshingWorkflow || document.hidden) return;
-  const restricted = data.actor.role !== "owner" || !!data.maintenance?.directory;
+  const restricted = currentPage() === "documents" || data.actor.role !== "owner" || !!data.maintenance?.directory;
   if (!restricted && document.querySelector("dialog[open]")) return;
   const original = data;
   const route = location.hash;
@@ -2992,6 +3036,7 @@ async function refreshWorkflows() {
     }
     const scopeChanged = restricted && JSON.stringify(effectiveScope(original)) !== JSON.stringify(effectiveScope(updated));
     if (scopeChanged) {
+      resetDocuments();
       data = updated;
       casePreview = null;
       if (currentPage() === "knowledge") await loadKnowledge();
@@ -3011,6 +3056,10 @@ async function refreshWorkflows() {
 window.addEventListener("hashchange", event => {
   if (!data) return;
   const from = new URL(event.oldURL).hash.slice(1).split("/");
+  if (from[0] === "documents" && !canLeaveDocuments()) {
+    history.replaceState(null, "", event.oldURL);
+    return;
+  }
   const to = pathParts();
   if (from[0] !== to[0] || (["requirements", "delivery"].includes(to[0]) && from[1] !== to[1])) {
     window.scrollTo(0, 0);
@@ -3020,6 +3069,7 @@ window.addEventListener("hashchange", event => {
 });
 window.setInterval(refreshWorkflows, 1000);
 function clearWorkspace() {
+  resetDocuments();
   data = null;
   selectedRequirement = "REQ-042";
   selectedRun = selectedVersion = templateProject = policyProject = casePreview = requirementIntake = null;

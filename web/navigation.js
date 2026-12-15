@@ -1,5 +1,6 @@
 const symbols = {
   home: "M3 3h7v9H3zM14 3h7v5h-7zM3 16h7v5H3zM14 12h7v9h-7z",
+  documents: "M5 3h14v18H5zM9 8h6M9 12h6M9 16h4",
   projects: "M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 11h18",
   requirements: "M6 3h9l4 4v14H5V3zM14 3v5h5M8 12h8M8 16h6",
   delivery: "m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10M8 4.5l9 5",

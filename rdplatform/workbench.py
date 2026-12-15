@@ -236,12 +236,20 @@ def build(state, actor, workspace):
                            for key in sample_projects)
     items = list(_requirement_items(state, actor, workspace, requirements))
     runs = {}
+    completions = []
     for key, run in workspace["runs"].items():
         req = requirements.get(run["requirement"])
         if not req or run.get("kind") != "tracked" or run["status"] == "superseded" or req.get("active") != run["version"]:
             continue
         path = f"delivery/{quote(key, safe='')}"
         runs[key] = req, run, path
+        # Only use the actor-specific projection. Never copy notes, links or form values to the queue.
+        completion = run.get("completion") or {}
+        if current := completion.get("current"):
+            completions.append({"project": req["project"], "run": key, "at": current["at"]})
+        elif completion.get("confirmation") and actor.role in EDITORS:
+            items.append(_item(f"completion:{key}", req, "confirmation",
+                               f"核对外部 CI/CD 结果 · {len(run['tasks'])} 仓待确认上线", path))
         if summary := _workflow_item(req, run, path):
             items.append(summary)
         items.extend(_approval_items(state, actor, workspace, req, run, path))
@@ -249,4 +257,6 @@ def build(state, actor, workspace):
         items.extend(_release_items(state, actor, environment, workspace, runs))
     items.sort(key=lambda item: (item.get("at", ""), item["id"]), reverse=True)
     items.sort(key=lambda item: ORDER[item["kind"]])
-    return {"projects": projects, "items": items, "sample_available": sample_available}
+    completions.sort(key=lambda row: row["at"], reverse=True)
+    return {"projects": projects, "items": items, "sample_available": sample_available,
+            "recent_completions": completions}

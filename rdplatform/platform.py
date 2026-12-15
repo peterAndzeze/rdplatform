@@ -21,7 +21,7 @@ from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
-from . import alert_delivery, subscription_monitor
+from . import alert_delivery, subscription_monitor, documents, manual_completion
 from . import delivery_metrics, iteration, release_evidence, service_catalog, service_rollout, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
@@ -31,6 +31,7 @@ from .tracked import RepoBinding, TrackedDelivery, configured_integrations, defa
 
 
 EDITOR = {
+    manual_completion.COMPLETE,
     alert_delivery.ACK,
     service_catalog.PREVIEW,
     "create_requirement", "preview_requirement_intake", "apply_requirement_intake", "revise", "demo_revision", "confirm",
@@ -79,7 +80,7 @@ ENVIRONMENT_OPERATIONS = {
     "approve_preproduction": ("preproduction", "approve"), "reject_preproduction": ("preproduction", "approve"),
 }
 RUN_ACTIONS = (DELIVERY - {"start_delivery"}) | set(ENVIRONMENT_OPERATIONS) | {
-    "tracked_commit", "prepare_handoff", "accept_handoff", "start_workflow", "retry_workflow",
+    manual_completion.COMPLETE, "tracked_commit", "prepare_handoff", "accept_handoff", "start_workflow", "retry_workflow",
     "switch_development_model",
     "replay_release_skill", "explore", "run_skill",
 } | model_approvals.ACTIONS
@@ -189,6 +190,7 @@ class Platform:
         base = Path(data_dir).resolve()
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.store = Store(base / "platform.sqlite3")
+        documents.initialize(self.store)
         maintenance.initialize(self.store)
         self.git = GitWorkspace(base)
         self.delivery = Delivery(self.git)
@@ -248,6 +250,7 @@ class Platform:
                      "model_approval_eligible": maintenance.independently_configured(db, actor.workspace, actor.identity)},
                      "maintenance": membership, "access": access.public(state, actor), "projects": projects,
                      "requirements": requirements, "runs": {}, "auto_promote": state["auto_promote"] if owner else False}
+        workspace.update(documents.workspace_view(db, state, actor))
         if owner and "recovery" in state:
             workspace["recovery"] = state["recovery"]
         paused_clients = dispatch_maintenance.paused_clients(db) if self.dispatch.clients else ()
@@ -329,7 +332,7 @@ class Platform:
             if projected is None:
                 continue
             run = {key: value for key, value in projected.items()
-                   if key not in {quality_gates.RECEIPTS, "quality_policy", "release_policy", "release_history", "iteration_plan"}}
+                   if key not in {manual_completion.RECORDS, quality_gates.RECEIPTS, "quality_policy", "release_policy", "release_history", "iteration_plan"}}
             project = access.project_for_run(state, run)
             run["test_approval_required"] = (access.test_approval_required(state, project)
                                              or bool((run.get("release") or {}).get("approval")))
@@ -339,6 +342,8 @@ class Platform:
             if run.get("test_approvals"):
                 run["test_approvals"] = [self._approval_view(db, state, stored, record)
                                          for record in run["test_approvals"]]
+            if run.get("kind") == "tracked":
+                run["completion"] = manual_completion.view(db, state, stored, actor)
             if run.get("kind") == "tracked" and run.get("handoffs"):
                 run["handoffs"] = handoff.history(state, run)
             if run.get("workflow"):
@@ -500,11 +505,13 @@ class Platform:
             return result
 
     def apply(self, actor, action, payload):
-        if not isinstance(action, str) or action not in EDITOR | OWNER | maintenance.ACTIONS | access.ACTIONS:
+        if not isinstance(action, str) or action not in EDITOR | OWNER | maintenance.ACTIONS | access.ACTIONS | documents.ACTIONS:
             raise PlatformError("未知操作", 400)
         if not isinstance(payload, dict):
             raise PlatformError("操作参数须为对象", 400)
         segment(actor.workspace)
+        if action in documents.ACTIONS:
+            return documents.apply(self.store, actor, action, payload)
         if action == "sync_git_repository":
             return self._sync_git_repository(actor, payload)
         if action == service_catalog.PREVIEW:
@@ -566,6 +573,9 @@ class Platform:
             try:
                 if action in access.ACTIONS:
                     result = access.apply(db, state, actor, action, payload)
+                elif action == manual_completion.COMPLETE:
+                    run = self.tracked.find(state, payload.get("run"))
+                    result = manual_completion.complete(db, state, run, actor, payload)
                 elif action == alert_delivery.ACK:
                     result = alert_delivery.acknowledge(db, state, actor, payload)
                 elif action == service_catalog.REVIEW:
@@ -680,7 +690,7 @@ class Platform:
                             if frozen["nodes"]["test_deploy_policy"].get("suspended") and payload.get("deploy_to_test") in (True, "true"):
                                 raise PlatformError("测试部署改进待复核，可完成联调后手动申请测试部署", 409)
                             automatic = templates.deployment_default(
-                                frozen, payload.get("deploy_to_test"), eligible=bool(options and options.get("integration")),
+                                frozen, False if payload.get("deploy_to_test") is None else payload["deploy_to_test"], eligible=bool(options and options.get("integration")),
                                 versioned="template_version" in payload and "template_project_revision" in payload,
                             )
                             result = workflow.start(run, state, actor, options, test_deploy=automatic, template=frozen,
@@ -809,7 +819,7 @@ class Platform:
             if isinstance(result, dict) and result.get("key") in state["runs"] and result.get("requirement"):
                 result = access.visible_run(state, actor, result)
                 result = {key: value for key, value in result.items()
-                          if key not in {quality_gates.RECEIPTS, "quality_policy", "release_policy", "release_history", "iteration_plan"}}
+                          if key not in {manual_completion.RECORDS, quality_gates.RECEIPTS, "quality_policy", "release_policy", "release_history", "iteration_plan"}}
                 if result.get("workflow"):
                     result = {**result, "workflow": workflow.public(result["workflow"])}
         if action in {"start_workflow", "retry_workflow", "tracked_commit", "configure_employees",
@@ -910,8 +920,7 @@ class Platform:
                 answer = self.tracked.finish(state, current, results)
                 delivery_trace.check(state, current, actor, "test", answer["status"] == "tracked_verified", repositories=results)
                 self.store.save(db, actor.workspace, state)
-                return answer
-
+                return {key: value for key, value in answer.items() if key != manual_completion.RECORDS}
 
     @staticmethod
     def _guard_manual_validation(run):
