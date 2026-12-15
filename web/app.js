@@ -2,7 +2,7 @@ import {templateImprovementCard, templateImprovementDialog, updateTemplateImprov
 import {caseDelivery, caseRelease, caseReleaseControls, caseTask} from "./case-delivery.js";
 import {conversationOutcomeDialog, conversationSourcesCard, conversationTurnsCard, improvementCard, improvementDialog, nativeRecoveryDialog,
   prReviewPolicyCard, prReviewPolicyDialog, qualityGateCard, qualityGateReviewDialog, qualityGateSkillActions,
-  qualityGateSkillCard, qualityGateSkillDialog, qualityGateSkillSource, templateFollowupReviewDialog} from "./improvement-events.js";
+  qualityGateSkillCard, qualityGateSkillDialog, qualityGateSkillSource, subscriptionMonitorCard, templateFollowupReviewDialog} from "./improvement-events.js";
 import {caseRequirement, requirementImpact} from "./case-requirement.js";
 import {knowledgeEvolutionCard, knowledgeEvolutionDialog, knowledgeEvolutionIndex, knowledgeReferences} from "./knowledge-evolution.js";
 import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowledge.js";
@@ -778,7 +778,8 @@ function githubSubscriptionDetail(run) {
   return `<div class="rail-item"><h3>GitHub 订阅</h3>
     ${subscription ? `<p>${badge("github_subscription_" + subscription.status)} · ${subscription.public ? "公开仓库匿名读取" : "使用仓库凭据"}</p>` : ""}
     ${summaries.length ? `<p class="micro">${summaries.join(" · ")}</p>` : ""}
-    ${control ? `<div class="actions">${control}</div>` : ""}</div>`;
+    ${control || run.subscription_monitor?.github ? `<div class="actions">${control}
+      ${run.subscription_monitor?.github ? link("查看订阅与补收", "delivery/" + encodeURIComponent(run.key) + "/section/subscriptions", "small subtle") : ""}</div>` : ""}</div>`;
 }
 
 function ciRows(repo) {
@@ -1178,6 +1179,7 @@ function trackedDetails(run) {
       ["acceptance", "跨仓验收", readTest ? releaseEvidenceCard(run, {...caseUI(), environment:testEnvironment(data,run)}) : ""],
       ["workflow", "执行与联调", readTest ? workflowCard(run) + repairCard(run) + developmentCard(run) +
         integrationCard(run) + remoteDeliveryCard(run) + handoffCard(run) : ""],
+      ["subscriptions", "订阅与补收", readTest ? subscriptionMonitorCard(run, {esc,card}) : ""],
       ["approval", "门禁与审批", (readTest ? qualityGateCard(run, caseUI()) +
         qualityGateSkillSource(run, caseUI(), req.project, data.quality_gate_skills?.[req.project]) : "") +
         modelApprovalsCard(run)],

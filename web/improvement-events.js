@@ -691,3 +691,84 @@ export function prReviewPolicyDialog(policy, payload, ui) {
       <option value="true"${policy.enabled ? " selected" : ""}>使用本机 Qwen</option></select></label>
     <label>每 24 小时的尝试上限<input type="number" name="daily_limit" min="1" max="100" value="${ui.esc(policy.daily_limit)}" required></label>`, payload);
 }
+
+const pollStates = {active:["读取成功","success"], retrying:["等待重试","warning"], stopped:["读取已停止",""],
+  cooldown:["共享限流","warning"]};
+const senderStates = {queued:["排队中","info"], retrying:["待重试","warning"], delivered:["已送达","success"], stopped:["已停止",""]};
+const subscriptionStates = {active:["订阅中","success"], retrying:["等待重试","warning"], stopped:["订阅已停止",""]};
+const monitorCount = value => Number.isSafeInteger(value) && value >= 0 ? value : "—";
+function monitorStatus(states, status) {
+  const [label, tone] = typeof status === "string" && Object.hasOwn(states,status) ? states[status] : ["待核实","warning"];
+  return `<span class="badge ${tone}">${label}</span>`;
+}
+
+const monitorDate = new Intl.DateTimeFormat("zh-CN", {month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit"});
+function monitorTime(value) {
+  if (!Number.isFinite(value) || value <= 0) return "";
+  const date = new Date(value * 1000);
+  if (!Number.isFinite(date.getTime())) return "";
+  return `<time datetime="${date.toISOString()}">${monitorDate.format(date)}</time>`;
+}
+
+function monitorGap(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "";
+  if (seconds < 1) return "不足 1 秒";
+  const whole = Math.floor(seconds);
+  return `${whole >= 60 ? Math.floor(whole / 60) + " 分 " : ""}${whole % 60} 秒`;
+}
+
+function monitorHistory(history, stream, key) {
+  const github = stream === "github";
+  if (!Array.isArray(history) || !history.length) {
+    return `<p class="micro">${github ? "尚无读取记录" : "当前授权下暂无队列记录"}</p>`;
+  }
+  const name = github ? "读取" : "选段投递";
+  return `<details data-release-evidence="monitor-${stream}-${key}">
+    <summary>最近${name}记录（${history.length}）</summary>
+    <ol>${history.map(row=>{
+      let detail = "";
+      if (!github) detail = `尝试 ${monitorCount(row.attempts)} 次 · 已确认 ${monitorCount(row.acknowledged)} 个请求`;
+      else if (row.status === "cooldown") detail = "本轮未发请求";
+      else if (row.status === "active" || row.status === "retrying") detail = `读取 ${monitorCount(row.repositories)} 个 PR`;
+      return `<li>${monitorTime(row.at) || "时间待核实"} ${monitorStatus(github ? pollStates : senderStates,row.status)}
+        <span>${detail}</span></li>`;
+    }).join("")}</ol></details>`;
+}
+
+function githubMonitor(run, data, key) {
+  const failure = monitorTime(data.last_failure), recovery = monitorTime(data.last_recovery);
+  const gap = monitorGap(data.last_gap_seconds);
+  return `<section data-subscription="github">
+    <header><h3>GitHub PR 与 CI</h3>${monitorStatus(subscriptionStates,run.github_subscription?.status)}</header>
+    <p>读取 ${monitorCount(data.polls)} 轮 · 失败 ${monitorCount(data.failures)} 轮 · 恢复 ${monitorCount(data.recoveries)} 次</p>
+    ${failure ? `<p class="micro">上次失败 ${failure}</p>` : ""}
+    ${recovery ? `<p class="micro">上次恢复 ${recovery}${gap ? " · 中断 " + gap : ""}</p>` : ""}
+    ${monitorHistory(data.history,"github",key)}
+  </section>`;
+}
+
+function conversationMonitor(data, key) {
+  const next = monitorTime(data.next_attempt);
+  const enabled = data.enabled === 0 ? "当前没有启用的会话来源" : `启用 ${monitorCount(data.enabled)} 个来源`;
+  const status = !data.managed ? ["队列未托管",""] : data.available === false ? ["队列暂不可读","warning"] : ["队列已托管","info"];
+  return `<section data-subscription="conversation">
+    <header><h3>授权会话</h3><span class="badge ${status[1]}">${status[0]}</span></header>
+    <p>项目${enabled} · 本机研判授权 ${monitorCount(data.semantic)} 个</p>
+    <p class="micro">本次交付累计收到 ${monitorCount(data.received)} 轮 · 当前有效且已研判 ${monitorCount(data.classified)} 轮</p>
+    ${data.managed && data.available !== false ? `
+      <p class="micro">当前授权 · 已送达 ${monitorCount(data.delivered)}（其中补收 ${monitorCount(data.recovered)}）</p>
+      <p class="micro">排队 ${monitorCount(data.queued)} · 待重试 ${monitorCount(data.retrying)} · 已停止 ${monitorCount(data.stopped)}</p>
+      ${next ? `<p class="micro">下次尝试 ${next}</p>` : ""}
+      ${monitorHistory(data.history,"conversation",key)}` : ""}
+  </section>`;
+}
+
+export function subscriptionMonitorCard(run, {esc,card}) {
+  const {github,conversation} = run.subscription_monitor ?? {};
+  if (!github && !conversation) return "";
+  const key = esc(run.key);
+  return card("订阅与补收", `<div class="subscription-monitor">
+    ${github ? githubMonitor(run,github,key) : ""}
+    ${conversation ? conversationMonitor(conversation,key) : ""}
+  </div>`);
+}

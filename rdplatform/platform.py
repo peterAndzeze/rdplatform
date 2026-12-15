@@ -21,7 +21,7 @@ from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
-from . import alert_delivery
+from . import alert_delivery, subscription_monitor
 from . import delivery_metrics, iteration, release_evidence, service_catalog, service_rollout, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
@@ -372,6 +372,12 @@ class Platform:
                     run["improvement"] = recovery_improvements.present_board(
                         state, stored, board, actor, visible_followups.get(project, ()))
                 turns, turn_summary = conversation_turns.public(state, stored, self.conversation_sources)
+                github = github_subscriptions.recovery(state, key)
+                conversation = subscription_monitor.conversation(
+                    state, project, stored, self.conversation_sources, getattr(self, "conversation_sender", None),
+                    owner, turn_summary)
+                if github or conversation:
+                    run["subscription_monitor"] = {"github": github, "conversation": conversation}
                 if turns:
                     run["conversation_turns"] = turns
                     run["conversation_turn_summary"] = turn_summary

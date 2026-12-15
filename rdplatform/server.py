@@ -12,7 +12,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
-from . import conversation_events, dispatch_clients, dispatch_maintenance, improvement_events, knowledge, maintenance, supervisor_lock, workflow
+from . import conversation_events, conversation_outbox, dispatch_clients, dispatch_maintenance, improvement_events
+from . import knowledge, maintenance, supervisor_lock, workflow
 from .domain import Actor, PlatformError
 from .git_workspace import segment
 from .platform import Platform
@@ -366,6 +367,11 @@ def _run(args):
         with platform.store.transaction() as db:
             dispatch_maintenance.configure(db, args.dispatch_workers if args.dispatch_mode == "process" else None)
         stopped = threading.Event()
+        sender = platform.conversation_sender = conversation_outbox.ManagedSender.configured(platform, server.server_port)
+        sender_worker = None
+        if sender:
+            sender_worker = threading.Thread(target=sender.serve, args=(stopped,), daemon=True)
+            sender_worker.start()
         worker = threading.Thread(target=platform.dispatch.serve, args=(stopped,), daemon=True)
         deployment_worker = threading.Thread(target=platform.test_deployments.serve, args=(stopped,), daemon=True)
         worker.start()
@@ -404,6 +410,8 @@ def _run(args):
             review_worker.join(timeout=1)
             github_worker.join(timeout=1)
             issue_worker.join(timeout=1)
+            if sender_worker:
+                sender_worker.join(timeout=1)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,46 @@ AUTHENTICATED_INTERVAL = 60
 RETRY_DELAYS = (15, 30, 60, 120, 300)
 LOGGER = logging.getLogger(__name__)
 PUBLIC_FIELDS = ("status", "failures", "last_checked", "last_success", "next_poll", "repositories", "public")
+HISTORY_LIMIT = 8
+
+
+def _empty_recovery():
+    return {"polls": 0, "failures": 0, "recoveries": 0, "last_failure": None,
+            "last_recovery": None, "last_gap_seconds": None, "history": []}
+
+
+def recovery(state, key):
+    """Project only committed read statistics, without guessing totals for older subscriptions."""
+    row = state.get("github_subscriptions", {}).get(key)
+    if row is None:
+        return None
+    stats = row.get("recovery", {})
+    result = {field: stats.get(field, default) for field, default in _empty_recovery().items()}
+    result["history"] = [{field: item[field] for field in ("at", "status", "repositories")}
+                         for item in result["history"][:HISTORY_LIMIT]]
+    return result
+
+
+def _record(row, clock, *, attempted=False, failed=False, repositories=0):
+    """A CI conclusion of 'failure' is still a successful read. Only a full poll closes a gap."""
+    stats = row.setdefault("recovery", _empty_recovery())
+    status = row["status"]
+    if attempted:
+        stats["polls"] += 1
+        if failed:
+            stats["failures"] += 1
+            stats["last_failure"] = clock
+            row.setdefault("gap_since", clock)
+        elif status == "active" and "gap_since" in row:
+            stats["recoveries"] += 1
+            stats["last_recovery"] = clock
+            stats["last_gap_seconds"] = max(0, clock - row.pop("gap_since"))
+    elif status == "retrying":
+        status = "cooldown"
+    elif status == "stopped":
+        row.pop("gap_since", None)
+    stats["history"].insert(0, {"at": clock, "status": status, "repositories": repositories})
+    del stats["history"][HISTORY_LIMIT:]
 
 
 class SubscriptionChanged(Exception):
@@ -74,11 +114,12 @@ class GithubSubscriptions:
         if row and row["status"] != "stopped" and (row["group"], row["policy"], row["targets"], row["authority"], row["public"]) == (
                 group, policy, targets, authority, public):
             return self.public(state, key)
-        same_targets = row and row["group"] == group and row["targets"] == targets
+        same_targets = row and row["project"] == project and row["group"] == group and row["targets"] == targets
         rows[key] = {"id": uuid4().hex, "project": project, "group": group, "policy": policy, "targets": targets,
                      "authority": authority, "public": public, "status": "active", "failures": 0, "last_checked": None,
                      "last_success": row["last_success"] if same_targets else None, "next_poll": time(),
-                     "repositories": row["repositories"] if same_targets else []}
+                     "repositories": row["repositories"] if same_targets else [],
+                     "recovery": recovery(state, key) if same_targets else _empty_recovery()}
         activity(state, "GitHub 订阅已启用", f"读取固定提交组的 PR 和 CI · {len(targets)} 个仓库", key, actor=actor)
         return self.public(state, key)
 
@@ -126,6 +167,7 @@ class GithubSubscriptions:
     @staticmethod
     def _stop(row):
         row.update(status="stopped", next_poll=None)
+        _record(row, time())
 
     def _due(self):
         due = None
@@ -216,6 +258,7 @@ class GithubSubscriptions:
                 row.update(status="retrying", failures=row["failures"] + int(failed), next_poll=min(deadlines))
             else:
                 row.update(status="active", failures=0, last_success=clock, next_poll=clock + interval)
+            _record(row, clock, attempted=attempted, failed=failed, repositories=len(snapshots))
             self.store.save(db, workspace, state)
 
     def tick(self, stopped=None):
