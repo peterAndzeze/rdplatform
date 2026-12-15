@@ -391,13 +391,24 @@ def _require_ci_receipt(receipt, group, policy, targets, *, known=None):
 
 def deployment_evidence(run):
     """Return the recorded PR and both independently verified CI receipts for this deployment."""
+    return _delivery_evidence(run, "completed")
+
+
+def archived_verification(run, release):
+    """Verify a prior release against archived stages without reopening it for deployment."""
+    if run["status"] != "superseded" or run.get("previous_status") != "tracked_verified":
+        raise PlatformError("复用来源没有已验收的归档交付", 409)
+    return deployment_verification(release, _delivery_evidence(run, "superseded"))
+
+
+def _delivery_evidence(run, expected_status):
     workflow = run.get("workflow") or {}
     policy = (workflow.get("development") or {}).get("remote_pr")
     delivery = run.get("remote_delivery")
     if policy is None and delivery is None:
         return None
     group = run.get("commit_group")
-    if not group or not isinstance(policy, dict) or workflow.get("status") != "completed":
+    if not group or not isinstance(policy, dict) or workflow.get("status") != expected_status:
         raise PlatformError("测试部署缺少已完成的远程交付证据", 409)
     targets = _targets(group, policy, delivery)
     checks = {}

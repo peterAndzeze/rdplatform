@@ -41,7 +41,9 @@ def snapshot(state, run):
     if run.get("commit_group"):
         package["commit_group"] = run["commit_group"]
         package["development_repositories"] = [
-            {key: record[key] for key in ("repo", "model", "request", "commit", "dependencies")}
+            {key: record[key] for key in (("repo", "iteration_source", "commit", "dependencies")
+                                          if record.get("iteration_source") else
+                                          ("repo", "model", "request", "commit", "dependencies"))}
             for record in (receipt or {}).get("repositories", []) if record.get("commit")
         ]
         if run.get("integration_review"):

@@ -17,7 +17,7 @@ import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
 import {navIcon, searchable, filterList, deliverySections} from "./navigation.js";
 import {catalogPanel, mergeDependencies} from "./service-catalog.js";
-import {releaseEvidenceCard, releaseVerdict} from "./release-evidence.js";
+import {bindReuseOption, releaseEvidenceCard, releaseVerdict, reuseOption} from "./release-evidence.js";
 
 const views = {
   home: ["交付工作台", "⌂", "按需求版本查看研发任务、模型接力和发布状态。"],
@@ -512,6 +512,7 @@ function modelLocation(model) {
 function modelDevelopmentAction(run) {
   if (run.status === "superseded" || run.tasks.some((task) => task.change) || !run.tasks.length) return null;
   if (!run.workflow) return "start_workflow";
+  if (run.release_evidence?.iteration?.repositories.some(row => row.action === "reuse")) return null;
   const retryable = run.workflow.status === "blocked" && run.workflow.stages.some((step) =>
     step.id === "development" && step.status === "failed" && !step.publication_pending && !recoveryBlocksOrdinaryRetry(step));
   return retryable ? "retry_workflow" : null;
@@ -674,7 +675,7 @@ function workflowCard(run) {
     btn("从检查点换模型继续", "ui:switch_development_model", {run: run.key}, "primary small",
       mayRetry && !!checkpoint && handoffModels.length > 0) +
     btn(retryFrozen ? "调整本地模型或文件" : "配置本地模型重试", "ui:model_retry", {run: run.key}, "small",
-      mayRetry && retryDevelopment && !repairing && !development?.remote_pr && eligibleModels("local").length > 0);
+      mayRetry && retryDevelopment && !repairing && !development?.remote_pr && modelDevelopmentAction(run) && eligibleModels("local").length > 0);
   const model = development ? `<p class="lead body-text">开发模型 ${esc(development.model.label)} · ${esc(development.model.model)}</p>
     ${modelLocation(development.model)}
     ${development.model_approval ? `<p class="micro">外部模型审批 · <code class="mono">${esc(development.model_approval)}</code></p>` : ""}` : "";
@@ -720,14 +721,16 @@ function developmentCard(run) {
     const dependencies = Object.entries(row.dependencies ?? {});
     return `<div class="rail-item">
       ${row.repo ? `<h3>${esc(row.repo)}</h3>` : ""}
-      <p class="lead">${esc(row.provider)} · ${esc(row.model)}</p>
-      ${developmentRecovery(row) || `<p class="micro">模型请求 ${esc(row.request || "未返回请求标识")}</p>`}
+      ${row.iteration_source
+        ? `<p class="lead">沿用上版提交 · 本轮复检</p><p class="micro">来源 ${esc(row.iteration_source)} · 未调用模型</p>`
+        : `<p class="lead">${esc(row.provider)} · ${esc(row.model)}</p>
+          ${developmentRecovery(row) || `<p class="micro">模型请求 ${esc(row.request || "未返回请求标识")}</p>`}`}
       <p>${esc(row.files.join("、"))}</p>
       ${dependencies.length ? `<p class="micro">已检查的上游提交 · ${esc(dependencies.map(([repo, sha]) =>
         repo + " " + sha.slice(0, 12)).join("、"))}</p>` : ""}
       ${row.previous_commit ? `<p class="micro">${row.reused ? "重新检查并沿用提交" : "修复前提交"}
         · <span class="mono">${esc(row.previous_commit)}</span></p>` : ""}
-      ${row.commit ? `<p class="mono">${esc(row.commit)}</p>` : ""}
+      ${row.commit && row.commit !== row.previous_commit ? `<p class="mono">${esc(row.commit)}</p>` : ""}
       <p>${badge(check.returncode === 0 ? "verified" : "failed")} · ${esc(check.suite)} · 退出码 ${esc(check.returncode)} · ${esc(check.elapsed_ms)} ms</p>
       <details class="details"><summary>开发检查输出</summary>${pre(check.output)}</details></div>`;
   }).join("");
@@ -2118,11 +2121,14 @@ function modelDialog(name, payload) {
     const options = models.map((model) => `<option value="${esc(!retry && model === defaultModel ? "default" : model.id)}"${model === selected ? " selected" : ""}>
       ${esc(model.label)}${model === defaultModel ? "（默认 · 本机）" : "（本机）"}</option>`).join("");
     const launch = modelLaunchOptions(run, retry);
+    const prior = data.runs[run.release_evidence?.iteration?.previous_run]?.workflow?.development;
     dialog(retry ? "重试模型开发" : "启动模型开发", mode,
       `<label>开发模型<select name="development_model" required>${selected ? "" : '<option value="">选择本地模型</option>'}${options}</select></label>
       ${modelScopeFields(run, frozen)}
+      ${reuseOption(run, {esc, prior})}
       <p>本地模型会收到已确认的需求及所列源码文件。${run.tasks.length > 1 ? "下游仓库还可读取已通过检查且获授权的上游变更。" : ""}本地模型不可用时暂停开发。</p>
       ${launch.fields}`, launch.payload, retry ? "重试" : "启动");
+    bindReuseOption(document.querySelector("#dialog form"), prior);
     return true;
   }
   if (name === "ui:request_model_approval") {
@@ -2737,6 +2743,8 @@ app.addEventListener("submit", async (event) => {
   if (deploy) payload.deploy_to_test = deploy.checked;
   const publish = form.querySelector('input[type="checkbox"][name="publish_pull_requests"]');
   if (publish) payload.publish_pull_requests = publish.checked;
+  const reuse = form.querySelector('input[type="checkbox"][name="reuse_previous"]');
+  if (reuse) payload.reuse_previous = reuse.checked;
   if (form.dataset.verb === "set_github_subscription") payload.public = fields.has("public");
   if (form.dataset.verb === "set_template_reference") {
     payload.mode = payload.reference_version ? "pinned" : "following";

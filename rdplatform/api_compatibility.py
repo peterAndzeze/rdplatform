@@ -4,7 +4,7 @@ import re
 from collections import defaultdict
 from pathlib import PurePosixPath
 
-from . import service_catalog, tracked_knowledge
+from . import openapi_compatibility, service_catalog, tracked_knowledge
 from .git_workspace import GIT_OBJECT_ID, GitWorkspace
 
 
@@ -126,6 +126,8 @@ def check(tracked, workspace, task, facts):
     except tracked_knowledge.READ_ERRORS + (KeyError, TypeError):
         return {"passed": False, "checks": [], "error": "无法核验已确认的契约、Git 来源或固定提交，请复核服务证据。"}
 
+    routes = {row["value"] for row in checks if row["kind"] == "route"}
+    schemas = openapi_compatibility.compare(binding.path, base, head, routes)
     for row in checks:
         path, identity = row["path"], (row["kind"], row["value"])
         old = previous.get(path, {}).get(identity, [])
@@ -138,6 +140,15 @@ def check(tracked, workspace, task, facts):
             reason = "原文件中的静态声明减少，请核对方法、路径、主题及方向"
         else:
             reason = ""
-        row.update(passed=not reason, reason=reason or "候选提交保留了已核实的静态声明")
+        success = "候选提交保留了已核实的静态声明"
+        if row["kind"] == "route":
+            if schema := schemas.get(row["value"]):
+                row["schema"] = schema
+                if not schema["passed"]:
+                    reason = reason or schema["issues"][0]
+                success = "静态声明及 OpenAPI 请求与响应结构兼容"
+            else:
+                success += "，基线没有 openapi.json，未核对字段"
+        row.update(passed=not reason, reason=reason or success)
     passed = all(row["passed"] for row in checks)
     return {"passed": passed, "checks": checks, "error": "" if passed else "未能确认全部原有接口与事件声明兼容。"}

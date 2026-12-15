@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {releaseEvidenceCard, releaseVerdict} from "../web/release-evidence.js";
+import {releaseEvidenceCard, releaseVerdict, reuseOption} from "../web/release-evidence.js";
 
 const esc = value => String(value ?? "").replaceAll("&","&amp;").replaceAll('"',"&quot;").replaceAll("<","&lt;").replaceAll(">","&gt;");
 const ui = {esc, card:(title, body, tag, note) => [title, tag, note, body].join("\n"), time:value=>value};
@@ -15,6 +15,27 @@ const run = () => ({key:"run-1", requirement:"REQ-1", version:2, release_evidenc
     rollback:{target:"D1",group:"CG-previous",passed:true}, scenarios:[{id:"AC-03",passed:false}]}],
   history:[{group:"CG-failed",stage:"review",passed:false,error:"接口被移除",round:1,at:"2026-12-15T09:00:00Z"}]
 }});
+
+test("reuse needs an explicit opt-in before launch, naming only authorized eligible repositories",()=>{
+  const current = run();
+  assert.equal(reuseOption(current, ui), "");
+  current.release_evidence.iteration = {version:1,previous_release:"D1",repositories:[
+    {repo:"orders<&",action:"reuse",previous_commit:"f".repeat(40)},
+    {repo:"stock",action:"retest"},{repo:"client",action:"change"}]};
+  const html = reuseOption(current, ui);
+  assert.match(html,/name="reuse_previous"/);
+  assert.match(html,/orders&lt;&amp;/);
+  assert.match(html,/v1/);
+  assert.doesNotMatch(html,/checked|stock|client/);
+  const prior = {remote_pr:{}, repositories:[{repo:"orders<&",paths:["lib/batch.py"]}]};
+  const remote = reuseOption(current, {...ui, prior});
+  assert.match(remote,/填入上版文件清单/);
+  assert.match(remote,/需同时勾选/);
+  assert.doesNotMatch(remote,/checked|lib\/batch.py/);
+  assert.doesNotMatch(html,/填入上版文件清单/);
+  current.workflow = {};
+  assert.equal(reuseOption(current, ui), "");
+});
 
 test("the card is absent when the server did not return an authorized projection",()=>{
   assert.equal(releaseEvidenceCard({commit_group:{id:group}},ui),"");
@@ -93,4 +114,80 @@ test("receipt text is escaped, malformed links stay inactive, historical errors 
   assert.match(html,/&lt;em&gt;旧接口消失/);
   assert.match(html,/&lt;svg/);
   assert.doesNotMatch(html,/github\.com\/|<em>|<img>|<svg\/onload|已恢复至/);
+});
+
+function revisedRun() {
+  const data=run();
+  data.release_evidence.iteration={
+    previous_run:"req-1-v1", version:1, status:"superseded",
+    previous_group:"CG-prior", previous_release:"TD-previous", repositories:[
+      {repo:"store-order",action:"change",previous_commit:"e".repeat(40),commit:"f".repeat(40),reason:"取消规则调整"},
+      {repo:"stock",action:"reuse",previous_commit:"f".repeat(40),commit:"f".repeat(40),reason:"未改变库存计算"},
+      {repo:"audit",action:"retest",previous_commit:"a".repeat(64),commit:null,reason:"下游复验"}
+    ]
+  };
+  return data;
+}
+
+test("version trace distinguishes a reuse plan from an installed artifact and links to the superseded run",()=>{
+  const data=revisedRun(), plan=releaseEvidenceCard(data,ui);
+  for(const text of ["版本迁移","v1 → v2","#delivery/req-1-v1/section/acceptance","CG-prior","TD-previous",
+    "计划复用","取消规则调整","下游复验","待提交","研发和测试","a".repeat(64)]) assert.ok(plan.includes(text),text);
+  assert.doesNotMatch(plan,/已复用制品|归档 SHA-256|undefined|null/);
+  Object.assign(data.release_evidence.iteration.repositories[1],{reused_from:"TD-previous",sha256:"b".repeat(64)});
+  const installed=releaseEvidenceCard(data,ui);
+  assert.match(installed,/已复用制品/);
+  assert.match(installed,/归档 SHA-256/);
+  assert.ok(installed.includes("b".repeat(64)));
+  assert.match(installed,/已回滚/);
+});
+
+test("a partial, mismatched, or stale receipt never counts as artifact reuse",()=>{
+  for(const change of [{reused_from:"TD-other"},{sha256:"incomplete"},{previous_commit:"c".repeat(40)},
+    {commit:"d".repeat(40)},{action:"change"},{commit:null},{repo:"unregistered"}]){
+    const data=revisedRun();
+    Object.assign(data.release_evidence.iteration.repositories[1],{reused_from:"TD-previous",sha256:"b".repeat(64)},change);
+    assert.doesNotMatch(releaseEvidenceCard(data,ui),/已复用制品|归档 SHA-256/);
+  }
+});
+
+test("legacy and unauthorized projections cannot use raw iteration plans as history",()=>{
+  const data=run();
+  data.iteration_plan=revisedRun().release_evidence.iteration;
+  assert.doesNotMatch(releaseEvidenceCard(data,ui),/版本迁移|CG-prior|req-1-v1/);
+  data.release_evidence.iteration={...data.iteration_plan,previous_run:'other-v1" onclick="x'};
+  assert.doesNotMatch(releaseEvidenceCard(data,ui),/版本迁移|CG-prior|other-v1|onclick/);
+});
+
+test("an interface declaration alone is not counted as a field compatibility check",()=>{
+  const data=run();
+  assert.match(releaseEvidenceCard(data,ui),/仅核对静态声明/);
+  data.release_evidence.contracts[0].schema={passed:true,checked:3,issues:[],path:"openapi.json"};
+  const html=releaseEvidenceCard(data,ui);
+  for(const text of ["openapi.json","字段兼容","3 个字段"]) assert.ok(html.includes(text),text);
+  assert.doesNotMatch(html,/仅核对静态声明/);
+});
+
+test("field failures reveal escaped diagnostics and supersede any optimistic static verdict",()=>{
+  const data=revisedRun();
+  data.release_evidence.iteration.repositories[1].reason="<i>库存</i>";
+  data.release_evidence.contracts[0].schema={
+    passed:false,checked:2,issues:["删除响应字段 <id>","请求新增必填项 <line>"],path:'<img>'
+  };
+  const html=releaseEvidenceCard(data,ui);
+  for(const text of ["1 项失败","字段不兼容","删除响应字段 &lt;id&gt;","请求新增必填项 &lt;line&gt;",
+    "&lt;img&gt;","&lt;i&gt;库存"]) assert.ok(html.includes(text),text);
+  assert.doesNotMatch(html,/1\/1 兼容|<img>|<i>库存|<id>|<line>/);
+  assert.match(html,/data-release-evidence="run-1-02" open/);
+});
+
+test("a missing field count stays pending, and duplicate failure reasons display once",()=>{
+  const data=run(), item=data.release_evidence.contracts[0];
+  data.release_evidence.releases=[];
+  item.schema={passed:true,issues:[],path:"openapi.json"};
+  assert.doesNotMatch(releaseEvidenceCard(data,ui),/交付前核对通过|字段兼容|仅静态声明/);
+  item.reason="响应数组元素类型变更";
+  item.passed=false;
+  item.schema={passed:false,checked:1,issues:[item.reason],path:"openapi.json"};
+  assert.equal(releaseEvidenceCard(data,ui).split(item.reason).length,2);
 });

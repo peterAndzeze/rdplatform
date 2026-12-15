@@ -146,6 +146,50 @@ def propose_quality(model, requirement, base, files, *, authorize=None, skill=No
 class ManagedDevelopment(Development):
     _record_targets = None
     _check_examples = False
+    _iteration = None
+
+    def _develop_repository(self, workspace, key, model, requirement, task, paths, dependencies, lock_fds,
+                            require_current, candidate_write, authorize_model, approval, *, precheck_skill=None):
+        if self._iteration and task["repo"] in self._iteration["reuse"]:
+            if not is_local(model):
+                raise PlatformError("跨版本提交复用仅限已授权本机模型", 403)
+            return self._reuse_iteration(workspace, task, paths, dependencies, lock_fds, self._iteration,
+                                         require_current)
+        return super()._develop_repository(workspace, key, model, requirement, task, paths, dependencies,
+                                           lock_fds, require_current, candidate_write, authorize_model, approval,
+                                           precheck_skill=precheck_skill)
+
+    def _reuse_iteration(self, workspace, task, paths, context, lock_fds, iteration, require_current):
+        repo, base = task["repo"], task["base"]
+        commit = iteration["reuse"][repo]
+        key = iteration["previous_run"]
+        change = {"commit": commit, "candidate_ref": f"refs/ai-rd/{workspace}/{key}/{commit}"}
+        binding = self._check_scope(workspace, repo, paths)
+        self.tracked.require_source(binding, task)
+        fixed = {**task, "change": change}
+        self.tracked._require_test_input(binding, fixed)
+        if self.tracked._git(binding, "rev-list", "--parents", "-n", "1", commit).stdout.split() != [commit, base]:
+            raise PlatformError("复用提交与本轮 Git 基线不一致", 409)
+        changed = self.tracked._git(binding, "diff", "--no-ext-diff", "--no-renames", "--name-only",
+                                    base, commit).stdout.splitlines()
+        if not changed or set(changed) - set(paths):
+            raise PlatformError("复用变更超出本轮授权文件", 403)
+        dependencies = {name: data["commit"] for name, data in context.items()}
+        require_current()
+        code, log, elapsed = self.tracked.check_candidate(workspace, repo, commit, dependencies, lock_fds)
+        self.tracked._require_test_input(binding, fixed)
+        require_current()
+        if code:
+            raise PlatformError(f"复用候选未通过本轮预设检查 · {repo}", 409)
+        with self.tracked.snapshot(binding, commit) as root:
+            development._read_files(root, changed, maximum=development.MODEL_RESULT_BYTES)
+            for path in changed:
+                _, original = self.tracked.original_file(binding, commit, path, maximum=development.MODEL_RESULT_BYTES)
+                (root / path).write_bytes(original)
+            files = development._read_files(root, changed, maximum=development.MODEL_RESULT_BYTES)
+        return {"repo": repo, "base": base, "files": changed, "commit": commit, "dependencies": dependencies,
+                "iteration_source": key, "reused": True, "previous_commit": commit,
+                "check": {"suite": binding.suite, "returncode": code, "elapsed_ms": elapsed, "output": log}}, files
 
     def _local_repair_proposal(self, model, requirement, base, files, original, require_current, authorize):
         if self._record_targets:
@@ -201,5 +245,9 @@ class ManagedDevelopment(Development):
                 return proposal(model, requirement, base, files, **options)
 
             scoped.propose = propose
+        if (snapshot.get("iteration_plan") or {}).get("reuse"):
+            # Keep the plan job-local, including when two workers share this developer.
+            scoped = copy(scoped)
+            scoped._iteration = snapshot["iteration_plan"]
         return Development.execute(scoped, workspace, snapshot, lock_fds, is_current,
                                    candidate_write=candidate_write, authorize_model=authorize_model)

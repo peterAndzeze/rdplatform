@@ -21,7 +21,7 @@ from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
-from . import delivery_metrics, release_evidence, service_catalog, workbench
+from . import delivery_metrics, iteration, release_evidence, service_catalog, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
@@ -323,7 +323,7 @@ class Platform:
             if projected is None:
                 continue
             run = {key: value for key, value in projected.items()
-                   if key not in {quality_gates.RECEIPTS, "quality_policy", "release_policy", "release_history"}}
+                   if key not in {quality_gates.RECEIPTS, "quality_policy", "release_policy", "release_history", "iteration_plan"}}
             project = access.project_for_run(state, run)
             run["test_approval_required"] = (access.test_approval_required(state, project)
                                              or bool((run.get("release") or {}).get("approval")))
@@ -340,6 +340,13 @@ class Platform:
                 run["workflow"] = workflow.public(run["workflow"])
             if run.get("kind") == "tracked" and access.allowed(state, actor, project, environment="test"):
                 if evidence := release_evidence.public(state, stored, project):
+                    if stored.get("iteration_plan"):
+                        versions = state.get("test_environments", {}).get(project, {}).get("releases", {})
+                        evidence["iteration"] = iteration.public(stored, [versions[r["id"]] for r in evidence["releases"]])
+                        reuse = stored["iteration_plan"].get("reuse", {})
+                        run["tasks"] = [{**task, "reused": True} if task["repo"] in reuse and
+                                        (task.get("change") or {}).get("commit") == reuse[task["repo"]]
+                                        else task for task in run["tasks"]]
                     run["release_evidence"] = evidence
                 if gate := quality_gates.view(db, state, stored, actor):
                     if source := quality_gate_skills.source_option(state, stored):
@@ -645,6 +652,7 @@ class Platform:
                             result = workflow.public(run["workflow"])
                         else:
                             options = self._development_options(db, state, run, payload, actor)
+                            iteration.authorize(state, run, options, payload.get("reuse_previous", False))
                             project = state["requirements"][run["requirement"]]["project"]
                             self._reconcile_conversation_improvements(state, project)
                             frozen = template_improvements.freeze(state, project)
@@ -660,6 +668,9 @@ class Platform:
                     else:
                         options = None
                         flow = run.get("workflow", {})
+                        if "reuse_previous" in payload or ((run.get("iteration_plan") or {}).get("reuse")
+                                and any(k in payload for k in ("development_model", "source_paths", "model_approval"))):
+                            raise PlatformError("版本迁移重试须沿用本轮已冻结的模型、文件授权和复用计划", 409)
                         quality_gates.require_retry(db, state, run)
                         if native_recovery.invalidated(flow):
                             raise PlatformError(workflow.RECOVERY_AUTHORIZATION_CHANGED, 403)
@@ -771,7 +782,7 @@ class Platform:
             if isinstance(result, dict) and result.get("key") in state["runs"] and result.get("requirement"):
                 result = access.visible_run(state, actor, result)
                 result = {key: value for key, value in result.items()
-                          if key not in {quality_gates.RECEIPTS, "quality_policy", "release_policy", "release_history"}}
+                          if key not in {quality_gates.RECEIPTS, "quality_policy", "release_policy", "release_history", "iteration_plan"}}
                 if result.get("workflow"):
                     result = {**result, "workflow": workflow.public(result["workflow"])}
         if action in {"start_workflow", "retry_workflow", "tracked_commit", "configure_employees",
@@ -797,6 +808,7 @@ class Platform:
             run = self.tracked.start(state, req, {**payload, "baselines": baselines}, repositories=list(baselines))
             run["requirement_design"] = design
             release_evidence.freeze(state, run)
+            iteration.freeze(state, run)
         quality_gates.freeze(state, run)
         return run
 
@@ -1059,7 +1071,7 @@ class Platform:
             raise PlatformError("请先恢复部分生效的发布，再切换需求版本")
         for run in affected:
             release_access.expire_test(state, run)
-            if run["status"] != "released":
+            if run["status"] not in {"released", "superseded"}:
                 run["previous_status"] = run["status"]
                 run["status"] = "superseded"
                 for step in run.get("workflow", {}).get("stages", []):

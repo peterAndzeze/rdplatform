@@ -14,7 +14,7 @@ from uuid import uuid4
 from . import (
     access, delivery_trace, dispatch_maintenance, handoff, improvement_events, managed_development, model_approvals, native_recovery,
     precheck_diagnostics, precheck_skills, quality_gate_skills, quality_gates, quality_scan,
-    record_fields, recovery_improvements, release_evidence, remote_pr,
+    iteration, record_fields, recovery_improvements, release_evidence, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
 from .deployments import managed_bindings
@@ -97,7 +97,7 @@ def start(run, state, actor, development=None, *, test_deploy=False, template=No
         workflow["template"] = template_improvements.scoped_snapshot(template, access.repositories(run))
     if development:
         workflow["development"] = development
-        if development.get("remote_pr"):
+        if development.get("remote_pr") or (run.get("iteration_plan") or {}).get("reuse"):
             workflow["remote_authority"] = repair_authority
         if repair_authority and development.get("repositories") and development["model"].get("transport") == "managed-qwen":
             workflow.update(repair_authority=repair_authority, repairs=[],
@@ -315,7 +315,7 @@ def _repair_authorized(db, state, run, repair):
 
 def remote_authorized(db, state, run):
     flow = run["workflow"]
-    if not (flow.get("development") or {}).get("remote_pr"):
+    if not ((flow.get("development") or {}).get("remote_pr") or (run.get("iteration_plan") or {}).get("reuse")):
         return True
     project, repos = access.project_for_run(state, run), access.repositories(run)
     author = flow.get("remote_authority")
@@ -540,7 +540,8 @@ class Dispatcher:
                 native_recovery.invalidate(step)
             step.pop("lease", None)
             flow["remote_authorization_expired"] = True
-            detail = "远程交付授权已变化，旧任务已停止"
+            detail = ("版本迁移授权已变化，旧任务已停止" if (run.get("iteration_plan") or {}).get("reuse")
+                      else "远程交付授权已变化，旧任务已停止")
             if repair:
                 repair.update(status="failed", error=detail, retryable=False, completed_at=now())
             self._block(state, run, step, detail,
@@ -716,7 +717,7 @@ class Dispatcher:
         generation = access.grant_generation(state, access.project_for_run(state, run), "employee", employee)
         lease = {"token": token, "until": time() + LEASE_SECONDS, "employee": employee, "access_generation": generation}
         flow = run["workflow"]
-        if stage == "development" and (flow.get("development") or {}).get("remote_pr"):
+        if stage == "development" and flow.get("remote_authority"):
             flow.setdefault("remote_employee", {"id": employee, "generation": generation, "kind": "employee"})
         step.pop("retry_at", None)
         step.pop("lock_retry_at", None)
@@ -726,6 +727,8 @@ class Dispatcher:
         if "release_policy" in run:
             snapshot.update(release_policy=deepcopy(run["release_policy"]), release_round=flow["round"],
                             release_stage=step["id"])
+        if (run.get("iteration_plan") or {}).get("reuse"):
+            snapshot["iteration_plan"] = deepcopy(run["iteration_plan"])
         if "quality_policy" in run:
             snapshot["quality_policy"] = run["quality_policy"]
         if (flow.get("development") or {}).get("remote_pr"):
@@ -788,6 +791,7 @@ class Dispatcher:
                 or managed_bindings(run.get("tasks", ())) != managed_bindings(job.snapshot.get("tasks", ()))
                 or run.get("quality_policy") != job.snapshot.get("quality_policy")
                 or run.get("release_policy") != job.snapshot.get("release_policy")
+                or (job.snapshot.get("iteration_plan") and job.snapshot["iteration_plan"] != run.get("iteration_plan"))
                 or (run.get("quality_policy") and job.stage == "test"
                     and run.get("commit_group") != job.snapshot.get("commit_group"))
                 or not lease or lease["token"] != job.lease or (not allow_expired and lease["until"] <= time())
@@ -925,6 +929,7 @@ class Dispatcher:
                 raise PlatformError(RECOVERY_AUTHORIZATION_CHANGED, 403)
 
     def _model_authority(self, db, state, run):
+        iteration.require_current(state, run)
         step = next(row for row in run["workflow"]["stages"] if row["id"] == "development")
         quality_gates.require_retry(db, state, run)
         self._require_precheck(db, state, run, step)
@@ -993,6 +998,8 @@ class Dispatcher:
                 return False
             self._model_authority(db, state, run)
             self._check_repair_scope(state, run)
+            if not release_evidence.matches_reuse(run.get("iteration_plan"), results):
+                raise PlatformError("复用仓库与冻结提交不一致，已停止登记和推送", 409)
             step = self._job_step(run, job)
             authorization = {key: step["lease"][key] for key in ("employee", "access_generation")}
             publication = {"repositories": results, "authorization": authorization} if remote else {**outcome, "authorization": authorization}

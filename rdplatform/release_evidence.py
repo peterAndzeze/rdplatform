@@ -120,6 +120,15 @@ def _matches(run, stage, proof):
             and proof.get("script_sha256") == flow["development"]["integration"]["sha256"])
 
 
+def matches_reuse(plan, commits):
+    expected = (plan or {}).get("reuse")
+    if not expected:
+        return True
+    actual = {row["repo"]: row["commit"] for row in commits}
+    return (isinstance(expected, dict) and len(actual) == len(commits)
+            and all(sha and actual.get(repo) == sha for repo, sha in expected.items()))
+
+
 def gate(run):
     policy = run.get("release_policy")
     if not policy:
@@ -127,8 +136,14 @@ def gate(run):
     try:
         if policy["design"] != run["requirement_design"]["sha256"] or not policy["facts"]:
             return None
+        plan = run.get("iteration_plan") or {}
+        if "iteration_sha256" in policy or plan.get("reuse"):
+            if (not plan.get("reuse") or policy.get("iteration_sha256") != _digest(plan)
+                    or not matches_reuse(plan, run["commit_group"]["commits"])):
+                return None
         required = {(repo, row["id"]): row for repo, facts in policy["facts"].items() for row in facts}
         proofs = {}
+        schemas = {}
         for stage, key in (("review", "integration_review"), ("test", "integration_validation")):
             proof = run[key]
             if (not _matches(run, stage, proof) or proof["passed"] is not True or proof["returncode"] != 0
@@ -140,6 +155,14 @@ def gate(run):
             for identity, fact in required.items():
                 row = checks[identity]
                 if row["passed"] is not True or any(row[k] != fact[k] for k in ("kind", "value", "path", "line")):
+                    return None
+                schema = row.get("schema")
+                if "schema" in row and (schema["path"] != "openapi.json" or schema["passed"] is not True
+                        or type(schema["checked"]) is not int or schema["checked"] < 0 or schema["issues"] != []):
+                    return None
+                if stage == "review":
+                    schemas[identity] = schema
+                elif schemas[identity] != schema:
                     return None
             rows, error = parse(proof["output"], proof["group"], policy["scenarios"])
             if error or rows != proof["scenarios"] or any(r["passed"] is not True for r in proof["scenarios"]):

@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import stat
 import sys
 import tempfile
 from copy import deepcopy
@@ -16,7 +17,7 @@ from . import access, quality_gates, release_access, release_evidence, remote_pr
 from .checks import isolation_available
 from .coordination import commit_group
 from .domain import PlatformError, activity, now
-from .git_workspace import segment
+from .git_workspace import GIT_OBJECT_ID, segment
 from .tracked import RepoBinding
 
 
@@ -70,6 +71,74 @@ def _digest(data):
     return sha256(data).hexdigest()
 
 
+def _reuse_receipts(state, env, run, release):
+    """Only the immediately preceding healthy deployment can supply unchanged bytes."""
+    plan = run.get("iteration_plan")
+    if plan is None or isinstance(plan, dict) and not plan.get("reuse"):
+        return {}
+    try:
+        receipts = _matching_artifacts(state, env, run, release, plan)
+    except (KeyError, TypeError, AttributeError) as error:
+        raise PlatformError("跨版本制品缺少原始记录，请重新核对来源", 409) from error
+    if not receipts:
+        raise PlatformError("跨版本复用计划或原健康制品的证据已变化，请重新发起部署", 409)
+    return receipts
+
+
+def _matching_artifacts(state, env, run, release, plan):
+    reuse = plan["reuse"]
+    if (not isinstance(reuse, dict) or not release.get("release_gate")
+            or not run["release_policy"].get("iteration_sha256")):
+        return {}
+    previous = env["releases"].get(env["healthy"])
+    target = release["id"] if release["status"] == "accepting" else env["healthy"]
+    if (not previous or previous["id"] != env["healthy"] or env["active"] != target
+            or previous["status"] != "passed" or previous["run"] != plan.get("previous_run")
+            or previous["id"] != plan["previous_release"] or previous["group"]["id"] != plan["previous_group"]
+            or release["status"] != "queued" and release["previous"] != previous["id"]):
+        return {}
+    older = state["runs"].get(previous["run"])
+    if (not older or older["key"] != previous["run"] or older["requirement"] != run["requirement"]
+            or older["status"] != "superseded" or older.get("previous_status") != "tracked_verified"
+            or older["workflow"].get("status") != "superseded"
+            or older["version"] + 1 != run["version"] or older.get("commit_group") != previous["group"]
+            or commit_group(state["workspace"], older["key"], older["tasks"]) != previous["group"]):
+        return {}
+    gate = release_evidence.gate(older)
+    if not gate or not release_gate_matches(previous, gate, older["workflow"]["development"]["integration"]):
+        return {}
+    remote_pr.archived_verification(older, previous)
+    old_tasks = {task["repo"]: task for task in older["tasks"]}
+    artifacts = {item["repo"]: item for item in previous["installed"]}
+    receipts = {}
+    for entry in release["group"]["commits"]:
+        repo, commit = entry["repo"], entry["commit"]
+        if repo not in reuse:
+            continue
+        item, task = artifacts.get(repo), old_tasks.get(repo)
+        if (not item or not task or reuse[repo] != commit or not GIT_OBJECT_ID.fullmatch(commit)
+                or len(item["artifact_sha256"]) != 64 or not GIT_OBJECT_ID.fullmatch(item["artifact_sha256"])
+                or any(item.get(k) != v for k, v in entry.items())
+                or any(previous.get(source, {}).get(repo) != release.get(source, {}).get(repo)
+                       or previous.get(source, {}).get(repo) != task.get(key)
+                       for source, key in (("git_sources", "git_source"), ("managed_repos", "managed_repo")))):
+            return {}
+        receipts[repo] = {"release": previous["id"], "group": previous["group"]["id"],
+                          "commit": commit, "sha256": item["artifact_sha256"]}
+    return receipts if receipts.keys() == reuse.keys() else {}
+
+
+def _artifact_bytes(path):
+    if path.is_symlink() or not path.is_file():
+        raise PlatformError("部署制品必须是普通文件")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise PlatformError("部署制品不能使用共享硬链接或特殊文件")
+        return stream.read()
+
+
 def _tree_digest(root):
     if not root.is_dir() or root.is_symlink():
         raise PlatformError("部署制品目录缺失")
@@ -79,7 +148,7 @@ def _tree_digest(root):
             raise PlatformError("部署制品包含不支持的路径")
         if path.is_file():
             executable = bool(path.stat().st_mode & 0o111)
-            files.append([path.relative_to(root).as_posix(), executable, _digest(path.read_bytes())])
+            files.append([path.relative_to(root).as_posix(), executable, _digest(_artifact_bytes(path))])
     return _digest(json.dumps(files, separators=(",", ":")).encode())
 
 
@@ -174,6 +243,8 @@ class TestDeployments:
             release["remote_evidence"] = deepcopy(evidence)
         if approval is not None:
             release["approval"] = approval["id"]
+        if reused := _reuse_receipts(state, env, run, release):
+            release["artifact_reuse"] = reused
         env["releases"][rid] = release
         activity(state, "测试环境部署已排队", group["id"], run["key"], actor=actor)
         return release
@@ -208,6 +279,8 @@ class TestDeployments:
             manifest["quality_gate"] = gate
         if release_gate := release.get("release_gate"):
             manifest["release_gate"] = release_gate
+        if reuse := release.get("artifact_reuse"):
+            manifest["artifact_reuse"] = reuse
         return manifest
 
     def _version_rows(self, destination, release):
@@ -217,7 +290,7 @@ class TestDeployments:
             archive = destination / "archives" / f"{name}.zip"
             if archive.is_symlink():
                 raise PlatformError("部署归档不能是符号链接")
-            rows.append({**entry, "artifact_sha256": _digest(archive.read_bytes()),
+            rows.append({**entry, "artifact_sha256": _digest(_artifact_bytes(archive)),
                          "tree_sha256": _tree_digest(destination / "source" / name)})
         return rows
 
@@ -229,10 +302,10 @@ class TestDeployments:
         for name, digest in (("_acceptance.py", release["integration"]["sha256"]),
                              ("_smoke.py", release["smoke_sha256"])):
             file = source / name
-            if file.is_symlink() or (digest and _digest(file.read_bytes()) != digest):
+            if file.is_symlink() or (digest and _digest(_artifact_bytes(file)) != digest):
                 raise PlatformError("已安装的验收脚本与冻结摘要不一致")
         manifest = source / "manifest.json"
-        if manifest.is_symlink() or json.loads(manifest.read_bytes()) != self._manifest(release):
+        if manifest.is_symlink() or json.loads(_artifact_bytes(manifest)) != self._manifest(release):
             raise PlatformError("测试环境版本清单与待验收提交组不一致")
         return self._version_rows(destination, release)
 
@@ -254,6 +327,15 @@ class TestDeployments:
         expected_smoke = _digest(self.smoke) if self.smoke else None
         if expected_smoke != release["smoke_sha256"]:
             raise PlatformError("测试环境附加验收配置已变化，请重新发起部署")
+        reuse = release.get("artifact_reuse")
+        if reuse:
+            with self.store.transaction(write=False) as db:
+                state = self.store.load(db, workspace)
+                env = state[self.state_key][project]
+                if _reuse_receipts(state, env, state["runs"][release["run"]], release) != reuse:
+                    raise PlatformError("跨版本制品的复用来源已变化", 409)
+                previous = env["releases"][release["previous"]]
+            prior_archives = self._check_installed(workspace, project, previous).parent / "archives"
         with tempfile.TemporaryDirectory(prefix="install-", dir=destination.parent) as directory:
             staging = Path(directory) / "bundle"
             source = staging / "source"
@@ -266,7 +348,18 @@ class TestDeployments:
                 task = tasks[name]
                 binding = self.tracked.binding_for_task(workspace, task)
                 self.tracked._require_test_input(binding, task)
-                self.tracked._extract(binding, entry["commit"], archives / f"{name}.zip", source / name)
+                archive = archives / f"{name}.zip"
+                if reuse and name in reuse:
+                    original = prior_archives / archive.name
+                    if original.resolve() != original:
+                        raise PlatformError("复用制品目录包含符号链接")
+                    data = _artifact_bytes(original)
+                    if _digest(data) != reuse[name]["sha256"]:
+                        raise PlatformError("复用归档与原部署摘要不一致")
+                    archive.write_bytes(data)
+                    self.tracked.unpack(archive, source / name)
+                else:
+                    self.tracked._extract(binding, entry["commit"], archive, source / name)
                 self.tracked._require_test_input(binding, task)
             integration = release["integration"]
             binding = self.tracked.binding_for_task(workspace, tasks[integration["repo"]])
@@ -276,6 +369,11 @@ class TestDeployments:
                 (source / "_smoke.py").write_bytes(self.smoke)
             (source / "manifest.json").write_text(json.dumps(self._manifest(release)), encoding="utf-8")
             rows = self._integrity(staging, release)
+            if reuse:
+                original_rows = {item["repo"]: item for item in previous["installed"]}
+                for row in rows:
+                    if row["repo"] in reuse and any(original_rows[row["repo"]][key] != value for key, value in row.items()):
+                        raise PlatformError("复用制品与原部署的归档或源码树不一致")
             if destination.exists():
                 if self._integrity(destination, release) != rows:
                     raise PlatformError("恢复时发现已写入的制品与 Git 快照不一致")
@@ -342,6 +440,9 @@ class TestDeployments:
             return "测试环境部署执行权限已失效，请重新发起部署"
         try:
             release_access.require_test(db, state, run, release.get("approval"))
+            env = state.get(self.state_key, {}).get(project)
+            if _reuse_receipts(state, env, run, release) != release.get("artifact_reuse", {}):
+                return "排队后的跨版本制品摘要已变化，请重新发起部署"
         except PlatformError as error:
             return str(error)
         return None
