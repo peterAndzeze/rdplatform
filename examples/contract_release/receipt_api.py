@@ -1,5 +1,5 @@
 """In-process provider used for the isolated receipt compatibility exercise."""
-BATCH_LIMIT = 1
+BATCH_LIMIT = 3
 
 
 class Router:
