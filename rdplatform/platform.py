@@ -690,6 +690,7 @@ class Platform:
                     else:
                         options = None
                         flow = run.get("workflow", {})
+                        workflow.require_initiator(db, state, run)
                         if "staged_services" in payload or "canary_enabled" in payload:
                             raise PlatformError("测试服务发布方式已冻结，不能在重试时修改", 409)
                         if "reuse_previous" in payload or ((run.get("iteration_plan") or {}).get("reuse")

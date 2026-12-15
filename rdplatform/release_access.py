@@ -71,6 +71,52 @@ def subject(db, state, actor, project, *, kind="member"):
     return {**access.subject(db, state, actor, project, kind=kind), "at": now()}
 
 
+def delivery_authorized(db, state, run):
+    """Bind downstream operations to the people and grant generations that produced the group."""
+    flow = run.get("workflow") or {}
+    if not flow.get("started_by"):
+        # Manually verified groups predate automated workflows.
+        return not flow.get("id")
+    # Never reconstruct a missing historical grant using today's permissions.
+    initiator = (flow.get("initiator") or flow.get("remote_authority")
+                 or flow.get("repair_authority") or flow.get("quality_authority"))
+    if not initiator or initiator.get("id") != flow["started_by"]:
+        return False
+    project, repos = access.project_for_run(state, run), access.repositories(run)
+    if not access.execution_allowed(db, state, initiator, project, repos=repos,
+                                    write_repos=repos if flow.get("development") else ()):
+        return False
+    employee = (flow.get("committer") or flow.get("remote_employee")
+                or (flow.get("quality_source") or {}).get("employee"))
+    if employee:
+        return access.execution_allowed(db, state, employee, project, repos=repos, write_repos=repos)
+    # Completed model commits require their original employee, including on upgrade.
+    return not (flow.get("development") and flow.get("status") == "completed")
+
+
+def test_executor_authorized(db, state, run, executor):
+    permissions = ("test", "deploy") if executor.get("kind") == "employee" else ("deploy",)
+    project = access.project_for_run(state, run)
+    return bool(executor and all(access.execution_allowed(
+        db, state, executor, project, repos=access.repositories(run), environment="test", permission=permission,
+    ) for permission in permissions))
+
+
+def test_source_authorized(db, state, run, release):
+    if not delivery_authorized(db, state, run):
+        return False
+    if ("executor" in release or (run.get("workflow") or {}).get("started_by")) and not test_executor_authorized(
+        db, state, run, release.get("executor", {}),
+    ):
+        return False
+    if release.get("approval"):
+        try:
+            require_test(db, state, run, release["approval"])
+        except PlatformError:
+            return False
+    return True
+
+
 def require_distinct(actor, requested):
     if requested.get("kind", "member") == "member" and requested["id"] == actor.identity:
         raise PlatformError("申请人不能审批或驳回自己的环境申请", 403)
@@ -100,13 +146,17 @@ def request_test(state, run, actor, *, db, kind="member"):
     target = _target(state, run)
     if target is None:
         raise PlatformError("测试审批要求当前需求版本的完整提交已通过验证")
+    if not delivery_authorized(db, state, run):
+        raise PlatformError("发起人或开发岗授权已变化，请重新发起交付", 403)
     records = run.setdefault("test_approvals", [])
     for previous in reversed(records):
         if (previous["status"] == WAITING and _matches(previous, target)
                 and previous["requested"]["id"] == requested["id"]
-                and previous["requested"]["kind"] == requested["kind"]
-                and previous["requested"].get("generation") == requested.get("generation")):
-            return previous
+                and previous["requested"]["kind"] == requested["kind"]):
+            if all(previous["requested"].get(key) == requested.get(key)
+                   for key in ("generation", "membership_revision")):
+                return previous
+            _expire(state, run, previous, actor=actor, error="原申请人授权已变化，已重新发起申请")
     record = {**deepcopy(target), "id": "TA-" + uuid4().hex, "status": WAITING, "requested": requested}
     records.append(record)
     activity(state, "已申请测试环境发布", record["id"], run["key"], actor=actor)
@@ -126,6 +176,8 @@ def decide_test(state, run, payload, actor, *, db, approve):
     if record["status"] != WAITING:
         raise PlatformError("该测试环境申请已经处理")
     note = decision_details(payload)
+    if approve and not delivery_authorized(db, state, run):
+        raise PlatformError("发起人或开发岗授权已变化，请重新发起交付", 403)
     if approve and not access.execution_allowed(
         db, state, record["requested"], project, repos=access.repositories(run), environment="test", permission="request",
     ):
@@ -138,8 +190,8 @@ def decide_test(state, run, payload, actor, *, db, approve):
     return record
 
 
-def _expire(state, run, record, *, actor=None):
-    record.update(status="obsolete", finished_at=now(), error="需求版本或提交组已变化，请重新申请")
+def _expire(state, run, record, *, actor=None, error="需求版本或提交组已变化，请重新申请"):
+    record.update(status="obsolete", finished_at=now(), error=error)
     activity(state, "测试环境审批申请已过期", record["id"], run["key"], actor=actor)
 
 

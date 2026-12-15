@@ -129,6 +129,8 @@ class PreproductionDeployments(TestDeployments):
         source, remote = _test_source(state, run)
         if source is None:
             raise PlatformError("晋级要求当前整组测试部署已通过验收")
+        if not release_access.test_source_authorized(db, state, run, source):
+            raise PlatformError("交付或测试部署授权已变化，无法晋级", 403)
         if not isolation_available():
             raise PlatformError("当前服务器没有配置预发布沙箱")
         env = state.setdefault(self.state_key, {}).setdefault(project, {"active": None, "healthy": None, "releases": {}})
@@ -189,6 +191,8 @@ class PreproductionDeployments(TestDeployments):
             if not _matches_source(record, source, remote):
                 _expire(state, run, record, actor)
                 return record
+            if not release_access.test_source_authorized(db, state, run, source):
+                raise PlatformError("交付或测试部署授权已变化，无法晋级", 403)
             record.update(status="queued", smoke_sha256=_digest(self.smoke) if self.smoke else None)
         else:
             record.update(status="rejected", finished_at=now())
@@ -211,8 +215,9 @@ class PreproductionDeployments(TestDeployments):
                 usable = False
                 if run and release_access.tracked_release_is_current(state, run, project, record["group"]):
                     source, remote = _test_source(state, run)
-                    usable = _matches_source(record, source, remote) and self._request_authorized(
-                        db, state, project, access.repositories(run), record["requested"])
+                    usable = (_matches_source(record, source, remote)
+                              and release_access.test_source_authorized(db, state, run, source)
+                              and self._request_authorized(db, state, project, access.repositories(run), record["requested"]))
                 view = {**view, "usable": usable}
             releases[key] = view
         return {**environment, "releases": releases}
@@ -232,6 +237,8 @@ class PreproductionDeployments(TestDeployments):
         source, remote = _test_source(state, run)
         if not _matches_source(release, source, remote):
             return "预发布审批对应的测试制品或远程回执已变化"
+        if not release_access.test_source_authorized(db, state, run, source):
+            return "交付或测试部署授权已变化，无法晋级"
         return None
 
     def _manifest(self, release):

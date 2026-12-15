@@ -6,7 +6,7 @@ import {conversationOutcomeDialog, conversationSourcesCard, conversationTurnsCar
 import {caseRequirement, requirementImpact} from "./case-requirement.js";
 import {knowledgeEvolutionCard, knowledgeEvolutionDialog, knowledgeEvolutionIndex, knowledgeReferences} from "./knowledge-evolution.js";
 import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowledge.js";
-import {maintenanceCard, handleMaintenanceDialog, showMaintenanceToken} from "./maintenance.js";
+import {loginCard, maintenanceCard, handleMaintenanceDialog, showMaintenanceToken} from "./maintenance.js";
 import {frozenRequirementDesign, githubIssueActions, githubIssueDialog, githubIssueEvidence, githubIssuesBoard,
   projectDeliverySetup, requirementDesignDependencies, requirementDesignMessages,
   filterDesign, requirementDesignPanel} from "./requirement-design.js";
@@ -1250,6 +1250,7 @@ async function loadKnowledge(filters = knowledgeFilters) {
     const result = await api("/api/knowledge?" + knowledgeQueryString(knowledgeFilters));
     if (request === knowledgeRequest) knowledgeResult = result;
   } catch (error) {
+    if (request === knowledgeRequest && error.status === 401) return showLogin({expired:true});
     if (request === knowledgeRequest) knowledgeError = error.message;
   } finally {
     if (request === knowledgeRequest) {
@@ -1991,7 +1992,8 @@ function render({followCapabilityLink = false} = {}) {
     <div class="identity"><span class="avatar" aria-hidden="true">${esc(data.actor.name.slice(0, 1))}</span>
       <div><strong>${esc(data.actor.name)}</strong><small>${esc(data.actor.role)}</small></div></div>
     </aside><main class="main"><header class="top"><div class="crumb"><span>工作区</span><span aria-hidden="true">/</span><strong>${entry(page)[0]}</strong></div>
-      <div class="actions">${badge("本地研发环境")} ${btn("新建需求", "ui:create", {}, "small", canEdit() && !!Object.keys(data.projects).length)}</div>
+      <div class="actions">${badge("本地研发环境")} ${btn("新建需求", "ui:create", {}, "small", canEdit() && !!Object.keys(data.projects).length)}
+        ${btn("退出登录", "ui:logout", {}, "small subtle sign-out")}</div>
     </header><div class="content">${view()}</div></main></div><dialog class="dialog" aria-labelledby="dialog-title" id="dialog"></dialog>`;
   for (const element of app.querySelectorAll(detailRows)) {
     const key = detailId(element);
@@ -2377,7 +2379,7 @@ async function action(name, payload, button) {
       propose_template_improvement: "模板改进候选已提交", evaluate_template_improvement: "模板独立核对已登记",
       approve_template_improvement: "项目模板已更新", reject_template_improvement: "模板候选已驳回",
       rollback_template_improvement: "项目模板已回退",
-      set_access_grant: "项目授权已保存", revoke_access_grant: "项目授权已撤销",
+      set_access_grant: "项目授权已保存", revoke_access_grant: "项目授权已撤销", restore_directory_grant: "组织授权已恢复",
       set_test_approval_policy: "测试发布审批策略已保存", request_test_approval: "测试发布申请已提交",
       approve_test_approval: "测试发布已批准", reject_test_approval: "测试发布已驳回",
       request_managed_baseline: "基线更新申请已提交", approve_managed_baseline: "托管 Git 基线已更新",
@@ -2395,14 +2397,10 @@ async function action(name, payload, button) {
       name === "retry_workflow" && payload.guidance_sha256 ? "已确认冻结指引并重新排队" :
       obsolete ? "提交组已变化，请重新申请测试发布" : success[name] ?? "操作已保存", obsolete);
   } catch (error) {
+    if (error.status === 401) return showLogin({expired:true});
     if (result?.access_token) {
       showMaintenanceToken(result, {esc, btn});
       notify("令牌已签发，页面暂时无法刷新", true);
-      return;
-    }
-    if (error.status === 401) {
-      await boot();
-      notify(error.message, true);
       return;
     }
     if (name === "review_service_catalog" && [400,409,422].includes(error.status)) {
@@ -2424,7 +2422,7 @@ async function action(name, payload, button) {
         return;
       }
     }
-    const refreshOnConflict = ["accept_handoff", "activate_release_skill", "rollback_release_skill",
+    const refreshOnConflict = ["restore_directory_grant", "revoke_access_grant", "set_access_grant", "set_member_status", "accept_handoff", "activate_release_skill", "rollback_release_skill",
       "acknowledge_canary_alert",
       "approve_repair_skill", "rollback_repair_skill", "approve_precheck_skill", "rollback_precheck_skill",
       "request_precheck_evaluation", "preview_precheck_evaluation",
@@ -2448,8 +2446,8 @@ async function action(name, payload, button) {
         data = await api("/api/workspace");
         if (currentPage() === "knowledge") await loadKnowledge();
         else render();
-      } catch {
-        // Keep the existing screen available if refresh also fails.
+      } catch (refreshError) {
+        if (refreshError.status === 401) return showLogin({expired:true});
       }
     }
     notify(error.message, true);
@@ -2503,6 +2501,28 @@ app.addEventListener("click", async (event) => {
   }
   if (!name.startsWith("ui:")) return action(name, payload, target);
   const requestedAction = name.slice(3);
+  if (name === "ui:logout") {
+    if (busy) return;
+    busy = target.disabled = true;
+    try {
+      await api("/api/logout", {});
+      history.replaceState(null, "", "#login");
+      await showLogin();
+    } catch (error) {
+      if (error.status === 401) await showLogin({expired:true});
+      else notify("退出未完成，请重试。", true);
+    } finally {
+      busy = target.disabled = false;
+    }
+    return;
+  }
+  if (name === "ui:directory_project" && isOwner()) {
+    accessSelection = {kind:"member", project:payload.project, subject:payload.subject};
+    render();
+    document.getElementById("access-subject")?.focus();
+    document.querySelector(".directory-grant")?.scrollIntoView({block:"center"});
+    return;
+  }
   if (name === "ui:open_github_issues") {
     document.getElementById("dialog")?.close();
     location.hash = "projects/github-issues";
@@ -2720,12 +2740,8 @@ app.addEventListener("submit", async (event) => {
   if (form.dataset.form === "login") {
     try {
       await api("/api/session", {token: fields.get("token")});
-      selectedRequirement = "REQ-042";
-      selectedRun = selectedVersion = templateProject = policyProject = casePreview = null;
-      accessSelection = {};
-      knowledgeFilters = {};
-      knowledgeResult = null;
-      knowledgeRequest++;
+      clearWorkspace();
+      if (pathParts()[0] === "login") history.replaceState(null, "", "#home");
       await boot();
     }
     catch (error) { notify(error.message, true); }
@@ -2867,6 +2883,7 @@ app.addEventListener("change", (event) => {
   }
 });
 function visibleWorkflowRuns(workspace) {
+  if (currentPage() === "settings" && workspace.maintenance?.directory) return [workspace.maintenance, workspace.access];
   if (currentPage() === "metrics") return [workspace.delivery_metrics, workspace.workbench.projects, conversationStats(workspace)];
   if (currentPage() === "employees") return [workspace.native_dispatch, ...Object.values(workspace.runs).filter((run) => run.workflow)];
   if (currentPage() === "capability") {
@@ -2906,17 +2923,21 @@ function effectiveScope(workspace) {
 
 async function refreshWorkflows() {
   if (!data || busy || refreshingWorkflow || document.hidden) return;
-  const scoped = data.actor.role !== "owner";
-  if (!scoped && document.querySelector("dialog[open]")) return;
+  const restricted = data.actor.role !== "owner" || !!data.maintenance?.directory;
+  if (!restricted && document.querySelector("dialog[open]")) return;
   const original = data;
   const route = location.hash;
   const visible = visibleWorkflowRuns(original);
-  if (!scoped && currentPage() !== "employees" && !visible.length) return;
+  if (!restricted && currentPage() !== "employees" && !visible.length) return;
   refreshingWorkflow = true;
   try {
     const updated = await api("/api/workspace");
     if (busy || data !== original || location.hash !== route) return;
-    const scopeChanged = scoped && JSON.stringify(effectiveScope(original)) !== JSON.stringify(effectiveScope(updated));
+    if (updated.workspace !== original.workspace || updated.actor.id !== original.actor.id) {
+      clearWorkspace();
+      return boot();
+    }
+    const scopeChanged = restricted && JSON.stringify(effectiveScope(original)) !== JSON.stringify(effectiveScope(updated));
     if (scopeChanged) {
       data = updated;
       casePreview = null;
@@ -2928,7 +2949,7 @@ async function refreshWorkflows() {
       render();
     }
   } catch (error) {
-    if (error.status === 401 && !busy && data === original && location.hash === route) await boot();
+    if (error.status === 401 && !busy && data === original) await showLogin({expired:true});
   } finally {
     refreshingWorkflow = false;
   }
@@ -2945,16 +2966,40 @@ window.addEventListener("hashchange", event => {
   else render({followCapabilityLink: true});
 });
 window.setInterval(refreshWorkflows, 1000);
+function clearWorkspace() {
+  data = null;
+  selectedRequirement = "REQ-042";
+  selectedRun = selectedVersion = templateProject = policyProject = casePreview = requirementIntake = null;
+  templateNode = "integration_review";
+  accessSelection = {};
+  knowledgeFilters = {};
+  knowledgeResult = null;
+  knowledgePending = false;
+  knowledgeError = "";
+  knowledgeRequest++;
+  app.replaceChildren();
+  notification.hidden = true;
+  notification.textContent = "";
+}
+
+async function showLogin({expired = false} = {}) {
+  clearWorkspace();
+  app.setAttribute("aria-busy", "true");
+  const config = await api("/api/enterprise/login").catch(() => null);
+  if (data) return;
+  app.innerHTML = loginCard(config, {expired, failed:location.hash === "#login/enterprise-error"}, {esc});
+  app.setAttribute("aria-busy", "false");
+}
+
 async function boot() {
   try {
     data = await api("/api/workspace");
     if (currentPage() === "knowledge") await loadKnowledge();
     else render({followCapabilityLink: true});
   } catch (error) {
-    data = null;
-    app.innerHTML = error.status === 401
-      ? `<main class="loading">${card("登录 AI 研发平台", '<form class="form" data-form="login"><label>访问令牌<input type="password" name="token" required></label><button class="btn primary" type="submit">进入工作台</button></form>')}</main>`
-      : `<main class="loading">${empty(error.message)}</main>`;
+    if (error.status === 401) return showLogin();
+    clearWorkspace();
+    app.innerHTML = `<main class="loading">${empty(error.message)}</main>`;
     app.setAttribute("aria-busy", "false");
   }
 }

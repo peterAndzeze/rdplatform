@@ -1,4 +1,6 @@
 import hashlib
+import json
+from dataclasses import dataclass
 import secrets
 from collections.abc import Mapping
 from uuid import uuid4
@@ -10,6 +12,11 @@ ACTIONS = frozenset({"rename_workspace", "create_workspace", "invite_member", "s
 ROLE_RANK = {"viewer": 0, "editor": 1, "owner": 2}
 ROLES = frozenset(ROLE_RANK)
 _MEMBER_FIELDS = "principal, name, role, enabled, available"
+
+
+@dataclass(frozen=True)
+class SessionActor(Actor):
+    epoch: int = 0
 
 
 def initialize(store):
@@ -39,6 +46,13 @@ def initialize(store):
         for column in ("configured_role", "override_role"):
             if column not in columns:
                 db.execute(f"ALTER TABLE workspace_members ADD COLUMN {column} TEXT")
+        if "organization" not in columns:
+            db.execute("ALTER TABLE workspace_members ADD COLUMN organization TEXT")
+        if "session_epoch" not in columns:
+            db.execute("ALTER TABLE workspace_members ADD COLUMN session_epoch INTEGER NOT NULL DEFAULT 0")
+        db.execute("""CREATE TABLE IF NOT EXISTS enterprise_sync (
+            workspace TEXT PRIMARY KEY, binding TEXT NOT NULL, version INTEGER NOT NULL,
+            digest TEXT NOT NULL, summary TEXT NOT NULL)""")
         if "auth_revision" not in columns:
             db.execute("ALTER TABLE workspace_members ADD COLUMN auth_revision INTEGER NOT NULL DEFAULT 0")
 
@@ -48,9 +62,11 @@ def register_bootstrap(store, actors):
     with store.transaction() as db:
         # Preserve decisions applied through maintenance while tracking which configured accounts can authenticate.
         unconfigured = set(db.execute("""
-            SELECT workspace, principal FROM workspace_members WHERE token_digest IS NULL AND available = 1
+            SELECT workspace, principal FROM workspace_members WHERE token_digest IS NULL AND organization IS NULL AND available = 1
         """))
         for actor in configured:
+            if actor.identity.startswith("oidc-"):
+                raise ValueError("企业身份标识不可用作本地账号")
             unconfigured.discard((actor.workspace, actor.identity))
             saved = db.execute("""
                 SELECT token_digest, override_role FROM workspace_members WHERE workspace = ? AND principal = ?
@@ -98,13 +114,32 @@ def _actor(workspace, member):
     return None
 
 
+def organization(db, workspace, principal):
+    row = db.execute("SELECT organization FROM workspace_members WHERE workspace=? AND principal=?",
+                     (workspace, principal)).fetchone()
+    return json.loads(row[0]) if row and row[0] else None
+
+
+def session_actor(db, actor):
+    current = refresh_actor(db, actor, registered=True)
+    epoch = db.execute("SELECT session_epoch FROM workspace_members WHERE workspace=? AND principal=?",
+                       (actor.workspace, actor.identity)).fetchone()[0]
+    return SessionActor(current.name, current.workspace, current.role, current.identity, epoch)
+
+
 def refresh_actor(db, actor, *, registered=False):
     row = _member(db, actor.workspace, actor.identity)
-    if row is None and not registered:
+    if row is None and not registered and not isinstance(actor, SessionActor):
         return actor
     current = _actor(actor.workspace, row)
     if current is None:
         raise PlatformError("需要有效会话", 401)
+    if isinstance(actor, SessionActor):
+        epoch = db.execute("SELECT session_epoch FROM workspace_members WHERE workspace=? AND principal=?",
+                           (actor.workspace, actor.identity)).fetchone()[0]
+        if actor.epoch != epoch:
+            raise PlatformError("会话授权已变化，请重新登录", 401)
+        return SessionActor(current.name, current.workspace, current.role, current.identity, epoch)
     return current
 
 
@@ -112,6 +147,8 @@ def resolve_actor(store, actor):
     if actor is None:
         return None
     with store.transaction(write=False) as db:
+        if isinstance(actor, SessionActor):
+            return refresh_actor(db, actor, registered=True)
         return _actor(actor.workspace, _member(db, actor.workspace, actor.identity))
 
 
@@ -145,15 +182,27 @@ def view(db, actor):
     can_manage = actor.role == "owner" and own is not None
     if can_manage:
         members = db.execute(f"""
-            SELECT {_MEMBER_FIELDS} FROM workspace_members
+            SELECT {_MEMBER_FIELDS}, organization FROM workspace_members
             WHERE workspace = ? ORDER BY available DESC, enabled DESC, name, principal
         """, (actor.workspace,))
-        visible = [_public(member) for member in members]
+        visible = []
+        for member in members:
+            person = _public(member[:5])
+            if member[5]:
+                org = json.loads(member[5])
+                person["organization"] = {k: org[k] for k in ("department", "position", "active", "blocked_projects")}
+                person["organization"]["blocked_projects"] = sorted(set(org["blocked_projects"]) & org["grants"].keys())
+            visible.append(person)
     else:
         visible = [_public(own or (actor.identity, actor.name, actor.role, True, True))]
     default_name = "门店研发空间" if actor.workspace == "store-demo" else actor.workspace
-    return {"id": actor.workspace, "name": name[0] if name else default_name, "members": visible,
+    result = {"id": actor.workspace, "name": name[0] if name else default_name, "members": visible,
             "can_manage": can_manage}
+    if can_manage:
+        row = db.execute("SELECT summary FROM enterprise_sync WHERE workspace=?", (actor.workspace,)).fetchone()
+        if row:
+            result["directory"] = json.loads(row[0])
+    return result
 
 
 def _token_digest(token):
@@ -216,6 +265,11 @@ def _update_member(db, state, actor, action, payload):
     if member is None:
         raise PlatformError("成员不存在或超出当前范围", 404)
     _, name, previous_role, was_enabled, available = member
+    org = organization(db, actor.workspace, principal)
+    if not org and organization(db, actor.workspace, actor.identity):
+        raise PlatformError("本地账号只能由本地管理员维护", 403)
+    if org and (action == "set_member_role" or not org["active"]):
+        raise PlatformError("角色和在职状态由企业目录管理", 403)
     role, enabled = previous_role, was_enabled
     if action == "set_member_role":
         role = _role(payload)
@@ -238,8 +292,8 @@ def _update_member(db, state, actor, action, payload):
     if previous_role == "owner" and was_enabled and available and (role != "owner" or not enabled):
         another_owner = db.execute("""
             SELECT 1 FROM workspace_members WHERE workspace = ? AND principal != ?
-                AND role = 'owner' AND enabled = 1 AND available = 1 LIMIT 1
-        """, (actor.workspace, principal)).fetchone()
+                AND role = 'owner' AND enabled = 1 AND available = 1 AND (? OR organization IS NULL) LIMIT 1
+        """, (actor.workspace, principal, bool(org))).fetchone()
         if not another_owner:
             raise PlatformError("工作空间必须保留至少一位可登录的管理员", 409)
     if action == "set_member_role":
@@ -250,7 +304,7 @@ def _update_member(db, state, actor, action, payload):
         """, (role, override, actor.workspace, principal))
     else:
         db.execute("""
-            UPDATE workspace_members SET enabled = ?, auth_revision = auth_revision + 1
+            UPDATE workspace_members SET enabled = ?, auth_revision = auth_revision + 1, session_epoch = session_epoch + 1
             WHERE workspace = ? AND principal = ?
         """, (enabled, actor.workspace, principal))
     _audit(state, actor, title, detail, principal)
@@ -259,6 +313,8 @@ def _update_member(db, state, actor, action, payload):
 
 def apply(store, db, state, actor, action, payload):
     actor = check_actor(db, actor, owner=True, registered=True)
+    if action in {"create_workspace", "invite_member"} and organization(db, actor.workspace, actor.identity):
+        raise PlatformError("仅本地管理员可以签发独立本地凭据", 403)
     if action == "rename_workspace":
         return _rename_workspace(db, state, actor, payload)
     if action == "create_workspace":

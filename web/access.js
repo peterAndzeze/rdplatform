@@ -1,3 +1,5 @@
+import {directoryOwner} from "./maintenance.js";
+
 const environments = {test: "测试环境", preproduction: "预发布环境"};
 const permissions = {
   read: "查看证据",
@@ -37,8 +39,9 @@ export function repositoryWritePermission(data, project, repos) {
 }
 
 function subjects(data, kind) {
-  return kind === "employee" ? data.access?.employees ?? [] :
-    (data.maintenance?.members ?? []).filter((member) => member.role !== "owner");
+  if (kind === "employee") return data.access?.employees ?? [];
+  const managed = directoryOwner(data);
+  return (data.maintenance?.members ?? []).filter(member => member.role !== "owner" && (!managed || member.organization));
 }
 
 function selectField(label, id, options, value, esc) {
@@ -71,6 +74,29 @@ function effectiveCard(data, {esc, card, table, empty}) {
     empty("当前没有项目授权。"));
 }
 
+function directoryGrant(data, member, grant, payload, {btn, esc}) {
+  const org = member.organization;
+  const blocked = org.blocked_projects?.includes(payload.project);
+  const active = org.active && member.status === "active";
+  const detail = active && grant && !blocked ? `<dl>
+    <div><dt>可查看仓库</dt><dd>${esc(grant.repos.join("、") || "无")}</dd></div>
+    <div><dt>可改动 Git</dt><dd>${esc(grant.write_repos?.join("、") || "无")}</dd></div>
+    ${Object.entries(environments).map(([id,label]) =>
+      `<div><dt>${label}</dt><dd>${permissionList(grant.environments?.[id], esc)}</dd></div>`).join("")}
+  </dl>` : "";
+  const restore = btn("恢复组织授权", "ui:restore_directory_grant",
+    {subject:member.id, project:payload.project}, "small", active && blocked === true);
+  const revoke = btn("撤销授权", "ui:revoke_access_grant", payload, "small", org.active && !!grant && !blocked);
+  const state = !org.active ? "目录停用" : !active ? "空间账号已禁用" : blocked ? "已撤销本项目授权" :
+    grant ? "已授权" : "组织未授予此项目权限";
+  return `<section class="directory-grant" aria-label="组织授权">
+    <header><h3>${esc(member.name)} · ${esc(org.department)} · ${esc(org.position)}</h3>
+      <span class="badge ${active && grant && !blocked ? "success" : ""}">${state}</span></header>
+    <p class="micro">权限来自组织同步。部门、岗位和授权范围由企业目录管理。</p>
+    ${detail}<div class="actions">${revoke}${restore}</div>
+  </section>`;
+}
+
 export function projectAccessCard(data, selection, ui) {
   const {esc, card, badge, empty, btn} = ui;
   if (!data.access) return "";
@@ -94,7 +120,8 @@ export function projectAccessCard(data, selection, ui) {
     ${selectField("授权主体", "access-subject", [["", "选择授权主体"], ...options], subject?.id ?? "", esc)}
     </div>`;
   const payload = subject && {project: project.id, kind, subject: subject.id};
-  const edit = subject ? `<form class="form access-form" data-form="access" data-verb="set_access_grant"
+  const edit = kind === "member" && subject?.organization ? directoryGrant(data, subject, grant, payload, ui) :
+    subject ? `<form class="form access-form" data-form="access" data-verb="set_access_grant"
     data-payload="${esc(JSON.stringify(payload))}">
     <div class="access-fieldsets">
       <fieldset><legend>仓库</legend>${project.repos.length ? project.repos.map(({name}) =>
@@ -136,7 +163,7 @@ export function updateRepositoryAccess(field) {
 }
 
 export function accessDialog(action, payload, data, {dialog, esc}) {
-  if (!["ui:revoke_access_grant", "ui:set_test_approval_policy"].includes(action)) return false;
+  if (!["ui:revoke_access_grant", "ui:restore_directory_grant", "ui:set_test_approval_policy"].includes(action)) return false;
   if (data.actor.role !== "owner") return true;
   const project = data.projects[payload.project];
   if (!project) return true;
@@ -148,6 +175,15 @@ export function accessDialog(action, payload, data, {dialog, esc}) {
     return true;
   }
   const subject = subjects(data, payload.kind).find((item) => item.id === payload.subject);
+  if (action === "ui:restore_directory_grant") {
+    if (subject?.organization?.active && subject.status === "active" &&
+        subject.organization.blocked_projects?.includes(project.id)) {
+      dialog("恢复组织授权", "restore_directory_grant",
+        `<p>按当前组织规则恢复 ${esc(subject.name)} 在 ${esc(project.name)} 的权限。请核对成员岗位和项目。</p>`,
+        {subject:subject.id, project:project.id}, "确认恢复");
+    }
+    return true;
+  }
   if (subject) dialog("撤销项目授权", "revoke_access_grant",
     `<p>${esc(subject.name)} 在 ${esc(project.name)} 的仓库和环境权限将被撤销。</p>`, payload, "确认撤销");
   return true;

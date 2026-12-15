@@ -479,10 +479,55 @@ python3 -m rdplatform.conversation_forwarder status --outbox .data/conversation-
 
 ### 鉴权与可选连接
 
-- 空配置时提供 `store-demo` 本地演示管理员。配置独立用户后默认进入令牌登录模式，或显式使用 `--no-demo-login`。
+- 全新数据库空配置时提供 `store-demo` 本地演示管理员。配置独立用户后默认进入令牌登录模式，或显式使用 `--no-demo-login`。
 - `AI_RD_USERS_JSON` 读取形如 `[{"name":"用户","workspace":"engineering","role":"editor","token_env":"RD_EDITOR_TOKEN"}]` 的 JSON 数组。角色可为 `owner`、`editor`、`viewer`。API 可使用 Bearer，浏览器使用临时会话。可用 id 指定稳定身份标识，便于同名用户的审计追踪。
 - `AI_RD_MODELS_JSON` 的外部模型项填写 `id`、`label`、HTTPS `base_url`、`model`、`token_env` 和数组 `workspaces`。基址通常包含 `/v1`，连接探活只使用固定文本。历史 Codex CLI 记录保留在模型目录，私有仓自动开发只支持受管的本地推理和经过审批的 HTTPS 目标。
-- 这些环境变量由部署者在启动前提供。默认本地运行避免外部调用。正式部署接入 SSO、TLS、密钥管理和异步执行框架前，使用现有的本地回环模式。
+- 这些环境变量由部署者在启动前提供。默认本地运行避免外部调用。正式部署接入 TLS、密钥管理和异步执行框架前，使用现有的本地回环模式。
+
+### 企业登录、组织同步与紧急撤权
+
+本机实例可以绑定一个企业身份源和一个工作空间。未配置时保留本地登录。启用过企业目录的数据库即使移除配置也不会自动发放演示管理员会话。升级前备份 SQLite 和 Git 数据，保留独立的本地管理账号以便恢复。请先在隔离实例联验，切勿用测试快照覆盖正式目录。
+
+1. 在身份源登记回调地址 `http://127.0.0.1:8789/api/enterprise/callback`，按启动端口及实际打开的主机名精确匹配。平台使用授权码、PKCE S256 和固定的 RS256 公钥校验身份。需要本机 OpenSSL 和按签名密钥 ID 存放的 PEM 公钥。OIDC 端点使用 HTTPS，回调仅限本机回环。可为机密客户端配置 `client_secret_env` 指向单独的客户端密钥环境变量。
+2. 部署者通过 `AI_RD_ENTERPRISE_JSON` 配置下列示例结构。把空间、项目、仓库和身份源替换为实际值，另向 `DIRECTORY_SYNC_KEY` 注入独立、随机的至少 32 字节同步密钥。工作组只能映射到服务器预设授权。超级管理员组还要显式设置 `owner_subjects`，列出允许成为空间管理员的稳定主体标识，管理员组的 `grants` 必须为空。企业管理员可以管理企业员工和 AI 员工，本地账号和独立令牌由本地管理员管理。
+
+```json
+{
+  "workspace": "store-demo",
+  "label": "企业账号",
+  "oidc": {
+    "issuer": "https://id.example.org",
+    "client_id": "rd-platform",
+    "authorization_endpoint": "https://id.example.org/authorize",
+    "token_endpoint": "https://id.example.org/token",
+    "public_keys": {"key-1": "/etc/rdplatform/idp-public.pem"}
+  },
+  "sync_secret_env": "DIRECTORY_SYNC_KEY",
+  "groups": {
+    "store-dev": {
+      "role": "editor",
+      "grants": [{"project": "P-01", "repos": ["store-order"], "write_repos": ["store-order"], "environments": {"test": ["test"]}}]
+    }
+  }
+}
+```
+
+3. 在本机运行的目录适配器向 `POST /api/enterprise/directory` 发送 UTF-8 JSON。请求头 `X-RD-Timestamp` 使用十位 Unix 秒，时差不超过 300 秒。`X-RD-Signature` 的值由 `sha256=` 和 HMAC-SHA256 小写十六进制摘要组成。签名输入按字节拼接时间戳、英文句点和原始请求体。请勿在签名后重新排版。下例只适用于示例空间。
+
+```json
+{
+  "workspace": "store-demo", "issuer": "https://id.example.org", "version": 1, "complete": true,
+  "members": [
+    {"sub": "employee-001", "name": "示例员工", "department": "门店业务", "position": "开发", "group": "store-dev", "active": true}
+  ]
+}
+```
+
+**每次都要发送完整名单。缺席、停用和未知分组会使账号停用，空数组会停用全部受管账号。** 单次最多 2,000 人，请求体不超过 1,450,000 字节。以身份源和 `sub` 关联成员。使用单调递增的正整数版本号，同版本同内容重放幂等，旧版或同版不同内容返回 409。启动后变更空间、发行方、客户端或授权映射会暂停原身份，重新同步时需要更高版本。停止旧同步进程再切换配置。未接收新快照前平台无法获悉企业人事变化，紧急情况在「平台设置」中直接停用账号或撤销项目授权。手动限制跨同步保留，需管理员显式解除。
+
+4. 在登录页使用企业登录。管理员可核对目录版本、变更、部门、岗位和有效授权。调岗、离职和紧急撤权落库后，旧企业会话失效。复职或恢复项目权限需要重新登录。执行前复核发起人、开发岗、测试执行者及相关审批的历史授权。失效的自动交付需重新发起，包括缺少原授权证据的历史任务。已经完成的外部写入不能靠撤权撤销，核对已登记回执后按需补偿。平台退出只结束本机平台会话。
+
+当前接入使用签名全量快照。正式上线还需联验企业身份源、目录适配器、传输保护和凭证轮换。协议参考 [OpenID Connect 身份令牌验证](https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation)和 [PKCE](https://www.rfc-editor.org/rfc/rfc7636.html#section-4.2)。
 
 ## 开源功能参考
 

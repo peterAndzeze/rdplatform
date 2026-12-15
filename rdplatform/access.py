@@ -6,7 +6,7 @@ from . import maintenance
 from .domain import Actor, DEFAULT_EMPLOYEES, PlatformError, activity, entity, text
 
 
-ACTIONS = {"set_access_grant", "revoke_access_grant"}
+ACTIONS = {"set_access_grant", "revoke_access_grant", "restore_directory_grant"}
 KINDS = {"member", "employee"}
 PERMISSIONS = {
     "test": frozenset({"read", "test", "request", "approve", "deploy", "recover"}),
@@ -158,12 +158,24 @@ def _environment_grants(values, kind):
     return answer
 
 
+def validated_grant(project, kind, payload):
+    repos = payload.get("repos", [])
+    available = project_repositories(project)
+    if not isinstance(repos, list) or any(not isinstance(repo, str) or repo not in available for repo in repos):
+        raise PlatformError("仓库不属于当前项目", 400)
+    write_repos = payload.get("write_repos", [])
+    if not isinstance(write_repos, list) or any(not isinstance(repo, str) or repo not in repos for repo in write_repos):
+        raise PlatformError("仓库写权限须包含在已授权的读取范围内", 400)
+    return {"repos": sorted(set(repos)), "write_repos": sorted(set(write_repos)),
+               "environments": _environment_grants(payload.get("environments", {}), kind)}
+
+
 def apply(db, state, actor, action, payload):
     if actor.role != "owner":
         raise PlatformError("只有空间管理员可以管理项目授权", 403)
     project = entity(state["projects"], payload.get("project"), "项目")
     project_id = project["id"]
-    kind = text(payload, "kind", 10)
+    kind = "member" if action == "restore_directory_grant" else text(payload, "kind", 10)
     identifier = text(payload, "subject", 120)
     if kind not in KINDS:
         raise PlatformError("请选择有效授权对象", 400)
@@ -171,6 +183,14 @@ def apply(db, state, actor, action, payload):
         target = maintenance._member(db, actor.workspace, identifier)
         if target is None:
             raise PlatformError("人员不存在或超出当前空间", 404)
+        org = maintenance.organization(db, actor.workspace, identifier)
+        if org:
+            from .enterprise_directory import override
+            return override(db, state, actor, action, project_id, identifier, org)
+        if maintenance.organization(db, actor.workspace, actor.identity):
+            raise PlatformError("本地账号只能由本地管理员授权", 403)
+        if action == "restore_directory_grant":
+            raise PlatformError("只能恢复受管成员的组织授权", 400)
         if action == "set_access_grant" and target[2] == "owner":
             raise PlatformError("空间管理员已有管理权限，无需重复授权", 409)
     elif identifier not in _employees(state):
@@ -182,15 +202,7 @@ def apply(db, state, actor, action, payload):
         selected.pop(identifier, None)
         current = None
     else:
-        repos = payload.get("repos", [])
-        available = project_repositories(project)
-        if not isinstance(repos, list) or any(not isinstance(repo, str) or repo not in available for repo in repos):
-            raise PlatformError("仓库不属于当前项目", 400)
-        write_repos = payload.get("write_repos", [])
-        if not isinstance(write_repos, list) or any(not isinstance(repo, str) or repo not in repos for repo in write_repos):
-            raise PlatformError("仓库写权限须包含在已授权的读取范围内", 400)
-        current = {"repos": sorted(set(repos)), "write_repos": sorted(set(write_repos)),
-                   "environments": _environment_grants(payload.get("environments", {}), kind)}
+        current = validated_grant(project, kind, payload)
         selected[identifier] = current
 
     if current != previous:

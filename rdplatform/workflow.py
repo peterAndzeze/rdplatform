@@ -14,7 +14,7 @@ from uuid import uuid4
 from . import (
     access, delivery_trace, dispatch_maintenance, handoff, improvement_events, managed_development, model_approvals, native_recovery,
     precheck_diagnostics, precheck_skills, quality_gate_skills, quality_gates, quality_scan,
-    iteration, record_fields, recovery_improvements, release_evidence, remote_pr,
+    iteration, record_fields, recovery_improvements, release_access, release_evidence, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
 from .deployments import managed_bindings
@@ -26,6 +26,7 @@ from .models import is_local
 LOGGER = logging.getLogger(__name__)
 LEASE_SECONDS = 15
 LOCK_RECHECK_SECONDS = 1
+PRECHECK_AUTHORIZATION_CHANGED = "预检重试的发起人授权已变化，已停止开发任务"
 RECOVERY_AUTHORIZATION_CHANGED = "固定候选的原授权已变化，岗位恢复已停止，请重新授权新交付"
 MAX_DISPATCH_WORKERS = 4
 QUEUED_WARNING_SECONDS = 30
@@ -90,6 +91,8 @@ def start(run, state, actor, development=None, *, test_deploy=False, template=No
     workflow = {"id": "WF-" + uuid4().hex, "version": 1, "round": 1, "status": "active",
                 "definition": definition, "stages": _stages(definition), "history": [], "code_revision": None,
                 "started_by": actor.identity, "started_at": now()}
+    if repair_authority:
+        workflow["initiator"] = repair_authority
     quality_gates.freeze(state, run)
     if "quality_policy" in run:
         workflow["quality_authority"] = repair_authority
@@ -262,7 +265,7 @@ def public(workflow):
         return public_stages
 
     result = {key: value for key, value in workflow.items()
-              if key not in {"repair_authority", "remote_authority", "remote_employee", "repairs",
+              if key not in {"initiator", "committer", "repair_authority", "remote_authority", "remote_employee", "repairs",
                              "quality_authority", "quality_source", "quality_retry"}}
     if "repairs" in workflow:
         result["repairs"] = [{key: value for key, value in row.items() if key != "authorization"}
@@ -313,7 +316,14 @@ def _repair_authorized(db, state, run, repair):
             and access.execution_allowed(db, state, repair["authorization"], project, repos=repos, write_repos=repos))
 
 
+def require_initiator(db, state, run):
+    if not release_access.delivery_authorized(db, state, run):
+        raise PlatformError("发起人或开发岗授权已变化，旧任务已停止", 403)
+
+
 def remote_authorized(db, state, run):
+    if not release_access.delivery_authorized(db, state, run):
+        return False
     flow = run["workflow"]
     if not ((flow.get("development") or {}).get("remote_pr") or (run.get("iteration_plan") or {}).get("reuse")):
         return True
@@ -539,9 +549,15 @@ class Dispatcher:
                 self.tracked.discard_unpublished(state["workspace"], run, publication)
                 native_recovery.invalidate(step)
             step.pop("lease", None)
-            flow["remote_authorization_expired"] = True
-            detail = ("版本迁移授权已变化，旧任务已停止" if (run.get("iteration_plan") or {}).get("reuse")
-                      else "远程交付授权已变化，旧任务已停止")
+            if flow.get("remote_authority"):
+                flow["remote_authorization_expired"] = True
+                detail = ("版本迁移授权已变化，旧任务已停止" if (run.get("iteration_plan") or {}).get("reuse")
+                          else "远程交付授权已变化，旧任务已停止")
+            elif not _precheck_authorized(db, state, run, step):
+                step.pop("resume_precheck", None)
+                detail = PRECHECK_AUTHORIZATION_CHANGED
+            else:
+                detail = "发起人或开发岗授权已变化，旧任务已停止"
             if repair:
                 repair.update(status="failed", error=detail, retryable=False, completed_at=now())
             self._block(state, run, step, detail,
@@ -913,7 +929,7 @@ class Dispatcher:
 
     def _require_precheck(self, db, state, run, step):
         if not _precheck_authorized(db, state, run, step):
-            raise PlatformError("预检重试的发起人授权已变化，已停止开发任务", 403)
+            raise PlatformError(PRECHECK_AUTHORIZATION_CHANGED, 403)
         if skill := (step.get("resume_precheck") or {}).get("skill"):
             precheck_skills.require_current(state, access.project_for_run(state, run), skill, self.development.precheck_manifest)
 
@@ -929,6 +945,7 @@ class Dispatcher:
                 raise PlatformError(RECOVERY_AUTHORIZATION_CHANGED, 403)
 
     def _model_authority(self, db, state, run):
+        require_initiator(db, state, run)
         iteration.require_current(state, run)
         step = next(row for row in run["workflow"]["stages"] if row["id"] == "development")
         quality_gates.require_retry(db, state, run)
@@ -1059,6 +1076,8 @@ class Dispatcher:
                   and all(result.get("commit") for result in results))
         if passed:
             self.tracked.record_candidates(state, run, results)
+            run["workflow"]["committer"] = {"id": employee.identity, "kind": "employee",
+                                            "generation": lease["access_generation"]}
             quality_gates.capture_developer(run, employee, lease)
             if retry and len(results) == 1:
                 recovery = improvement_events.bind_model_precheck_recovery(state, run, retry["feedback"], results[0])

@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 from . import conversation_events, conversation_outbox, dispatch_clients, dispatch_maintenance, improvement_events
-from . import knowledge, maintenance, supervisor_lock, workflow
+from . import enterprise_directory, enterprise_identity, knowledge, maintenance, supervisor_lock, workflow
 from .domain import Actor, PlatformError
 from .git_workspace import segment
 from .platform import Platform
@@ -54,6 +54,12 @@ def _digest(token):
 
 
 def build_server(platform, port, actors, demo_token=None):
+    enterprise = enterprise_identity.Enterprise.configured()
+    managed = enterprise_directory.reconcile(platform.store, enterprise.directory if enterprise else None)
+    if managed and demo_token:
+        # Removing the enterprise configuration must not re-enable automatic demo access.
+        actors = {token: actor for token, actor in actors.items() if token != demo_token}
+        demo_token = None
     event_sources = improvement_events.configured_sources()
     auth = {_digest(token): actor for token, actor in actors.items()}
     maintenance.register_bootstrap(platform.store, actors)
@@ -61,6 +67,8 @@ def build_server(platform, port, actors, demo_token=None):
     lock = threading.Lock()
 
     def issue(actor):
+        with platform.store.transaction(write=False) as db:
+            actor = maintenance.session_actor(db, actor)
         token = secrets.token_urlsafe(36)
         current = time.monotonic()
         with lock:
@@ -89,7 +97,8 @@ def build_server(platform, port, actors, demo_token=None):
             super().setup()
 
         def log_message(self, format, *args):
-            LOGGER.debug("%s - %s", self.address_string(), format % args)
+            # Callback URLs contain single-use codes and state.
+            LOGGER.debug("%s - %s", self.address_string(), getattr(self, "command", ""))
 
         def _check_host(self):
             address = self.headers.get("Host", "")
@@ -120,14 +129,48 @@ def build_server(platform, port, actors, demo_token=None):
         def _cookie_name(self):
             return f"rd_session_{self.server.server_port}"
 
-        def _cookie_token(self):
+        def _cookie_token(self, name=None):
             cookie = SimpleCookie()
             try:
                 cookie.load(self.headers.get("Cookie", ""))
             except CookieError:
                 return ""
-            name = self._cookie_name()
+            name = name or self._cookie_name()
             return cookie[name].value if name in cookie else ""
+
+        def _clear_session(self):
+            with lock:
+                sessions.pop(_digest(self._cookie_token()), None)
+
+        def _set_cookie(self, name, token, age, mode="Strict"):
+            cookie = SimpleCookie({name: token})
+            cookie[name].update({"max-age": str(age), "httponly": True, "samesite": mode, "path": "/"})
+            self.send_header("Set-Cookie", cookie[name].OutputString())
+
+        def _enterprise_login(self, path, query):
+            callback = "http://" + self.headers["Host"] + "/api/enterprise/callback"
+            key = f"rd_login_{self.server.server_port}"
+            token = None
+            if path == "/api/enterprise/start":
+                location, challenge = enterprise.start(platform.store, callback)
+            else:
+                challenge = ""
+                try:
+                    actor = enterprise.finish(platform.store, query, self._cookie_token(key), callback)
+                    token = issue(actor)
+                    self._clear_session()
+                    location = "/"
+                except PlatformError:
+                    location = "/#login/enterprise-error"
+            self.send_response(302)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self._set_cookie(key, challenge, 300 if challenge else 0, "Lax")
+            if token:
+                self._set_cookie(self._cookie_name(), token, 8 * 60 * 60)
+            self.end_headers()
 
         def _send(self, status, content, mime, token=None, *, attachment=False):
             self.send_response(status)
@@ -140,15 +183,10 @@ def build_server(platform, port, actors, demo_token=None):
                              "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
             if attachment:
                 self.send_header("Content-Disposition", 'attachment; filename="business-knowledge.html"')
-            if token:
-                name = self._cookie_name()
-                cookie = SimpleCookie({name: token})
-                attributes = cookie[name]
-                attributes["max-age"] = 8 * 60 * 60
-                attributes["httponly"] = True
-                attributes["samesite"] = "Strict"
-                attributes["path"] = "/"
-                self.send_header("Set-Cookie", attributes.OutputString())
+            if token is not None:
+                self._set_cookie(self._cookie_name(), token, 8 * 60 * 60 if token else 0)
+                if demo_token and token == "":
+                    self._set_cookie("rd_signed_out_" + str(self.server.server_port), "1", 8 * 60 * 60)
             self.end_headers()
             self.wfile.write(content)
 
@@ -185,7 +223,11 @@ def build_server(platform, port, actors, demo_token=None):
                 self._check_host()
                 location = urlsplit(self.path)
                 path = location.path
-                if path == "/api/workspace":
+                if path == "/api/enterprise/login":
+                    self._json(200, {"enabled": bool(enterprise), "label": enterprise.directory.label if enterprise else ""})
+                elif enterprise and path in {"/api/enterprise/start", "/api/enterprise/callback"}:
+                    self._enterprise_login(path, location.query)
+                elif path == "/api/workspace":
                     self._json(200, platform.view(self._session()))
                 elif path in {"/api/knowledge", "/api/knowledge/export"}:
                     actor = self._session()
@@ -216,7 +258,8 @@ def build_server(platform, port, actors, demo_token=None):
                 elif path in STATIC:
                     filename, mime = STATIC[path]
                     token = None
-                    if path == "/" and demo_token and not known_session(self._cookie_token()):
+                    if (path == "/" and demo_token and not known_session(self._cookie_token())
+                            and not self._cookie_token("rd_signed_out_" + str(self.server.server_port))):
                         demo = authenticate(demo_token)
                         if demo:
                             token = issue(demo)
@@ -235,12 +278,22 @@ def build_server(platform, port, actors, demo_token=None):
             try:
                 self._check_host()
                 path = urlsplit(self.path).path
-                if path == "/api/session":
+                if enterprise and path == "/api/enterprise/directory":
+                    if len(self.headers.get_all("Content-Length", [])) != 1 or "Transfer-Encoding" in self.headers:
+                        raise PlatformError("组织请求长度无效", 400)
+                    self._json(200, enterprise.snapshot(platform.store, self.headers, self._read_body()))
+                elif path == "/api/logout":
+                    self._same_origin()
+                    self._read_json()
+                    self._clear_session()
+                    self._json(200, {"status": "signed_out"}, "")
+                elif path == "/api/session":
                     self._same_origin()
                     token = self._read_json().get("token")
                     actor = authenticate(token)
                     if not actor:
                         raise PlatformError("会话令牌无效", 401)
+                    self._clear_session()
                     self._json(200, {"status": "ok"}, issue(actor))
                 elif path == "/api/actions":
                     actor = self._session()
@@ -355,7 +408,7 @@ def _run(args):
                          ensure_ascii=False))
         return
     actors = _configured_actors()
-    token = secrets.token_urlsafe(36) if not args.no_demo_login and not actors else None
+    token = secrets.token_urlsafe(36) if not args.no_demo_login and not actors and "AI_RD_ENTERPRISE_JSON" not in os.environ else None
     if token:
         actors[token] = DEMO
     if args.dispatch_mode == "process":

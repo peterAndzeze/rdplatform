@@ -85,6 +85,15 @@ def _pending_writeback(state, row):
     return None
 
 
+def _writeback_authorized(db, state, row, planned):
+    link = _link(state, row)
+    run = state["runs"].get(f"{link['requirement'].lower()}-v{link['version']}")
+    _, release = planned
+    if release:
+        return run is not None and release_access.test_source_authorized(db, state, run, release)
+    return run is None or release_access.delivery_authorized(db, state, run)
+
+
 def _snapshot_view(snapshot):
     return {key: snapshot[key] for key in ("title", "body", "state", "updated_at")}
 
@@ -234,6 +243,8 @@ class IssueWorkflow:
             state = self.store.load(db, workspace)
             row, source = self._current(db, state, key, captured)
             planned = _pending_writeback(state, {**row, "snapshot": snapshot}) if source else None
+            if planned and not _writeback_authorized(db, state, row, planned):
+                return planned, None, "交付或测试部署授权已变化，已阻止 Issue 回写"
         if not planned:
             return None, None, None
         marker = _key(workspace, _link_key(row), snapshot["id"])
@@ -287,6 +298,8 @@ class IssueWorkflow:
                     current = _pending_writeback(state, row)
                     if current != planned:
                         error = None
+                    elif prepared is not None and not _writeback_authorized(db, state, row, current):
+                        error = "交付或测试部署授权已变化，已阻止 Issue 回写"
                     elif prepared is not None:
                         try:
                             self._writeback(state, source, row, current, prepared)

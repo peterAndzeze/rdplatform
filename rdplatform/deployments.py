@@ -188,6 +188,8 @@ class TestDeployments:
             raise PlatformError("当前固定提交组尚未通过安全与质量门禁", 409)
         if not release_eligible(run):
             raise PlatformError("测试环境只接收同一组联调与各仓测试均通过的提交")
+        if not release_access.delivery_authorized(db, state, run):
+            raise PlatformError("发起人或开发岗授权已变化，请重新发起交付", 403)
         workspace = state["workspace"]
         group = commit_group(workspace, run["key"], run["tasks"])
         if group != run["commit_group"]:
@@ -203,9 +205,7 @@ class TestDeployments:
         executor = release_access.subject(db, state, actor, project, kind=kind)
         if kind == "member":
             access.require(state, actor, project, repos=repos, environment="test", permission="deploy")
-        elif not all(access.execution_allowed(db, state, executor, project, repos=repos,
-                                              environment="test", permission=permission)
-                     for permission in ("test", "deploy")):
+        elif not release_access.test_executor_authorized(db, state, run, executor):
             raise PlatformError("当前 AI 员工无测试环境部署权限", 403)
         approval = release_access.require_test(db, state, run, approval_id)
         environments = state.setdefault(self.state_key, {})
@@ -474,11 +474,9 @@ class TestDeployments:
                 or managed_bindings(run["tasks"]) != release.get("managed_repos", {})
                 or remote_pr.deployment_evidence(run) != release.get("remote_evidence")):
             return "排队后的 Git 来源或远程 CI 证据已变化，请重新发起部署"
-        executor = release.get("executor", {})
-        permissions = ("test", "deploy") if executor.get("kind") == "employee" else ("deploy",)
-        if not all(access.execution_allowed(db, state, executor, project, repos=access.repositories(run),
-                                            environment=self.environment, permission=permission)
-                   for permission in permissions):
+        if not release_access.delivery_authorized(db, state, run):
+            return "发起人或开发岗授权已变化，请重新发起交付"
+        if not release_access.test_executor_authorized(db, state, run, release.get("executor", {})):
             return "测试环境部署执行权限已失效，请重新发起部署"
         try:
             release_access.require_test(db, state, run, release.get("approval"))

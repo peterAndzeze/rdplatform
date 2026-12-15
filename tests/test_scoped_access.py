@@ -213,5 +213,7 @@ class ScopedAccessHTTP(unittest.TestCase):
         self.action("set_member_status", {"member": "reviewer", "status": "disabled"})
         self.request("/api/workspace", self.reviewer_cookie, 401)
         self.action("set_member_status", {"member": "reviewer", "status": "active"})
-        self.assertIn("P-01", self.request("/api/workspace", self.reviewer_cookie)["projects"])
+        self.request("/api/workspace", self.reviewer_cookie, 401)
+        fresh_cookie = self.login("review-test")
+        self.assertIn("P-01", self.request("/api/workspace", fresh_cookie)["projects"])
         self.action("deploy", args, cookie=self.operator_cookie, expect=403)
