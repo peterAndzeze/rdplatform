@@ -21,7 +21,7 @@ from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
-from . import delivery_metrics, workbench
+from . import delivery_metrics, service_catalog, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
@@ -30,6 +30,7 @@ from .tracked import RepoBinding, TrackedDelivery, configured_integrations, defa
 
 
 EDITOR = {
+    service_catalog.PREVIEW,
     "create_requirement", "preview_requirement_intake", "apply_requirement_intake", "revise", "demo_revision", "confirm",
     "start_delivery", "tracked_commit", "request_preproduction", "replay_release_skill", "prepare_handoff", "accept_handoff", "observe_receipt", "run_model", "handoff", "validate",
     "explore", "evaluate_skill", "run_skill", "template_override", "resolve_template",
@@ -40,6 +41,7 @@ EDITOR = {
 } | delivery_knowledge.EDITOR_ACTIONS | improvement_events.ACTIONS | recovery_improvements.ACTIONS | template_improvements.EDITOR_ACTIONS | {
     pr_review_automation.RETRY, requirement_design.PREVIEW, requirement_design.REVIEW, requirement_design.SAVE} | set(managed_baselines.OPERATIONS)
 OWNER = {
+    service_catalog.REVIEW,
     "preview_project", "create_project", "sync_git_repository", "promote_skill", "rollback_skill",
     "publish_template", "set_policy", "model_probe", "start_workflow", "retry_workflow", "configure_employees",
     "switch_development_model", quality_gates.RETRY,
@@ -296,6 +298,8 @@ class Platform:
                         if not binding.test_command:
                             repo["check_status"] = "旧模板基线尚未配置可信检查"
             if project_item["mode"] == "existing":
+                if project_item.get("onboarding") and project_item["delivery_repositories_accessible"]:
+                    project_item["reviewed_services"] = len(service_catalog.profiles(state, project_item))
                 project_item["repos"] = [dict(repo) for repo in project_item["repos"]]
                 for repo in project_item["repos"]:
                     remote = remote_by_name.get(repo["name"])
@@ -479,6 +483,11 @@ class Platform:
         segment(actor.workspace)
         if action == "sync_git_repository":
             return self._sync_git_repository(actor, payload)
+        if action == service_catalog.PREVIEW:
+            with self.store.transaction(write=False) as db:
+                actor = maintenance.refresh_actor(db, actor)
+                state = self.store.load(db, actor.workspace) or seed(actor.workspace)
+                return service_catalog.preview(self, state, actor, payload)
         if action == requirement_design.PREVIEW:
             with self.store.transaction(write=False) as db:
                 actor = maintenance.refresh_actor(db, actor)
@@ -533,6 +542,8 @@ class Platform:
             try:
                 if action in access.ACTIONS:
                     result = access.apply(db, state, actor, action, payload)
+                elif action == service_catalog.REVIEW:
+                    result = service_catalog.review(self, state, actor, payload)
                 elif action in model_approvals.ACTIONS:
                     run = self.tracked.find(state, payload.get("run"), current=action == model_approvals.REQUEST)
                     if action == model_approvals.REQUEST:

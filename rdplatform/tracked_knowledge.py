@@ -142,13 +142,13 @@ def _baseline_files(repository, commit, terms):
     return selected, limited or len(entries) > BASELINE_MAX_FILES
 
 
-def _baseline_lines(repository, commit, repo, terms):
-    files, limited = _baseline_files(repository, commit, terms)
+def baseline_blobs(repository, files):
+    """Read bounded regular blobs from a preselected snapshot, never from the worktree."""
     if not files:
-        return [], limited
+        return
     request = b"".join(oid + b"\n" for _, oid, _ in files)
     blobs = GitWorkspace.git(repository, "cat-file", "--batch", data=request, binary=True, local_only=True).stdout
-    rows, cursor = [], 0
+    cursor = 0
     for path, oid, size in files:
         header = blobs.index(b"\n", cursor)
         start = header + 1
@@ -157,6 +157,13 @@ def _baseline_lines(repository, commit, repo, terms):
             raise ValueError("Git blob does not match the baseline tree")
         blob = blobs[start:end]
         cursor = end + 1
+        yield path, blob
+
+
+def _baseline_lines(repository, commit, repo, terms):
+    files, limited = _baseline_files(repository, commit, terms)
+    rows = []
+    for path, blob in baseline_blobs(repository, files):
         if b"\0" in blob:
             continue
         try:

@@ -1,3 +1,5 @@
+import {scenarioTrace, serviceReferences} from "./service-catalog.js";
+
 const kinds = {requirement: "需求", rule: "规则", scenario: "验收场景", service: "服务影响", clarification: "待澄清事项"};
 const decisions = {pending: "待核对", adopted: "已采纳", dismissed: "已排除", clarify: "待澄清"};
 const decisionChoices = {adopted: "采纳", dismissed: "排除", clarify: "需要澄清"};
@@ -193,7 +195,7 @@ function itemEditor(item, view, payload, {esc}) {
     <input type="checkbox" name="repos" value="${esc(repo)}"${selected.includes(repo) ? " checked" : ""}>
     ${esc(repo)}</label>`).join("");
   return `<form class="form rail-item" data-form="requirement-design-item" data-verb="review_requirement_item"
-      data-payload="${esc(JSON.stringify({...payload, item: item.id}))}">
+      data-payload="${esc(JSON.stringify({...payload, item: item.id, catalog_sha256:view.catalog?.sha256}))}">
     <label>核对结论<select name="decision" required>
       ${item.decision === "pending" ? '<option value="" disabled selected>请选择结论</option>' : ""}
       ${Object.entries(decisionChoices).map(([decision, label]) =>
@@ -208,10 +210,12 @@ function reviewItem(item, view, payload, open, ui) {
   const {esc, badge} = ui;
   const headline = item.text.split("\n")[0].slice(0, 80);
   const line = item.start_line === item.end_line ? item.start_line : `${item.start_line}–${item.end_line}`;
-  return `<details class="details"${open ? " open" : ""}><summary>
+  const terms = [kinds[item.kind],item.text,item.note,...item.proposed_repos,...item.repos].join(" ");
+  return `<details class="details" data-design-row="${esc(terms)}" data-decision="${esc(item.decision)}"${open ? " open" : ""}><summary>
       ${esc(kinds[item.kind] ?? item.kind)} · ${esc(headline)} ${badge(decisions[item.decision] ?? item.decision)}</summary>
     <p class="micro">第 ${esc(line)} 行 · <code class="mono">${esc(item.id)}</code></p>
     ${item.text === headline ? "" : `<p class="body-text">${esc(item.text)}</p>`}
+    ${serviceReferences(item.references, ui)}
     ${item.proposed_repos.length ? `<p class="micro">建议仓库 · ${esc(item.proposed_repos.join("、"))}</p>` : ""}
     ${view.editable ? itemEditor(item, view, payload, ui) : `
       ${item.repos.length ? `<p>已选仓库 · ${esc(item.repos.join("、"))}</p>` : ""}
@@ -276,10 +280,25 @@ function requirementImpactPanel(impact, version, ui) {
       ${repositories.affected.length ? `<p class="body-text">${esc(repositories.affected.join("、"))}</p>` : ""}
       ${repositoryRows.length ? table(["仓库", "变化", oldLabel, currentLabel], repositoryRows)
         : '<p class="micro">暂无可对照的仓库基线或依赖变化。</p>'}</details>
+    ${scenarioTrace(impact, ui)}
     <details class="details"><summary>远程 PR 与 CI</summary>
       ${previous == null ? "" : impactDelivery(previous, delivery.previous, ui)}${impactDelivery(version, delivery.current, ui)}</details>
     ${gaps.length ? `<details class="details" open><summary>证据缺口 · ${gaps.length} 项</summary>
       <ul>${gaps.map(gap => `<li class="body-text">${esc(gap)}</li>`).join("")}</ul></details>` : ""}</section>`;
+}
+
+export function filterDesign(panel) {
+  const words = panel.querySelector("#clause-search").value.trim().toLowerCase().split(/\s+/);
+  const pending = panel.querySelector("#clause-pending").checked;
+  const shown = [];
+  for (const row of panel.querySelectorAll("[data-design-row]")) {
+    row.hidden = (pending && !["pending","clarify"].includes(row.dataset.decision)) ||
+      !words.every(word => row.dataset.designRow.toLowerCase().includes(word));
+    if (!row.hidden) shown.push(row);
+  }
+  panel.querySelector("[data-clause-count]").textContent = `显示 ${shown.length} 项`;
+  panel.querySelector("[data-no-clauses]").hidden = shown.length > 0;
+  return shown;
 }
 
 export function requirementDesignPanel(view, editedItem, message, ui) {
@@ -294,23 +313,37 @@ export function requirementDesignPanel(view, editedItem, message, ui) {
     !items.some(item => item.decision === "clarify" || (item.kind === "clarification" && item.decision === "pending"));
   const stale = plan?.status === "draft" && plan.based_on !== revision;
   const canApprove = view.can_approve && plan?.status === "draft" && !stale && unresolved === 0;
+  const edges = view.catalog?.dependencies ?? [];
   const editor = view.editable && plan?.status !== "approved" ? `
     <form class="form rail-item" data-form="action" data-verb="save_requirement_design" data-payload="${esc(JSON.stringify(payload))}">
+      ${edges.length ? `<div class="sc-hint">按已核实的接口和事件建议 ${esc(edges.join("、"))}
+        <button type="button" class="btn small" data-suggest-dependencies="${esc(JSON.stringify(edges))}">填入依赖建议</button></div>` : ""}
       <label>仓库依赖<textarea class="compact" name="dependencies" maxlength="4000" placeholder="每行填 下游仓库:上游仓库">${esc(requirementDesignDependencies(plan?.tasks))}</textarea></label>
       <label>兼容性说明<textarea class="compact" name="compatibility" maxlength="1000" required>${esc(plan?.compatibility)}</textarea></label>
       <label>发布说明<textarea class="compact" name="release" maxlength="1000" required>${esc(plan?.release)}</textarea></label>
       ${canDraft ? "" : '<p class="micro">先处理待澄清条款，并至少为一项已采纳的需求选择仓库。</p>'}
       <div class="actions"><button class="btn primary small" type="submit"${canDraft ? "" : " disabled"}>保存设计草稿</button></div>
     </form>` : "";
-  return `<p>${esc(requirement)} · v${esc(version)} · 核对版本 ${esc(revision)}</p>
+  return `<nav class="sc-jumps" aria-label="核对与设计定位">
+      ${impact ? '<button type="button" data-design-jump="requirement-impact-title">版本影响</button>' : ""}
+      <button type="button" data-design-jump="clause-search">需求条目 · ${items.length}</button>
+      <button type="button" data-design-jump="design-notes-title">技术设计</button>
+    </nav><p>${esc(requirement)} · v${esc(version)} · 核对版本 ${esc(revision)}</p>
     ${message ? `<p role="status">${esc(message)}</p>` : ""}
     <div data-requirement-design-error hidden><p role="alert" class="body-text"></p>
       ${btn("重新加载核对内容", "preview_requirement_design", request, "small")}</div>
+    ${view.catalog ? `<p class="sc-hint">${revision ? "已固定服务核对记录" : "首次保存条目时固定服务核对记录"} · ${esc(view.catalog.sha256.slice(0,12))}。建议仓库可手动调整。</p>` : ""}
     ${requirementImpactPanel(impact, version, ui)}
     <section><h3>需求条目</h3><p class="micro">已采纳 ${adopted} 项 · 待处理 ${unresolved} 项</p>
+      <div class="sc-clause-filter">
+        <input id="clause-search" type="search" aria-label="搜索需求条目" placeholder="搜索原文、场景编号或仓库">
+        <label><input id="clause-pending" type="checkbox"> 仅待处理</label>
+        <small data-clause-count role="status">显示 ${items.length} 项</small>
+      </div>
+      <p data-no-clauses class="empty" hidden>没有匹配条目，请更换关键词或取消筛选。</p>
       ${items.length ? items.map(item => reviewItem(item, view, payload, item.id === focused, ui)).join("")
         : empty("当前版本没有可核对的条目。")}</section>
-    <section><div class="actions"><h3>技术设计</h3>
+    <section><div class="actions"><h3 id="design-notes-title">技术设计</h3>
       ${plan ? badge(plan.status === "approved" ? "已批准" : stale ? "设计草稿已过期" : "待批准设计稿") : ""}</div>
       ${stale && !unresolved ? '<p class="micro">条目核对已更新，请重新保存设计草稿后再批准。</p>' : ""}
       ${plan?.status === "draft" && unresolved ? '<p class="micro">逐条处理待核对和待澄清的条款，保存最新设计后再批准。</p>' : ""}

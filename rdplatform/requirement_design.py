@@ -4,7 +4,7 @@ import json
 from copy import deepcopy
 from hashlib import sha256
 
-from . import access, maintenance, requirement_impact, requirement_review
+from . import access, maintenance, requirement_impact, requirement_review, service_catalog
 from .coordination import repository_order
 from .domain import PlatformError, activity, entity, now, text
 from .git_workspace import GIT_OBJECT_ID
@@ -46,6 +46,7 @@ def _view(state, actor, req, version, project, sheet, *, include_impact=False, d
               "can_approve": editable and actor.role == "owner" and req.get("active") == version["number"]
               and all(row["decision"] in {"adopted", "dismissed"} for row in reviewed["items"]),
               "plan": deepcopy(plan)}
+    service_catalog.annotate(result, service_catalog.context(state, project, sheet))
     if include_impact:
         result["impact"] = requirement_impact.project(state, actor, project, req, version, sheet, reviewed)
     return result
@@ -96,6 +97,8 @@ def _draft(req, version, project, sheet, *, dependencies, compatibility, release
     details = {"requirement": req["id"], "version": version["number"],
                "source_sha256": sha256(version["source"].encode()).hexdigest(),
                "based_on": based_on, "tasks": tasks, "clauses": clauses, "compatibility": compatibility, "release": release}
+    if sheet.get("service_context"):
+        details["catalog_sha256"] = sheet["service_context"]["sha256"]
     return {**details, "sha256": _digest(details), "status": "draft"}
 
 
@@ -112,7 +115,7 @@ def change(db, state, actor, action, payload):
         raise PlatformError("本版本已启动交付，请在新需求版本调整设计", 409)
     sheet = _sheet(state, req["id"], version["number"])
     if sheet is None:
-        sheet = {"revision": 0, "decisions": {}}
+        sheet = {"revision": 0, "decisions": {}, "service_context": service_catalog.context(state, project, None)}
     expected = payload.get("expected_revision")
     if type(expected) is not int or expected != sheet["revision"]:
         raise PlatformError("需求核对记录已变化，请重新打开", 409)
@@ -121,6 +124,8 @@ def change(db, state, actor, action, payload):
         raise PlatformError("此设计已批准，请用新需求版本调整", 409)
 
     if action == REVIEW:
+        if payload.pop("catalog_sha256", None) != sheet.get("service_context", {}).get("sha256"):
+            raise PlatformError("服务证据已更新，请重新核对条款", 409)
         requirement_review.review(req, version, project, sheet, actor, payload)
         label = "需求条款已核对"
     elif action == SAVE:

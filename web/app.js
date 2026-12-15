@@ -9,13 +9,14 @@ import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowle
 import {maintenanceCard, handleMaintenanceDialog, showMaintenanceToken} from "./maintenance.js";
 import {frozenRequirementDesign, githubIssueActions, githubIssueDialog, githubIssueEvidence, githubIssuesBoard,
   projectDeliverySetup, requirementDesignDependencies, requirementDesignMessages,
-  requirementDesignPanel} from "./requirement-design.js";
+  filterDesign, requirementDesignPanel} from "./requirement-design.js";
 import {accessDialog, approvedTestRelease, grantPayload, managedBaselineActions, managedBaselineCard, managedBaselineDialog,
   managedBaselineFollowers, projectAccessCard,
   repositoryWritePermission, runPermission, testApprovalCard, testApprovalRequest, updateRepositoryAccess} from "./access.js";
 import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
 import {navIcon, searchable, filterList, deliverySections} from "./navigation.js";
+import {catalogPanel, mergeDependencies} from "./service-catalog.js";
 
 const views = {
   home: ["交付工作台", "⌂", "按需求版本查看研发任务、模型接力和发布状态。"],
@@ -391,7 +392,10 @@ function projects() {
     const snapshot = project.onboarding?.repos.find((item) => item.name === repo.name);
     const baseline = project.mode === "new" ? repo.baseline : snapshot?.baseline ?? repo.baseline;
     const intake = btn("新建需求", "ui:create", {project: project.id}, "small", index === 0 && canEdit());
-    return [`<span>${esc(project.name)}</span>${intake ? `<div class="actions">${intake}</div>` : ""}`,
+    const catalog = project.reviewed_services != null && index === 0 ?
+      btn(`服务核对 · ${project.reviewed_services}/${project.repos.length}`, "preview_service_catalog",
+        {project:project.id,repo:repo.name},"small sc-open") : "";
+    return [`<span>${esc(project.name)}</span>${intake || catalog ? `<div class="actions">${catalog}${intake}</div>` : ""}`,
       project.mode === "new" ? "从模板创建" : "接入已有业务",
       `${esc(repo.name)}${repo.binding_status ? `<small>${esc(repo.binding_status)}</small>` : ""}`,
       esc(snapshot?.branch || repo.branch), /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(baseline) ? shortVersion(baseline) : esc(baseline),
@@ -403,9 +407,9 @@ function projects() {
     btn(commit ? "同步远程分支" : "首次同步", "sync_git_repository", {repo}, "small"),
   ]);
   const issues = githubIssuesBoard(data, caseUI());
-  return heading("业务项目", "管理仓库基线、模板与历史数据缺口。", link("返回需求中心", "requirements") +
-    btn("从模板创建", "ui:project", {mode: "new"}, "primary", canEdit()) +
-    btn("接入已有业务", "ui:project", {mode: "existing"}, "", canEdit())) +
+  return heading("业务项目", "登记仓库基线，核实存量服务的接口、事件和数据范围。", link("返回需求中心", "requirements") +
+    btn("从模板创建", "ui:project", {mode: "new"}, "primary", isOwner()) +
+    btn("接入已有业务", "ui:project", {mode: "existing"}, "", isOwner())) +
     (remoteRows.length ? card("远程 Git 仓库", table(["仓库", "分支", "当前同步提交", "操作"], remoteRows)) : "") +
     (issues ? `<div id="projects/github-issues" tabindex="-1">${issues}</div>` : "") +
     card("业务基线", rows.length ? table(["项目", "接入方式", "仓库", "分支", "基线", "证据缺口"], rows)
@@ -2218,12 +2222,48 @@ async function action(name, payload, button) {
       projectPreview(result);
       return;
     }
+    if (name === "preview_service_catalog" || name === "review_service_catalog") {
+      const saved = name === "review_service_catalog";
+      if (saved && data.projects[result.project]) {
+        data.projects[result.project].reviewed_services = result.reviewed.length;
+        render();
+      }
+      evidenceDialog("服务核对", catalogPanel(result, saved, caseUI()));
+      document.getElementById("dialog").scrollTop = 0;
+      return;
+    }
     if (name === "preview_requirement_intake") {
       requirementIntakePreview(result);
       return;
     }
     if (Object.hasOwn(requirementDesignMessages, name)) {
-      requirementDesignDialog(result, payload.item, requirementDesignMessages[name]);
+      const next = name === "review_requirement_item" ? result.items.find(row => row.decision === "pending") : null;
+      const editor = document.querySelector('[data-verb="save_requirement_design"]');
+      const draft = editor && name === "review_requirement_item" ? new FormData(editor) : null;
+      const search = draft && document.getElementById("clause-search")?.value;
+      const pending = draft && document.getElementById("clause-pending")?.checked;
+      requirementDesignDialog(result, next?.id ?? payload.item, requirementDesignMessages[name]);
+      const form = document.querySelector('[data-verb="save_requirement_design"]');
+      if (draft && form) {
+        for (const [key,value] of draft) form.elements.namedItem(key).value = value;
+      }
+      if (name === "review_requirement_item") {
+        const panel = document.getElementById("dialog");
+        const input = panel.querySelector("#clause-search");
+        input.value = search || "";
+        panel.querySelector("#clause-pending").checked = !!pending;
+        const shown = filterDesign(panel);
+        const target = shown.find(row => row.dataset.decision === "pending");
+        if (target) target.open = true;
+        const focus = target?.querySelector("summary") ?? (pending || search ? input : form?.elements.dependencies);
+        focus?.focus();
+        focus?.scrollIntoView({block:"center"});
+      } else if (name === "preview_requirement_design") {
+        document.getElementById("dialog").scrollTop = 0;
+      } else {
+        document.querySelector("#dialog [data-action='start_delivery'], #dialog [data-action='approve_requirement_design']")
+          ?.scrollIntoView({block:"center"});
+      }
       return;
     }
     if (name === "preview_precheck_evaluation") {
@@ -2326,6 +2366,15 @@ async function action(name, payload, button) {
       notify(error.message, true);
       return;
     }
+    if (name === "review_service_catalog" && [400,409,422].includes(error.status)) {
+      const feedback = document.querySelector("[data-catalog-error]");
+      if (feedback) {
+        feedback.hidden = false;
+        feedback.querySelector("p").textContent = error.message;
+        feedback.scrollIntoView({block:"center"});
+        return;
+      }
+    }
     const isDesignAction = Object.hasOwn(requirementDesignMessages, name) ||
       (name === "start_delivery" && payload.design_sha256);
     if (isDesignAction && [400, 409, 422].includes(error.status)) {
@@ -2371,10 +2420,44 @@ async function action(name, payload, button) {
 }
 
 app.addEventListener("click", async (event) => {
+  const jump = event.target.closest("[data-design-jump]");
+  if (jump) {
+    const section = document.getElementById(jump.dataset.designJump);
+    if (section.tagName === "H3") section.tabIndex = -1;
+    section.focus({preventScroll:true});
+    section.scrollIntoView({block:"start"});
+    return;
+  }
+  const hint = event.target.closest("[data-owner-hint]");
+  if (hint) {
+    const field = hint.form.elements.owner;
+    field.value = hint.dataset.ownerHint;
+    hint.form.dataset.dirty = "true";
+    field.focus();
+    return;
+  }
+  const suggestion = event.target.closest("[data-suggest-dependencies]");
+  if (suggestion) {
+    const field = suggestion.form.elements.dependencies;
+    field.value = mergeDependencies(field.value, JSON.parse(suggestion.dataset.suggestDependencies));
+    field.focus();
+    return;
+  }
   const target = event.target.closest("[data-action]");
   if (!target) return;
   const name = target.dataset.action;
   const payload = JSON.parse(target.dataset.payload || "{}");
+  if (name === "preview_service_catalog" && target.closest(".sc-tabs") &&
+      document.querySelector('[data-form="service-catalog"][data-dirty]')) {
+    const warning = document.querySelector("[data-catalog-error]");
+    warning.hidden = false;
+    warning.querySelector("p").textContent = "当前服务有未保存的修改，切换前请先保存。";
+    const drop = warning.querySelector("button");
+    drop.textContent = "放弃修改并切换到 " + payload.repo;
+    drop.dataset.payload = JSON.stringify(payload);
+    warning.scrollIntoView({block:"center"});
+    return;
+  }
   if (name === "confirm" && document.getElementById("confirm-type")?.value) {
     payload.work_type = document.getElementById("confirm-type").value;
   }
@@ -2609,6 +2692,11 @@ app.addEventListener("submit", async (event) => {
     return;
   }
   const stored = JSON.parse(form.dataset.payload || "{}");
+  if (form.dataset.form === "service-catalog") {
+    return action("review_service_catalog", {...stored, owner:fields.get("owner"),
+      data_scope:fields.get("data_scope"), environment:fields.get("environment"), selected:fields.getAll("selected")},
+      form.querySelector("button[type=submit]"));
+  }
   if (form.dataset.form === "access") return action(form.dataset.verb, grantPayload(stored, fields), form.querySelector("button[type=submit]"));
   if (form.dataset.form === "requirement-design-item") {
     const decision = fields.get("decision");
@@ -2664,6 +2752,10 @@ app.addEventListener("submit", async (event) => {
 
 app.addEventListener("input", (event) => {
   if (event.target.matches("[data-list-search]")) filterList(event.target);
+  if (event.target.matches("#clause-search,#clause-pending")) filterDesign(event.target.closest("dialog"));
+  if (event.target.form?.dataset.form === "service-catalog" && event.target.name) {
+    event.target.form.dataset.dirty = "true";
+  }
 });
 
 app.addEventListener("change", (event) => {

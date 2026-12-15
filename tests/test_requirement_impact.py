@@ -146,6 +146,45 @@ class RequirementImpactTests(unittest.TestCase):
         current["workflow"]["development"]["remote_pr"]["orders"]["source"] = STOCK
         self.assertFalse(self.preview(impact=True)["impact"]["delivery"]["current"]["prs"])
 
+    def test_scenario_trace_requires_matching_frozen_design_and_authorized_pr_group(self):
+        for version in (1, 2):
+            run = self.start_recorded_run(version)
+            run["requirement_design"] = deepcopy(self.sheets[str(version)]["plan"])
+        def traces():
+            return self.preview(impact=True)["impact"]["scenarios"]
+        rows = traces()
+        self.assertEqual([(r["version"], r["reason"]) for r in rows],
+                         [(1, "changed"), (1, "retest"), (2, "changed"), (2, "retest")])
+        self.assertEqual(rows[0]["targets"][0]["pull"], 11)
+        self.assertEqual(rows[2]["targets"][0]["pull"], 12)
+        self.assertNotIn("stock", [row["repo"] for row in rows[0]["targets"]])
+        run["requirement_design"]["release"] = "a different design"
+        self.assertIsNone(traces()[2]["targets"][0]["pull"])
+        run["requirement_design"] = deepcopy(self.sheets["2"]["plan"])
+        run["remote_delivery"]["repositories"][0]["commit"] = "f" * 40
+        self.assertIsNone(traces()[2]["targets"][0]["pull"])
+        self.state["access"] = {"grants": {PROJECT: {"member": {self.reader.identity:
+                                 {"repos": ["stock", "orders"], "environments": {}}}}}}
+        limited = self.preview(actor=self.reader, impact=True)["impact"]["scenarios"]
+        self.assertTrue(all(t["pull"] is None for row in limited for t in row["targets"]))
+
+    def test_upstream_rule_change_reaches_unchanged_scenarios_through_dependencies_only(self):
+        for version in self.req["revisions"]:
+            version["source"] = "# 规则\n- BR-01: Upstream " + str(version["number"]) + "\n# 验收\n- AC-01: Display"
+            sheet = self.sheets[str(version["number"])]
+            rows = requirement_review.public(self.req, version, self.project, None)["items"]
+            sheet["decisions"] = {row["id"]: {"decision": "adopted", "repos": [repo]}
+                                  for row, repo in zip(rows, ["stock", "orders"])}
+            self.set_plan(version["number"], "a", ["stock"])
+        impact = self.preview(impact=True)["impact"]
+        self.assertEqual(impact["repositories"]["affected"], ["stock"])
+        self.assertEqual(impact["downstream"], ["orders"])
+        self.assertEqual([r["reason"] for r in impact["scenarios"]], ["retest", "retest"])
+        self.assertEqual(impact["scenarios"][1]["targets"][0]["path"], ["stock", "orders"])
+        for sheet in self.sheets.values():
+            sheet["revision"] += 1
+        self.assertFalse(self.preview(impact=True)["impact"]["scenarios"])
+
     def test_current_grants_gate_prs_and_historical_scope(self):
         self.start_recorded_run(1)
         self.start_recorded_run(2)

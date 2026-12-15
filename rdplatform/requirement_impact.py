@@ -1,5 +1,6 @@
 """Read-only comparison of adopted requirement items and archived delivery evidence."""
 
+import json
 import re
 from collections import Counter, defaultdict, deque
 from hashlib import sha256
@@ -197,6 +198,72 @@ def _delivery(state, actor, project_id, req, version):
     return {"run": key, "status": "recorded", "prs": prs}, None if ci_verified else "固定提交组缺少完整的研发或测试 CI 回执。"
 
 
+def _paths(affected, tasks):
+    dependents = defaultdict(list)
+    for name, task in (tasks or {}).items():
+        for upstream in task["requires"]:
+            dependents[upstream].append(name)
+    paths = {name: [name] for name in affected}
+    pending = deque(paths)
+    while pending:
+        upstream = pending.popleft()
+        for repo in sorted(dependents[upstream]):
+            if repo not in paths:
+                paths[repo] = [*paths[upstream], repo]
+                pending.append(repo)
+    return paths
+
+
+def _matching_prs(state, evidence, design, sheet):
+    """PR links require both authenticated group receipts and the exact approved design."""
+    if design != "approved" or not evidence["prs"]:
+        return {}
+    plan = sheet["plan"]
+    run = state["runs"][evidence["run"]]
+    if run.get("requirement_design") != plan:
+        return {}
+    frozen = {k: v for k, v in plan.items() if k not in {"sha256", "approved_at", "approved_by", "status"}}
+    if sha256(json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != plan.get("sha256"):
+        return {}
+    prs = {p["repo"]: p for p in evidence["prs"]}
+    if set(prs) != {r["repo"] for r in plan["tasks"]} or len(prs) != len(plan["tasks"]):
+        return {}
+    return {task["repo"]: prs[task["repo"]] for task in plan["tasks"]
+            if task["baseline"] == prs[task["repo"]]["base"]
+            and task.get("git_source") == prs[task["repo"]]["source"]}
+
+
+def _scenario_trace(state, sides, items, tasks, designs, delivery, clauses, affected):
+    if None in items.values():
+        return [], []
+    reasons = {row["id"]: reason for reason in ("added", "removed") for row in clauses[reason]}
+    reasons.update({row["id"]: "changed" for change in clauses["changed"] for row in change.values()})
+    rows, downstream = [], set()
+    for side, (version, sheet) in sides.items():
+        if not version:
+            continue
+        paths = _paths(affected, tasks[side])
+        downstream.update(paths.keys() - set(affected))
+        prs = _matching_prs(state, delivery[side], designs[side], sheet)
+        plan = (sheet or {}).get("plan") or {}
+        for row in items[side]:
+            if row["kind"] != "scenario" or row["decision"] != "adopted":
+                continue
+            targets = []
+            for name in row["repos"]:
+                if name not in paths:
+                    continue
+                pr = prs.get(name, {})
+                if not any(task["repo"] == name and row["id"] in task["items"] for task in plan.get("tasks", ())):
+                    pr = {}
+                targets.append({"repo": name, "path": paths[name], "pull": pr.get("pull"),
+                                "repository": pr.get("repository"), "commit": pr.get("commit")})
+            if targets:
+                rows.append({"id": row["id"], "version": version["number"], "line": row["start_line"],
+                             "text": row["text"], "reason": reasons.get(row["id"], "retest"), "targets": targets})
+    return rows, sorted(downstream)
+
+
 def project(state, actor, project, req, current, current_sheet, current_review):
     previous = max((row for row in req["revisions"] if row["number"] < current["number"]),
                    key=lambda row: row["number"], default=None)
@@ -232,5 +299,7 @@ def project(state, actor, project, req, current, current_sheet, current_review):
     clauses = (_clause_delta(items["previous"], items["current"]) if None not in items.values()
                else _clause_delta([], []))
     repositories = _repository_delta({} if previous is None else tasks["previous"], tasks["current"], clauses)
+    scenarios, downstream = _scenario_trace(state, sides, items, tasks, designs, delivery, clauses, repositories["affected"])
     return {"previous_version": previous["number"] if previous else None, "current_version": current["number"],
+            "scenarios": scenarios, "downstream": downstream,
             "clauses": clauses, "repositories": repositories, "designs": designs, "delivery": delivery, "gaps": gaps}
