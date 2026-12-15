@@ -107,6 +107,13 @@ def start(run, state, actor, development=None, *, test_deploy=False, template=No
                             repair_skill=repair_skills.snapshot(state, access.project_for_run(state, run)))
     if test_deploy:
         workflow["deploy_to_test"] = True
+    # Recovered projects have no inherited assignments. Never queue work that
+    # could spring to life on a future grant without a new operator request.
+    if state.get("recovery") and state["recovery"]["project"] == access.project_for_run(state, run):
+        pending = {**run, "workflow": workflow}
+        missing = [step["role"] for step in definition if not _eligible(state, pending, step)]
+        if missing:
+            raise PlatformError("恢复项目需先重新授权以下岗位：" + "、".join(missing), 403)
     run["workflow"] = workflow
     _reset_validation(run)
     activity(state, "原生岗位接力已启用", f"{run['id']} · 需求 v{run['version']}", run["key"], actor=actor)

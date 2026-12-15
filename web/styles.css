@@ -210,3 +210,38 @@ p + p{margin-top:6px}
   .space-members .table td:last-child{margin-left:auto}
   .org-sync,.directory-grant{padding:11px}
 }
+
+/* Offline managed-project recovery */
+.recovery-card,.recovery-settings,.recovery-prompt{overflow-wrap:anywhere}
+.recovery-card{margin-bottom:14px}
+.recovery-card header,.recovery-package,.recovery-settings{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+.recovery-card h2{margin-top:3px;font-size:20px}
+.recovery-card dl{margin:0;min-width:0}
+.recovery-card dt{font-size:12px;color:var(--muted)}
+.recovery-card dd{margin:3px 0 0;word-break:break-all}
+.recovery-card .recovery-origin,.recovery-card .recovery-facts,.recovery-repos{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr));margin:14px 0}
+.recovery-card .recovery-origin{background:#f5f8fc;border-radius:8px;padding:12px}
+.recovery-card .recovery-facts{grid-template-columns:repeat(auto-fit,minmax(min(100%,295px),1fr))}
+.recovery-origin dd{font-size:13px;font-weight:650}
+.recovery-card .actions{margin-top:10px}
+.recovery-card details{margin-top:15px;border-top:1px solid var(--edge)}
+.recovery-card summary{padding-top:12px;cursor:pointer;color:var(--blue);font-weight:650}
+.recovery-package{margin-top:12px}
+.recovery-repos,.recovery-checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:12px;margin-bottom:0}
+.recovery-repos article{min-width:0;border:1px solid var(--edge);border-radius:9px;padding:12px}
+.recovery-repos dl div,.recovery-prompt p{margin-top:9px}
+.recovery-settings{border-radius:10px;border:1px solid #d5e1f4;background:#f5f9ff;padding:14px}
+.recovery-settings h2{font-size:15px}
+.recovery-settings p{font-size:13px;color:var(--muted);margin-top:4px}
+@media(max-width:860px){
+  .stacked-table thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  .stacked-table tr{display:block;padding-block:8px;border-bottom:1px solid var(--edge)}
+  .stacked-table tr:last-child{border-bottom:0}
+  .stacked-table td{border:0;padding:4px 0;display:grid;grid-template-columns:75px minmax(0,1fr);overflow-wrap:anywhere}
+  .stacked-table td::before{content:attr(data-label);color:var(--muted);font-size:12px}
+  .stacked-table .actions{margin-top:6px}
+}
+@media(max-width:580px){
+  .recovery-card .recovery-origin{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .recovery-card .btn,.recovery-settings .btn{min-height:38px}
+}

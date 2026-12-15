@@ -7,6 +7,7 @@ import {caseRequirement, requirementImpact} from "./case-requirement.js";
 import {knowledgeEvolutionCard, knowledgeEvolutionDialog, knowledgeEvolutionIndex, knowledgeReferences} from "./knowledge-evolution.js";
 import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowledge.js";
 import {loginCard, maintenanceCard, handleMaintenanceDialog, showMaintenanceToken} from "./maintenance.js";
+import {canExportRecovery, fetchRecoveryPackage, projectRecoveryCard, recoveryProof, recoveryPrompt, recoverySettings} from "./recovery.js";
 import {frozenRequirementDesign, githubIssueActions, githubIssueDialog, githubIssueEvidence, githubIssuesBoard,
   projectDeliverySetup, requirementDesignDependencies, requirementDesignMessages,
   filterDesign, requirementDesignPanel} from "./requirement-design.js";
@@ -160,9 +161,10 @@ const card = (title, body, trailing = "", subtitle = "") =>
   `<section class="card"><div class="card-head"><div><h2>${esc(title)}</h2>${subtitle ? `<p>${esc(subtitle)}</p>` : ""}</div>${trailing}</div>${body}</section>`;
 const empty = (message) => `<p class="empty">${esc(message)}</p>`;
 const pre = (value) => `<pre class="code">${esc(value)}</pre>`;
-const table = (headers, rows) => `<div class="table-wrap"><table class="table">
+const table = (headers, rows, responsive = false) => `<div class="table-wrap"><table class="table${responsive ? " stacked-table" : ""}">
   <thead><tr>${headers.map((value) => `<th scope="col">${esc(value)}</th>`).join("")}</tr></thead>
-  <tbody>${rows.map((cells) => `<tr>${cells.map((cell) => `<td>${cell}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  <tbody>${rows.map((cells) => `<tr>${cells.map((cell, index) => responsive
+    ? `<td data-label="${esc(headers[index])}"><div>${cell}</div></td>` : `<td>${cell}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
 
 function requirement() {
   return data.requirements[pathParts()[1] || selectedRequirement] ?? Object.values(data.requirements)[0];
@@ -390,6 +392,7 @@ function requirements() {
 }
 
 function projects() {
+  const recovery = projectRecoveryCard(data, caseUI());
   const rows = Object.values(data.projects).flatMap((project) => project.repos.map((repo, index) => {
     const snapshot = project.onboarding?.repos.find((item) => item.name === repo.name);
     const baseline = project.mode === "new" ? repo.baseline : snapshot?.baseline ?? repo.baseline;
@@ -397,11 +400,16 @@ function projects() {
     const catalog = project.reviewed_services != null && index === 0 ?
       btn(`服务核对 · ${project.reviewed_services}/${project.repos.length}`, "preview_service_catalog",
         {project:project.id,repo:repo.name},"small sc-open") : "";
-    return [`<span>${esc(project.name)}</span>${intake || catalog ? `<div class="actions">${catalog}${intake}</div>` : ""}`,
+    const download = btn("下载恢复包", "ui:export_recovery", {project:project.id}, "small",
+      index === 0 && canExportRecovery(data, project.id));
+    const controls = catalog + intake + download;
+    const restored = recovery && data.recovery.project === project.id;
+    return [`<span>${esc(project.name)}</span>${controls ? `<div class="actions">${controls}</div>` : ""}`,
       project.mode === "new" ? "从模板创建" : "接入已有业务",
       `${esc(repo.name)}${repo.binding_status ? `<small>${esc(repo.binding_status)}</small>` : ""}`,
       esc(snapshot?.branch || repo.branch), /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(baseline) ? shortVersion(baseline) : esc(baseline),
-      esc(snapshot?.gaps.join("、") || (project.id === "P-01" ? "历史需求和部署回执待归档" : "历史证据待登记"))];
+      esc(snapshot?.gaps.join("、") || (restored ? "旧任务未迁入" :
+        project.id === "P-01" ? "历史需求和部署回执待归档" : "历史证据待登记"))];
   }));
   const remotes = data.remote_git_repositories ?? [];
   const remoteRows = remotes.map(({repo, branch, commit}) => [
@@ -411,10 +419,10 @@ function projects() {
   const issues = githubIssuesBoard(data, caseUI());
   return heading("业务项目", "登记仓库基线，核实存量服务的接口、事件和数据范围。", link("返回需求中心", "requirements") +
     btn("从模板创建", "ui:project", {mode: "new"}, "primary", isOwner()) +
-    btn("接入已有业务", "ui:project", {mode: "existing"}, "", isOwner())) +
+    btn("接入已有业务", "ui:project", {mode: "existing"}, "", isOwner())) + recovery +
     (remoteRows.length ? card("远程 Git 仓库", table(["仓库", "分支", "当前同步提交", "操作"], remoteRows)) : "") +
     (issues ? `<div id="projects/github-issues" tabindex="-1">${issues}</div>` : "") +
-    card("业务基线", rows.length ? table(["项目", "接入方式", "仓库", "分支", "基线", "证据缺口"], rows)
+    card("业务基线", rows.length ? table(["项目", "接入方式", "仓库", "分支", "基线", "证据缺口"], rows, true)
       : empty("当前工作空间还没有业务项目。"));
 }
 
@@ -1943,6 +1951,7 @@ function settings() {
   const project = data.projects[policyProject] ?? projects[0];
   const activePolicy = project ? data.skill_policies?.[project.id] ?? data.auto_promote : data.auto_promote;
   return heading("平台设置", entry("settings")[2]) + `<div class="stack">
+  ${recoverySettings(data, caseUI())}
   ${projectAccessCard(data, accessSelection, caseUI())}<div class="grid-two"><div class="stack">
     ${maintenanceCard(data, caseUI())}
     ${modelSettingsCard()}
@@ -2457,6 +2466,34 @@ async function action(name, payload, button) {
   }
 }
 
+async function downloadRecovery(id, button) {
+  if (busy || !canExportRecovery(data, id)) return;
+  const panel = button.closest("dialog");
+  busy = button.disabled = true;
+  button.textContent = "正在打包并校验…";
+  try {
+    const {blob, sha256} = await fetchRecoveryPackage(id);
+    if (!button.isConnected || !panel?.open) return;
+    const anchor = document.createElement("a");
+    anchor.download = `recovery-${id}-${sha256.slice(0,12)}.zip`;
+    anchor.href = URL.createObjectURL(blob);
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(anchor.href), 60000);
+    evidenceDialog("恢复包校验通过", `<p class="body-text">已请求下载 ${esc(anchor.download)}。请将以下摘要和恢复包分开保管。</p>
+      <div><h3>恢复包 SHA-256</h3><code class="mono">${sha256}</code></div>
+      <div class="actions">${btn("复制摘要","ui:copy_digest",{sha256},"primary")}</div>`);
+  } catch (error) {
+    if (error.status === 401) return showLogin({expired:true});
+    if (!button.isConnected || !panel?.open) return;
+    panel.close();
+    notify(error.message, true);
+    if ([403,404,409].includes(error.status)) await boot();
+  } finally {
+    busy = button.disabled = false;
+    button.textContent = "校验并下载";
+  }
+}
+
 app.addEventListener("click", async (event) => {
   const jump = event.target.closest("[data-design-jump]");
   if (jump) {
@@ -2501,6 +2538,22 @@ app.addEventListener("click", async (event) => {
   }
   if (!name.startsWith("ui:")) return action(name, payload, target);
   const requestedAction = name.slice(3);
+  if (name === "ui:export_recovery" && canExportRecovery(data, payload.project)) {
+    return evidenceDialog("下载项目恢复包", recoveryPrompt(data.projects[payload.project], caseUI()));
+  }
+  if (name === "ui:download_recovery") return downloadRecovery(payload.project, target);
+  if (name === "ui:copy_recovery" || name === "ui:copy_digest") {
+    const text = name === "ui:copy_digest" ? payload.sha256 : recoveryProof(data);
+    if (!text || !isOwner()) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      notify("已复制校验信息");
+    } catch {
+      evidenceDialog("请手动复制校验信息", `<textarea class="mono" aria-label="校验信息" readonly>${esc(text)}</textarea>`);
+      document.querySelector("#dialog textarea").select();
+    }
+    return;
+  }
   if (name === "ui:logout") {
     if (busy) return;
     busy = target.disabled = true;

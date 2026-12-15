@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 from . import conversation_events, conversation_outbox, dispatch_clients, dispatch_maintenance, improvement_events
-from . import enterprise_directory, enterprise_identity, knowledge, maintenance, supervisor_lock, workflow
+from . import enterprise_directory, enterprise_identity, knowledge, maintenance, project_recovery, supervisor_lock, workflow
 from .domain import Actor, PlatformError
 from .git_workspace import segment
 from .platform import Platform
@@ -37,6 +37,7 @@ STATIC = {
     "/improvement-events.js": ("improvement-events.js", "text/javascript; charset=utf-8"),
     "/template-improvements.js": ("template-improvements.js", "text/javascript; charset=utf-8"),
     "/maintenance.js": ("maintenance.js", "text/javascript; charset=utf-8"),
+    "/recovery.js": ("recovery.js", "text/javascript; charset=utf-8"),
     "/access.js": ("access.js", "text/javascript; charset=utf-8"),
     "/workbench.js": ("workbench.js", "text/javascript; charset=utf-8"),
     "/delivery-metrics.js": ("delivery-metrics.js", "text/javascript; charset=utf-8"),
@@ -55,6 +56,21 @@ def _digest(token):
 
 def build_server(platform, port, actors, demo_token=None):
     enterprise = enterprise_identity.Enterprise.configured()
+    # A recovered workspace has no inherited identities. Require an explicit
+    # login source before reconciliation, without the local demo fallback.
+    with platform.store.transaction(write=False) as db:
+        for workspace in platform.store.workspaces(db):
+            if platform.store.load(db, workspace).get("recovery"):
+                has_owner = any(a.workspace == workspace and a.role == "owner" and token != demo_token
+                                for token, a in actors.items())
+                directory = enterprise.directory if enterprise else None
+                managed_owner = (directory and directory.workspace == workspace and directory.owners
+                                 and any(rule["role"] == "owner" for rule in directory.groups.values()))
+                if not has_owner and not managed_owner:
+                    raise ValueError("恢复空间须重新配置管理员或企业身份源")
+                if demo_token:
+                    actors = {k: v for k, v in actors.items() if k != demo_token}
+                    demo_token = None
     managed = enterprise_directory.reconcile(platform.store, enterprise.directory if enterprise else None)
     if managed and demo_token:
         # Removing the enterprise configuration must not re-enable automatic demo access.
@@ -172,7 +188,7 @@ def build_server(platform, port, actors, demo_token=None):
                 self._set_cookie(self._cookie_name(), token, 8 * 60 * 60)
             self.end_headers()
 
-        def _send(self, status, content, mime, token=None, *, attachment=False):
+        def _send(self, status, content, mime, token=None, *, attachment=False, recovery_digest=None):
             self.send_response(status)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(content)))
@@ -181,7 +197,10 @@ def build_server(platform, port, actors, demo_token=None):
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Security-Policy",
                              "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-            if attachment:
+            if recovery_digest:
+                self.send_header("Content-Disposition", 'attachment; filename="project-recovery.zip"')
+                self.send_header("X-Recovery-SHA256", recovery_digest)
+            elif attachment:
                 self.send_header("Content-Disposition", 'attachment; filename="business-knowledge.html"')
             if token is not None:
                 self._set_cookie(self._cookie_name(), token, 8 * 60 * 60 if token else 0)
@@ -295,6 +314,11 @@ def build_server(platform, port, actors, demo_token=None):
                         raise PlatformError("会话令牌无效", 401)
                     self._clear_session()
                     self._json(200, {"status": "ok"}, issue(actor))
+                elif path == "/api/recovery/package":
+                    actor = self._session()
+                    content, digest = project_recovery.download(
+                        platform, actor, self._read_json(), current_actor=self._session)
+                    self._send(200, content, "application/zip", recovery_digest=digest)
                 elif path == "/api/actions":
                     actor = self._session()
                     body = self._read_json()

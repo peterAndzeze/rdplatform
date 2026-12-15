@@ -248,6 +248,8 @@ class Platform:
                      "model_approval_eligible": maintenance.independently_configured(db, actor.workspace, actor.identity)},
                      "maintenance": membership, "access": access.public(state, actor), "projects": projects,
                      "requirements": requirements, "runs": {}, "auto_promote": state["auto_promote"] if owner else False}
+        if owner and "recovery" in state:
+            workspace["recovery"] = state["recovery"]
         paused_clients = dispatch_maintenance.paused_clients(db) if self.dispatch.clients else ()
         workspace["native_dispatch"] = self.dispatch.capacity(paused=paused_clients)
         template_views = {key: access.template_view(projects, template_improvements.scoped_view(
