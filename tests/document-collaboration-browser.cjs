@@ -6,7 +6,8 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const fs = require("node:fs");
 const qa = process.env.RD_QA_DIR;
-const withOrderBoard = process.argv.includes("--order-board");
+const catalog = process.argv.includes("--catalog") ? require("./domain-catalog-browser.cjs") : null;
+const withOrderBoard = !!catalog || process.argv.includes("--order-board");
 const withDiagram = withOrderBoard || process.argv.includes("--drawing");
 const expiredNode=withOrderBoard?"n18":"n7";
 const expiredLabel=withOrderBoard?"AC-03 过期解绑不返券":"过期只关闭绑定";
@@ -51,7 +52,7 @@ const call=async(page,action,trigger,expected=200)=>{
 };
 async function shot(page,name) {
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth+1));
-  if(qa) await page.screenshot({path:path.join(qa,(withOrderBoard?"order-":withDiagram?"board-":"collab-")+name+".png"),animations:"disabled"});
+  if(qa) await page.screenshot({path:path.join(qa,(catalog?"domain-":withOrderBoard?"order-":withDiagram?"board-":"collab-")+name+".png"),animations:"disabled"});
 }
 async function checkOrderBoard(page,board) {
   const {orderBoard}=await import("../web/order-board.js");
@@ -73,7 +74,7 @@ async function captureOrderBoard(page) {
   await shot(page,"complete");
   const [download]=await Promise.all([page.waitForEvent("download"),page.locator("[data-draw=download]").click()]);
   const svg=fs.readFileSync(await download.path(),"utf8");
-  if(qa) fs.writeFileSync(path.join(qa,"order-complete.svg"),svg);
+  if(qa) fs.writeFileSync(path.join(qa,catalog?"domain-complete.svg":"order-complete.svg"),svg);
   return svg;
 }
 (async()=>{
@@ -111,6 +112,10 @@ async function captureOrderBoard(page) {
   const initial=await call(A,"save_document",()=>doc(A,"save").click());
   await version(A,1);
   assert.deepEqual(initial.source,{requirement:"REQ-042",version:1});
+  if (catalog) {
+    phase="业务域与文档归类";
+    proof.catalog=await catalog.register(A,initial,{call,shot,doc,version});
+  }
   await B.goto(origin+"/#documents/"+initial.id);
   await version(B,1);
   await A.locator(".dc-online").filter({hasText:"2 人在线"}).waitFor();
@@ -243,6 +248,10 @@ async function captureOrderBoard(page) {
     assert.equal(proof.tasks.find(row=>row.task==="T-03").repo,"promotion-service");
   }
   proof.backlink=true;
+  if (catalog) {
+    phase="需求快照、目录检索与版本差异";
+    await catalog.verify(A,updated,proof.catalog,{call,shot,doc,version,world,expiredLabel,peer:B});
+  }
   assert.deepEqual(proof.errors,[]);
   assert.deepEqual(proof.unexpectedOrigins,[]);
   proof.passed=true;

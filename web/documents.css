@@ -335,3 +335,68 @@
   #documents .docs-grid{display:block}
 }
 #documents .docs.doc-focus .docs-library,.shell:has(.doc-focus) .sidebar{display:none}
+
+/* The business directory is independent from the project access filter. */
+.doc-domain{display:flex;align-items:center;gap:8px;padding:9px 10px;font-size:13px;font-weight:550;color:#2b4f91;border:1px solid #d9e4f8;border-radius:7px;background:#f0f5ff}
+.doc-domain:hover{background:#e3edff}
+.doc-domain svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6}
+.doc-domain span{margin-left:auto}
+.doc-filing{display:grid;gap:5px;color:#586782;font-size:12px;margin:-8px 0 16px;overflow-wrap:anywhere}
+.doc-filing div{display:flex;gap:6px 12px;flex-wrap:wrap;align-items:center}
+.doc-filing button{padding:3px 7px;min-height:24px;color:#2553b5;font-size:12px}
+.doc-filing-log summary{cursor:pointer;color:#4b6389;font-size:13px}
+.doc-filing-log p,.origin-filing{color:#4b6389;font-size:13px;line-height:1.7;overflow-wrap:anywhere}
+.doc-filing-log small,.origin-filing small{color:#6b768e;margin-left:8px}
+.doc-comparison{display:flex;align-items:end;gap:10px;flex-wrap:wrap;min-width:0}
+.doc-comparison label{flex:1 1 140px;min-width:0}
+.doc-comparison select{max-width:100%;min-width:0;width:100%}
+.doc-diff-result,.docs-dialog .inner>div{min-width:0}
+.docs-dialog .docs-preview[hidden]{display:none}
+@media(max-width:540px){.doc-comparison label{flex-basis:100%}.doc-filing{margin-top:0}}
+
+/* Switch between browsing a notebook and reading one continuous document. */
+#documents .docs-library{background:white;gap:12px;border-color:#edf0f4}
+#documents .doc-nav-tabs{display:flex;align-items:center;gap:8px;min-height:36px;border-bottom:1px solid #edf0f4}
+#documents .doc-nav-tabs button{
+  padding:7px 10px;font-size:14px;line-height:20px;border:0;border-bottom:2px solid transparent;
+  background:transparent;color:#6d798e;border-radius:5px 5px 0 0;
+}
+#documents .doc-nav-tabs button[aria-pressed=true]{color:#215ed8;border-bottom-color:currentColor;font-weight:600}
+#documents .doc-nav-tabs [data-doc=outline-close]{margin-left:auto;display:flex;align-items:center;padding-inline:7px}
+#documents .doc-nav-tabs button:enabled:hover,#documents .doc-nav-bottom button:hover{background:#f3f6fb;color:#215ed8}
+#documents .doc-nav-bottom{margin-top:auto;border-top:1px solid #edf0f4;display:grid;padding-top:8px;gap:2px}
+#documents .doc-nav-bottom button{color:#495a76;background:transparent;border:none;min-height:36px}
+#documents .doc-nav-bottom button span{color:#6c80a7;font-size:17px;line-height:1}
+#documents .doc-pages-side{display:flex;flex-direction:column;min-height:0;gap:8px}
+#documents :is(.doc-outline,.doc-pages-side)[hidden]{display:none}
+#documents .docs-list{max-height:none;align-content:start}
+.doc-tree-row{display:grid;grid-template-columns:17px minmax(0,1fr);align-items:center;min-width:0}
+.doc-tree-row.depth-1{padding-left:12px}
+.doc-tree-row.depth-2{padding-left:24px}
+.doc-tree-row.depth-3{padding-left:36px}
+.doc-tree-row.depth-4{padding-left:48px}
+.doc-tree-row.depth-5{padding-left:60px}
+.doc-tree-row.depth-6{padding-left:72px}
+.doc-tree-row :is(.docs-item strong,.docs-muted){min-width:0}
+.doc-tree-row [data-fold-page]{
+  display:grid;place-content:center;min-height:24px;min-width:18px;font-size:20px;
+  padding:0;border:none;color:#60718e;background:none;line-height:1;border-radius:5px;
+}
+.doc-tree-row [aria-expanded=true]{transform:rotate(90deg)}
+.doc-tree-row [data-fold-page]:hover{color:#215ed8;background:#eaf1ff}
+.doc-filing .doc-parent{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%;border:none;border-radius:5px;background:#f1f6ff}
+.doc-filing div:empty,.doc-filing:not(:has(div:not(:empty))){display:none}
+#documents .docs-meta{gap:6px 12px;margin-bottom:14px}
+@media(max-width:990px){
+  #documents .docs.is-toggled .docs-library{max-height:74dvh;gap:9px}
+  #documents .doc-nav-bottom{grid-template-columns:1fr 1fr;gap:0}
+  #documents .doc-nav-bottom button{padding:5px 3px;gap:5px}
+  #documents .doc-nav-bottom button span{display:none}
+  #documents .doc-pages-side{min-height:190px}
+}
+
+.doc-byline{display:inline-flex;gap:6px;align-items:center;color:#50617a;overflow-wrap:anywhere}
+.doc-byline span{display:grid;place-items:center;flex:none;width:21px;height:21px;border-radius:50%;color:white;background:#387bdf;font-size:11px}
+.doc-linked-block{animation:document-link-mark 3.5s ease-out}
+@keyframes document-link-mark{0%,48%{background:#fff2bd}100%{background:transparent}}
+@media(prefers-reduced-motion:reduce){.doc-linked-block{animation:none;border-left:2px solid #387bdf}}

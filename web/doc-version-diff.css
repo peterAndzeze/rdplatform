@@ -1,0 +1,46 @@
+.docs-dialog:has(.dv-diff) { width:min(940px,calc(100% - 24px)) }
+.docs-dialog:has(.dv-diff) .inner { grid-template-columns:minmax(0,1fr) }
+.dv-diff {
+  display:grid;grid-template-columns:minmax(0,1fr);gap:12px;
+  color:var(--ink);font-size:14px;line-height:1.65;overflow-wrap:anywhere;
+}
+.dv-diff .dv-head { display:flex;flex-wrap:wrap;gap:6px;align-items:center }
+.dv-head b { margin-right:5px }
+.dv-head span {
+  padding:1px 7px;border-radius:5px;background:var(--blue-pale);color:#2450b5;
+  font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;
+}
+.dv-head .dv-added { background:#ddf5eb;color:#0a6949 }
+.dv-head .dv-removed { background:#ffe5e0;color:#9c3528 }
+.dv-head .dv-moved { background:#f3ecff;color:#7036a1 }
+.dv-diff > article {
+  border:1px solid var(--edge);border-radius:10px;min-width:0;padding:12px;
+  display:grid;grid-template-columns:minmax(0,1fr);gap:9px;
+}
+.dv-pair { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px }
+.dv-pair > div { padding:9px 11px;border-radius:7px;background:#fff4f2;white-space:pre-wrap;min-width:0 }
+.dv-pair > div + div { background:#ecf9f3 }
+.dv-pair mark { background:#ffd4cb;color:#882516;border-radius:3px }
+.dv-pair > div + div mark { background:#bef0d8;color:#074c33 }
+.dv-pair small,.dv-none { font-size:12px;color:#4e607a;display:block }
+.dv-pair svg {
+  display:block;width:100%;height:auto;max-height:240px;background:white;
+  margin-top:6px;border-radius:4px;border:1px solid var(--edge);
+}
+.dv-pair svg:has([data-dv-change]) g:is([data-node],[data-edge]):not([data-dv-change]) { opacity:.62 }
+.dv-pair [data-node][data-dv-change] { outline:3px solid #ba452f;outline-offset:2px }
+.dv-pair > div + div [data-node][data-dv-change] { outline-color:#00845d }
+.dv-pair [data-edge][data-dv-change] path:first-of-type { stroke:#ba452f;stroke-width:5 }
+.dv-pair > div + div [data-edge][data-dv-change] path:first-of-type { stroke:#00845d }
+.dv-details summary { color:var(--blue);cursor:pointer;font-size:13px }
+.dv-details ul { margin:0;padding:0;list-style:none }
+.dv-details li { font-size:13px;margin-top:9px }
+.dv-details .dv-pair { margin-top:4px }
+.dv-details .dv-pair > div { padding:5px 10px }
+@media(max-width:640px) {
+  .docs-dialog:has(.dv-diff) .inner { padding:12px }
+  .dv-diff > article { padding:9px }
+  .dv-pair { grid-template-columns:minmax(0,1fr);gap:4px }
+  .dv-details .dv-pair > div::before { content:"原 · ";font-weight:650;color:#9c3528 }
+  .dv-details .dv-pair > div + div::before { content:"新 · ";color:#12674f }
+}

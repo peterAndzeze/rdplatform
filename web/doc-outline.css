@@ -1,0 +1,41 @@
+#documents .doc-outline.do-tree {
+  flex:1 1 auto; min-height:0; border:0; padding:4px 2px 18px;
+  background:white; color:#354258; overscroll-behavior:contain;
+}
+#documents .do-tree :is(ul,li){list-style:none;margin:0;padding:0}
+#documents .do-tree .do-row{
+  display:flex;align-items:flex-start;min-width:0;border-radius:7px;
+  padding-left:22px;margin:2px 0;
+}
+#documents .do-tree .do-row[data-depth="2"]{padding-left:36px}
+#documents .do-tree .do-row[data-depth="3"]{padding-left:50px}
+#documents .do-tree .do-row[data-depth="4"]{padding-left:64px}
+#documents .do-tree .do-row:hover {background:#f4f6f9}
+#documents .do-tree .do-row:has([aria-current="location"]) {color:#205cd5;background:#edf4ff}
+#documents .do-tree .do-row button{
+  display:flex;align-items:flex-start;gap:5px;background:none;border:0;
+  min-width:0;color:inherit;font:inherit;font-size:14px;font-weight:450;line-height:21px;
+  text-align:left;white-space:normal;overflow-wrap:anywhere;padding:6px 6px 6px 2px;
+  cursor:pointer;border-radius:5px;
+}
+#documents .do-tree .do-row button:focus-visible {outline:2px solid #4885fa;outline-offset:-2px}
+#documents .do-tree .do-row [data-outline-fold]{
+  margin-left:-22px;flex:0 0 22px;width:22px;height:33px;
+  color:#7b879d;padding:0;align-items:center;justify-content:center;
+}
+#documents .do-tree .do-row [data-outline-fold]:hover{background:#e6edf9;color:#285ec6}
+#documents .do-tree [aria-expanded="true"] svg {transform:rotate(90deg)}
+#documents .do-tree [data-outline-index] svg {flex:none;color:#268277;margin-top:3px}
+#documents .do-tree [data-outline-index] span{
+  display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;
+}
+#documents .do-tree [data-outline-index]:focus-visible span{display:block}
+#documents .do-tree .do-row [aria-current="location"]{font-weight:600}
+#documents .do-tree .do-row [data-outline-index="-1"]{
+  font-size:15px;line-height:23px;font-weight:600;margin-left:-15px;width:calc(100% + 15px);
+}
+#documents .do-tree > ul > li > .do-row{margin-bottom:9px}
+@media (pointer:coarse){
+  #documents .do-tree .do-row button{padding-block:10px}
+  #documents .do-tree .do-row [data-outline-fold]{height:41px}
+}

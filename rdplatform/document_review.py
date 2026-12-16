@@ -4,7 +4,7 @@ from hashlib import sha256
 import json
 from uuid import uuid4
 
-from . import access, document_blocks, documents, maintenance
+from . import access, document_blocks, document_catalog, documents, maintenance
 from .domain import CASE_V2, PlatformError, activity, now, seed, text
 
 ANALYZE = "analyze_document"
@@ -253,6 +253,8 @@ def _transfer(platform, db, state, actor, doc):
                      "approved_by": review["approved_by"], "approved_at": review["approved_at"],
                      "transferred_by": actor.name, "transferred_at": now(), "model": analysis["model_name"],
                      "tasks": located(analysis["tasks"]), "scenarios": located(analysis["scenarios"])}
+    if doc.get("catalog"):
+        links[target]["filing_revision"] = doc["catalog"]["revision"]
     activity(state, "文档评审已转入需求草稿", f"{req['id']} · v{version['number']}", req["id"], actor=actor)
     platform.store.save(db, actor.workspace, state)
 
@@ -312,6 +314,8 @@ def attachments(db, state, actor):
         if not accessible(state, actor, req):
             continue
         row = dict(link)
+        if link.get("filing_revision"):
+            row["catalog"] = document_catalog.filing(state, actor, link["document"], revision=link["filing_revision"])
         if req["revisions"][link["number"] - 1]["status"] == "draft":
             try:
                 guard_confirmation(db, state, actor, {"requirement": req["id"], "version": link["number"],

@@ -3,12 +3,12 @@ import json
 import re
 from uuid import uuid4
 
-from . import access, document_blocks, document_collaboration as collaboration, document_images, maintenance
+from . import access, document_catalog, document_blocks, document_collaboration as collaboration, document_images, maintenance
 from .domain import PlatformError, now, seed
 
 GET = "get_document"
 SAVE = "save_document"
-ACTIONS = {GET, SAVE, document_images.GET, document_images.UPLOAD} | collaboration.ACTIONS
+ACTIONS = {GET, SAVE, document_images.GET, document_images.UPLOAD} | collaboration.ACTIONS | document_catalog.ACTIONS
 
 
 def initialize(store):
@@ -46,7 +46,9 @@ def workspace_view(db, state, actor):
                 if access.allowed(state, actor, key, repos=access.project_repositories(item))}
     rows = db.execute(SUMMARY + " AND v.version=d.latest ORDER BY v.updated_at DESC,v.rowid DESC",
                       (actor.workspace,))
-    return {"documents": [_summary(row, actor) for row in rows if row[1] in projects],
+    return {"documents": [{**_summary(row, actor), "catalog": document_catalog.filing(state, actor, row[0]),
+                           "parent": state.get("document_parents", {}).get(row[0])}
+                          for row in rows if row[1] in projects],
             "document_projects": sorted(projects) if actor.role in {"owner", "editor"} else []}
 
 
@@ -87,6 +89,9 @@ def _read(db, state, actor, identifier, version=None):
     item.update(blocks=json.loads(blocks), author_id=author, latest=latest, history=[
         {"version": v, "title": title, "updated_by": name, "updated_at": stamp} for v, title, name, stamp in history])
     item["block_ids"] = collaboration.block_ids(db, args, len(item["blocks"]))
+    item["parent"] = state.get("document_parents", {}).get(identifier)
+    item["catalog_history"] = document_catalog.history(state, actor, identifier, number)
+    item["catalog"] = next(iter(item["catalog_history"]), None)
     item.update(collaboration.discussion(db, key, item))
     item["review"] = document_review.view(db, state, actor, item)
     return item
@@ -101,7 +106,7 @@ def _content(payload):
     return title.strip(), blocks
 
 
-def _save(db, state, actor, payload):
+def _save(db_store, db, state, actor, payload):
     project, current, source = payload.get("project"), payload.get("expected_version"), payload.get("source")
     _require(state, actor, project)
     if type(current) is not int or current < 0:
@@ -124,6 +129,8 @@ def _save(db, state, actor, payload):
         db.execute("INSERT INTO project_documents VALUES(?,?,?,?,1)",
                    (actor.workspace, identifier, project, json.dumps(source)))
     else:
+        if "catalog" in payload or "parent" in payload:
+            raise PlatformError("已有文档请使用单独的归类操作", 400)
         previous = _read(db, state, actor, identifier)
         if previous["project"] != project or previous["source"] != source:
             raise PlatformError("不可更改文档所属项目和原始需求版本", 409)
@@ -145,6 +152,11 @@ def _save(db, state, actor, payload):
                 actor.identity, actor.name, now()))
     db.execute("INSERT INTO document_block_ids VALUES(?,?,?,?)",
                (actor.workspace, identifier, current + 1, json.dumps(ids)))
+    if not current:
+        document_catalog.initial_filing(db, state, actor, identifier, payload)
+        if "parent" in payload or identifier in state.get("document_catalog", {}).get("filings", {}):
+            # The directory ledger lives in the workspace. Content remains in document_versions.
+            db_store.save(db, actor.workspace, state)
     item = _read(db, state, actor, identifier)
     if merged:
         item["merged"] = True
@@ -220,6 +232,8 @@ def _export(store, actor, payload):
 def apply(store, actor, action, payload):
     if action not in ACTIONS:
         raise PlatformError("未知文档操作", 400)
+    if action in document_catalog.ACTIONS:
+        return document_catalog.apply(store, actor, action, payload)
     with store.transaction(write=action not in {GET, document_images.GET}) as db:
         state = store.load(db, actor.workspace) or seed(actor.workspace)
         if action in {document_images.GET, document_images.UPLOAD}:
@@ -236,7 +250,7 @@ def apply(store, actor, action, payload):
             return collaboration.sync(db, state, actor, head, payload, _read)
         actor = maintenance.check_actor(db, actor)
         if action == SAVE:
-            return _save(db, state, actor, payload)
+            return _save(store, db, state, actor, payload)
         item = _read(db, state, actor, payload.get("document"))
         collaboration.comment(db, actor, item, action, payload)
         return _read(db, state, actor, item["id"])

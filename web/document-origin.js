@@ -5,6 +5,8 @@ export function documentOrigin(data, requirement, version, run, {esc, time}, rep
   if (!origin) return "";
   const path = "#documents/" + encodeURIComponent(origin.document);
   const sample = data.requirements[requirement].sample;
+  const catalog = origin.catalog;
+  const filed = catalog ? [catalog.domain_name,catalog.system_name,catalog.type_name].map(esc).join(" / ") : "";
   const actual = new Map((run?.tasks ?? []).map(task => [task.repo, task]));
   const proposals = origin.tasks.filter(row => !repo || row.repo === repo);
   const needsReview = origin.requires_review;
@@ -33,6 +35,9 @@ export function documentOrigin(data, requirement, version, run, {esc, time}, rep
         <span>${info}</span></div>
       <a class="btn small" href="${target}">${needsReview ? "回到最新文档" : "查看评审原文"} ↗</a>
     </div>
+    ${filed ? `<p class="origin-filing" data-origin-catalog>转入时归类 · ${filed}
+      ${catalog.related_names?.length ? ` · 关联 ${catalog.related_names.map(esc).join("、")}` : ""}
+      <small>归类记录 #${esc(catalog.revision)}</small></p>` : ""}
     ${items ? `<details data-release-evidence="document-${esc(key)}"${compact && !repo ? "" : " open"}>
       <summary>本机 Qwen 建议 · ${proposals.length} 个仓库 · ${origin.scenarios.length} 个文档场景</summary>
       ${!compact ? `<p>${advice}</p>` : ""}<ul>${items}</ul></details>` : ""}

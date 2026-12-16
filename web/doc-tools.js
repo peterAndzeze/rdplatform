@@ -50,7 +50,7 @@ export const starter = () => `<div class="doc-starter" aria-label="快捷插入"
 export function paragraphMenu(canComment) {
   return `<div class="doc-choice-group">${[
     ["add","下方新建段落"],["duplicate","复制此块"],["up","上移"],["down","下移"],
-    ...(canComment ? [["comment","评论此块"]] : []),["remove","删除此块"],
+    ...(canComment ? [["link","复制此块链接"],["comment","评论此块"]] : []),["remove","删除此块"],
   ].map(([key,title])=>`<button type="button" data-block-op="${key}">${title}</button>`).join("")}</div>`;
 }
 
