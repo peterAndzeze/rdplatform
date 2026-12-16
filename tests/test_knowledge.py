@@ -8,12 +8,13 @@ from rdplatform.domain import Actor, PlatformError, REPOS
 from rdplatform.git_workspace import GitWorkspace
 from rdplatform.platform import Platform
 from rdplatform.tracked import RepoBinding
+from tests.workspace_cleanup import cleanup_workspace
 
 
 class KnowledgeTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
+        self.addCleanup(cleanup_workspace, folder)
         self.platform = Platform(Path(folder.name), tracked_repos={})
         self.owner = Actor("test owner", "store-demo", "owner")
         self.viewer = Actor("test reader", "store-demo", "viewer")
@@ -187,7 +188,7 @@ class KnowledgeTests(unittest.TestCase):
 class TrackedKnowledgeTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
+        self.addCleanup(cleanup_workspace, folder)
         root = Path(folder.name).resolve()
         self.owner = Actor("Owner", "engineering", "owner", "source-owner")
         self.viewer = Actor("Reader", "engineering", "viewer", "source-reader")

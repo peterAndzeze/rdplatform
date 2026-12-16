@@ -19,6 +19,7 @@ import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats
 import {navIcon, searchable, filterList, deliverySections} from "./navigation.js";
 import {catalogPanel, mergeDependencies} from "./service-catalog.js";
 import {bindServiceMap, serviceMapPanel} from "./service-map.js";
+import {crossRetestPanel, retestActions} from "./cross-retest.js";
 import {completionCard, completionDialog, completionLabel, rehearsalOptions, rehearsalPanel} from "./manual-completion.js";
 import {activeRelease, bindCanaryOption, bindContractFilters, bindReuseOption, deploymentState, liveGroup, releaseEvidenceCard, releaseVerdict,
   reuseOption, serviceRollout, stagedPolicy, stagedServicesOption} from "./release-evidence.js";
@@ -1209,7 +1210,7 @@ function trackedDetails(run) {
       ${githubIssueEvidence(data, req.id, caseUI(), run.version)}
       ${readTest ? frozenRequirementDesign(run, {esc, card, table, time}) : ""}`],
       ["acceptance", "跨仓验收", readTest ? releaseEvidenceCard(run, {...caseUI(), environment:testEnvironment(data,run),
-        mapLink:value=>serviceMapEntry(data.projects[req.project],value)}) : ""],
+        project:data.projects[req.project], mapLink:value=>serviceMapEntry(data.projects[req.project],value)}) : ""],
       ["workflow", "执行与联调", readTest ? workflowCard(run) + repairCard(run) + developmentCard(run) +
         integrationCard(run) + remoteDeliveryCard(run) + handoffCard(run) : ""],
       ["subscriptions", "订阅与补收", readTest ? subscriptionMonitorCard(run, {esc,card}) : ""],
@@ -2143,6 +2144,52 @@ function openServiceMap(view, payload, saved) {
   }
 }
 
+async function openCrossRetest(view, payload, button, route) {
+  // A failed retest can invalidate the completion form behind the dialog.
+  if (!data || route !== location.hash || !button?.isConnected) return;
+  const original = data;
+  const updated = await api("/api/workspace");
+  if (data !== original || route !== location.hash) return;
+  if (updated.workspace !== original.workspace || updated.actor.id !== original.actor.id) {
+    clearWorkspace();
+    return boot();
+  }
+  const {run,id} = payload;
+  const previous = button?.closest("dialog");
+  const open = button?.isConnected && (!previous || previous.open);
+  const query = previous?.querySelector("#cross-retest-search")?.value;
+  const changed = JSON.stringify(effectiveScope(original)) !== JSON.stringify(effectiveScope(updated))
+    || view.group !== updated.runs[run]?.release_evidence?.group;
+  data = updated;
+  render();
+  if (!open || changed) return;
+  evidenceDialog("跨项目复验",crossRetestPanel(view,{
+    ...caseUI(), crossRetestBlocked:updated.runs[run]?.completion?.cross_retest_blocked===true,
+  }));
+  const panel = document.getElementById("dialog");
+  panel.onclose = () => {
+    if (!panel.open && panel.isConnected) {
+      panel.replaceChildren();
+      document.querySelector('.re-current [data-action="preview_cross_retest"]')?.focus({preventScroll:true});
+    }
+    panel.onclose = null;
+  };
+  const row = id && panel.querySelector(`[data-retest-row="${CSS.escape(id)}"]`);
+  const search = panel.querySelector("#cross-retest-search");
+  if (search && query) {
+    search.value = query;
+    filterList(search);
+    if (row?.hidden) {
+      search.value = "";
+      filterList(search);
+    }
+  }
+  if (row) {
+    row.focus({preventScroll:true});
+    row.scrollIntoView({block:"nearest"});
+  }
+}
+
 function requirementDesignDialog(view, editedItem, message) {
   const {requirement, version, plan} = view;
   const req = data.requirements[requirement];
@@ -2345,7 +2392,15 @@ async function action(name, payload, button) {
     const inMap = name === "preview_service_map" || name === "review_service_map";
     const from = location.hash;
     const previous = inMap && button?.closest("dialog");
+    if (name === "execute_cross_retest") {
+      document.querySelector('[data-action="ui:complete_delivery"]')?.setAttribute("disabled","");
+      button.textContent = "正在复验…";
+    }
     ({result} = await api("/api/actions", {action: name, payload}));
+    if (retestActions.has(name)) {
+      await openCrossRetest(result,payload,button,from);
+      return;
+    }
     if (inMap) {
       if (location.hash !== from || !button?.isConnected || (previous && !previous.open)) return;
       openServiceMap(result, payload, name === "review_service_map");
@@ -2503,7 +2558,7 @@ async function action(name, payload, button) {
       notify("令牌已签发，页面暂时无法刷新", true);
       return;
     }
-    if ((name === "preview_service_map" || name === "review_service_map") && [403,404,409].includes(error.status)) {
+    if (retestActions.has(name) || (name === "preview_service_map" || name === "review_service_map") && [403,404,409].includes(error.status)) {
       const dialog = button?.closest("dialog");
       dialog?.close();
       dialog?.replaceChildren();
@@ -2551,7 +2606,7 @@ async function action(name, payload, button) {
       || Object.hasOwn(managedBaselineActions, name) || githubIssueActions.has(name) || qualityGateSkillActions.has(name)
       || name.endsWith("_delivery_knowledge") || name.endsWith("_delivery_improvement") || name.endsWith("_template_improvement")
       || (name === "start_workflow" && (payload.template_version != null || payload.development_model != null));
-    if ([403, 404].includes(error.status) || refreshOnConflict && error.status === 409) {
+    if (retestActions.has(name) || [403, 404].includes(error.status) || refreshOnConflict && error.status === 409) {
       try {
         if (Object.hasOwn(managedBaselineActions, name) || githubIssueActions.has(name) || qualityGateSkillActions.has(name)) {
           document.getElementById("dialog")?.close();
@@ -2834,6 +2889,7 @@ app.addEventListener("click", async (event) => {
     '<label>接手岗位<select name="target_role"><option>产品</option><option>业务系统开发</option><option>研发</option><option>测试</option><option>发布</option></select></label>' +
     '<label>下一步<textarea name="next_step" maxlength="500" required></textarea></label>', payload);
   if (name === "ui:complete_delivery") {
+    if (busy) return;
     notification.hidden = true;
     const run = data.runs[payload.run];
     return completionDialog(run, data.requirements[run?.requirement]?.title, dialog, esc);
@@ -3104,8 +3160,9 @@ function effectiveScope(workspace) {
 }
 
 async function refreshWorkflows() {
-  if (!data || busy || refreshingWorkflow || document.hidden) return;
-  const restricted = currentPage() === "documents" || data.actor.role !== "owner" || !!data.maintenance?.directory
+  const retesting = !!document.querySelector("dialog[open] [data-cross-retest]");
+  if (!data || (busy && !retesting) || refreshingWorkflow || document.hidden) return;
+  const restricted = retesting || currentPage() === "documents" || data.actor.role !== "owner" || !!data.maintenance?.directory
     || !!document.querySelector("dialog[open] [data-service-map]");
   if (!restricted && document.querySelector("dialog[open]")) return;
   const original = data;
@@ -3116,7 +3173,7 @@ async function refreshWorkflows() {
   refreshingWorkflow = true;
   try {
     const updated = await api("/api/workspace");
-    if (busy || data !== original || location.hash !== route) return;
+    if ((busy && !retesting) || data !== original || location.hash !== route) return;
     if (updated.workspace !== original.workspace || updated.actor.id !== original.actor.id) {
       clearWorkspace();
       return boot();
@@ -3143,7 +3200,7 @@ async function refreshWorkflows() {
       render();
     }
   } catch (error) {
-    if (error.status === 401 && !busy && data === original) await showLogin({expired:true});
+    if (error.status === 401 && (!busy || retesting) && data === original) await showLogin({expired:true});
   } finally {
     refreshingWorkflow = false;
   }

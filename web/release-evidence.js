@@ -622,6 +622,7 @@ function filterable(rows, render, ui, id, label, empty) {
 }
 
 export function releaseVerdict(run, fallback) {
+  if (run.completion?.cross_retest_blocked===true) return tag("跨项目复验失败","danger");
   const evidence = run.release_evidence;
   if (!evidence || run.status !== "tracked_verified") return fallback(run.status);
   const current = evidence.releases?.find(row => row.group === evidence.group);
@@ -663,7 +664,12 @@ export function releaseEvidenceCard(run, ui) {
   ].filter(Boolean).join(" · ") : "待核对";
   const latest = releases.find(r=>r.group===group);
   const staged = run.workflow?.staged_services === true || latest?.rollout;
-  const current = `<div class="re-current"><b>本轮候选提交组</b><code>${esc(group || "等待提交组")}</code></div>`;
+  const blocked = run.completion?.cross_retest_blocked===true;
+  const provider = group && ui.project?.mode==="existing" && ui.project.reviewed_services>0 &&
+    ui.project.delivery_repositories_accessible===true && contracts.some(c=>c.kind==="route" || c.kind==="publish");
+  const current = `<div class="re-current"><b>本轮候选提交组</b><code>${esc(group || "等待提交组")}</code>
+    ${blocked ? tag("跨项目复验失败","danger") : ""}
+    ${provider ? ui.btn("跨项目复验","preview_cross_retest",{run:run.key},"small") : ""}</div>`;
   const body = `<div class="release-evidence">
     ${recoveryNote(latest,esc,route)}
     ${staged ? liveGroup(ui.environment,ui) : ""}
@@ -686,7 +692,7 @@ export function releaseEvidenceCard(run, ui) {
   </div>`;
   const passed = failed || evidence.passed===false ? false : contracts.length && verified===contracts.length ? evidence.passed : null;
   const outcome = latest && Object.hasOwn(deployments,latest.status)
-    ? tag(...deploymentState(latest)) : verdict(passed,"交付前核对通过","交付前核对失败");
+    ? tag(...deploymentState(latest)) : verdict(passed,blocked ? "项目内核对通过" : "交付前核对通过","交付前核对失败");
   return card("跨仓验收", body, outcome,
     `需求 v${esc(run.version)} · 按提交组追溯双岗核对和部署回执`);
 }

@@ -96,6 +96,7 @@ def view(db, state, run, actor):
                     and row["revision"] == run.get("code_revision", 0)), None)
     confirmation = None
     reason = ""
+    cross_failed = bool(active and group and can_confirm and state.get("cross_retest_failures", {}).get(group["id"]))
     if not active:
         reason = "历史交付仅供查阅。"
     elif not group:
@@ -103,9 +104,12 @@ def view(db, state, run, actor):
     elif not can_confirm:
         if not current:
             reason = "请由空间管理员或有预发布审批权限的项目负责人确认上线。"
+    elif cross_failed:
+        reason = "当前提交组有未通过的跨项目复验，请先处理失败场景。"
     elif not (reason := blocker(db, state, run, actor, group)) and not current:
         confirmation = _form(db, state, run, actor, project, group)
-    return {"current": current, "history": [row for row in records if row is not current],
+    return {**({"cross_retest_blocked": True} if cross_failed else {}),
+            "current": current, "history": [row for row in records if row is not current],
             "confirmation": confirmation, "reason": reason}
 
 
