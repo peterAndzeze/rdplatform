@@ -20,7 +20,6 @@ VERBS = r"(get|put|post|delete|patch)"
 ROUTE = re.compile(r"^@?(?:app|router|api|server)\." + VERBS + r"\(\s*" + PATH, re.I)
 CLIENT = re.compile(r"\b(?:axios|requests|httpx|client)\." + VERBS + r"\(\s*" + PATH, re.I)
 SPRING = re.compile(r"^@" + VERBS + r"Mapping\(\s*(?:(?:value|path)\s*=\s*)?" + PATH, re.I)
-PREFIX = re.compile(r"^@RequestMapping\(\s*(?:(?:value|path)\s*=\s*)?" + PATH)
 TOPIC = r"""['"]([A-Za-z][A-Za-z0-9_.-]{1,100})['"]"""
 EVENT = re.compile(r"\b(publish|emit|subscribe|kafkaTemplate\.send|KafkaListener|RabbitListener)"
                    r"\(\s*(?:(?:topics|queues)\s*=\s*)?" + TOPIC)
@@ -29,7 +28,7 @@ DDL = re.compile(r'^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"]?([A-Za-z_][\w
 HANDLER = re.compile(r"^def do_(GET|POST|PUT|DELETE|PATCH)\(")
 CONDITION = re.compile(r"^(?:if|elif) path == " + PATH + r"\s*:")
 OWNERS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
-SOURCE = {".py", ".java", ".kt", ".js", ".ts", ".mjs", ".sql"}
+SOURCE = {".py", ".java", ".kt", ".js", ".ts", ".mjs", ".sql", ".go"}
 IGNORED = {"node_modules", "vendor", "dist", "target", ".venv", "tests", "test", "build"}
 
 
@@ -37,27 +36,113 @@ def _hash(value):
     return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _facts(path, source):
-    """Literal declarations only. Results are candidates until a reviewer elects them."""
-    prefix, handler = "", None
+# Discovery and delivery must use the same spelling, line numbers, literal
+# boundaries and comment handling. Never import or execute repository code.
+_GO_VERB = r"(GET|POST|PUT|DELETE|PATCH)"
+_GO_PATH = r'"(/[\w./{}:-]{0,160})"'
+_GO_PATTERN = r'"' + _GO_VERB + r' +(/[\w./{}:-]{0,160})"'
+_GO_HTTP = re.compile(r"^(?:http|mux)\.Handle(?:Func)?\(\s*" + _GO_PATTERN + r"\s*,")
+_GO_GIN = re.compile(r"^(r|router|engine|api|server)\." + _GO_VERB + r"\(\s*" + _GO_PATH + r"\s*,")
+_GO_GROUP = re.compile(r"^[ \t]*(?:var[ \t]+)?(\w+)[ \t]*:?=[ \t]*\w+\.Group\(", re.M)
+_GO_REQUEST = re.compile(
+    r'\bhttp\.(?:NewRequest\(\s*|NewRequestWithContext\(\s*[\w.]+\s*,\s*)'
+    r'(?:"' + _GO_VERB + r'"|http\.Method(Get|Post|Put|Delete|Patch))\s*,\s*' + _GO_PATH + r'\s*,')
+_GO_CLIENT = re.compile(r"\b(?:http|client)\.(Get|Post)\(\s*" + _GO_PATH + r"\s*[,)]")
+_GO_EVENT = re.compile(r'\b(Publish|Emit|Subscribe|QueueSubscribe)\(\s*"([A-Za-z][\w.-]{1,100})"\s*[,)]', re.ASCII)
+_SPRING_METHOD = r"method\s*=\s*RequestMethod\.(GET|POST|PUT|DELETE|PATCH)"
+_SPRING_PATH = r"(?:(?:value|path)\s*=\s*)?" + PATH
+_REQUEST_MAPPING = re.compile(r"^@RequestMapping\s*\(([^)]*)\)")
+_CLASS = re.compile(r"^(?:(?:public|protected|private|internal|final|abstract|open|static)\s+)*(?:class|interface)\s")
+_PATH_FIRST = re.compile(_SPRING_PATH + r"\s*,\s*" + _SPRING_METHOD)
+_METHOD_FIRST = re.compile(_SPRING_METHOD + r"\s*,\s*" + _SPRING_PATH)
+_LITERAL = re.compile(PATH + "|" + TOPIC + "|" + _GO_PATTERN + r"""|['"][\w.]+['"]""")
+_STRINGS = r'"(?:\\.|[^"\\\n])*"' + "|" + r"'(?:\\.|[^'\\\n])*'"
+_TEXT_BLOCK = r'"""[\s\S]*?(?:"""|\Z)'
+_PYTHON = re.compile(_TEXT_BLOCK + r"|'''[\s\S]*?(?:'''|\Z)|#[^\n]*|" + _STRINGS)
+_OTHER = re.compile(_TEXT_BLOCK + r"|//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|`(?:\\.|[^`\\])*`|" + _STRINGS)
+_GO = re.compile(r"//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|`[^`]*(?:`|\Z)|" + _STRINGS)
+
+
+def _mask(match):
+    token = match.group()
+    if _LITERAL.fullmatch(token):
+        return token
+    return re.sub(r"[^\n]", " " if token.startswith(("#", "//", "/*")) else "?", token)
+
+
+def _go_facts(source):
+    # Receivers obtained from Group carry a prefix not expressed on the route.
+    # Suppress those receiver names rather than treating relative paths as roots.
+    groups = set(_GO_GROUP.findall(source))
     for number, raw in enumerate(source.splitlines(), 1):
         line = raw.strip()
-        if not line or len(line) > 1600 or line.startswith(("#", "//", "/*", "*", "--")):
+        if not line or len(line) > 1600:
+            continue
+        if match := _GO_HTTP.match(line):
+            yield "route", f"{match[1]} {match[2]}", number
+        elif (match := _GO_GIN.match(line)) and match[1] not in groups:
+            yield "route", f"{match[2]} {match[3]}", number
+        if match := _GO_REQUEST.search(line):
+            yield "call", f"{(match[1] or match[2]).upper()} {match[3]}", number
+        elif match := _GO_CLIENT.search(line):
+            yield "call", f"{match[1].upper()} {match[2]}", number
+        if match := _GO_EVENT.search(line):
+            yield "publish" if match[1] in {"Publish", "Emit"} else "subscribe", match[2], number
+
+
+def _complete(match, line):
+    return match and line[match.end():].lstrip().startswith((")", ","))
+
+
+def _facts(path, source, *, strict=False):
+    """Literal declarations only. Results are candidates until a reviewer elects them."""
+    if path.endswith(".go"):
+        yield from _go_facts(_GO.sub(_mask, source))
+        return
+    spring = path.endswith((".java", ".kt"))
+    if not path.endswith(".sql"):
+        source = (_PYTHON if path.endswith(".py") else _OTHER).sub(_mask, source)
+    prefix, handler, pending_prefix = "", None, False
+    for number, raw in enumerate(source.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith(("#", "//", "/*", "*", "--")):
+            continue
+        if spring and _CLASS.match(line):
+            if not pending_prefix:
+                prefix = ""
+            pending_prefix = False
+        if spring and line.startswith("@RequestMapping"):
+            mapping = _REQUEST_MAPPING.match(line) if len(line) <= 1600 else None
+            args = mapping[1].strip() if mapping else ""
+            if base := re.fullmatch(_SPRING_PATH, args):
+                prefix = base[1].rstrip("/")
+                pending_prefix = True
+            elif resolved := _PATH_FIRST.fullmatch(args):
+                if prefix is not None:
+                    yield "route", f"{resolved[2]} {prefix}{resolved[1]}", number
+            elif resolved := _METHOD_FIRST.fullmatch(args):
+                if prefix is not None:
+                    yield "route", f"{resolved[1]} {prefix}{resolved[2]}", number
+            elif strict:
+                raise ValueError("unsupported Spring mapping")
+            else:
+                prefix = None
+                pending_prefix = True
+            continue
+        if len(line) > 1600:
             continue
         if path.endswith(".py") and line.startswith(("def ", "class ")):
             verb = HANDLER.match(line)
             handler = verb[1] if verb else None
-        if path.endswith((".java", ".kt")) and (base := PREFIX.match(line)):
-            prefix = base[1].rstrip("/")
-        if match := ROUTE.match(line):
+        if _complete(match := ROUTE.match(line), line):
             yield "route", f"{match[1].upper()} {match[2]}", number
-        elif match := SPRING.match(line):
+        elif spring and prefix is not None and _complete(match := SPRING.match(line), line):
             yield "route", f"{match[1].upper()} {prefix}{match[2]}", number
         elif handler and (match := CONDITION.match(line)):
             yield "route", f"{handler} {match[1]}", number
-        if match := CLIENT.search(line):
+        if _complete(match := CLIENT.search(line), line):
             yield "call", f"{match[1].upper()} {match[2]}", number
-        if match := EVENT.search(line):
+        if _complete(match := EVENT.search(line), line):
             kind = "publish" if match[1] in {"publish", "emit", "kafkaTemplate.send"} else "subscribe"
             yield kind, match[2], number
         if match := TABLE.match(line) or (path.endswith(".sql") and DDL.match(line)):
@@ -72,7 +157,7 @@ def _scan(repository, commit):
     for entry in files:
         name = PurePosixPath(entry[0])
         if entry[0] in OWNERS or (name.suffix in SOURCE and not IGNORED.intersection(name.parts)
-                                   and not name.name.endswith((".min.js", ".test.js", ".spec.ts"))):
+                                   and not name.name.endswith((".min.js", ".test.js", ".spec.ts", "_test.go"))):
             selected.append(entry)
     rows, hints, count = [], {}, 0
     for path, blob in tracked_knowledge.baseline_blobs(repository, selected):

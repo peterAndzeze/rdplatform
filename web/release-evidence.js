@@ -278,7 +278,7 @@ function impactResult(row,scenarioIds,esc) {
   </dl>`;
 }
 
-function contract(row, scenarioIds, esc) {
+function contract(row, scenarioIds, esc, mapLink) {
   const status=contractStatus(row);
   const result=status===false ? "failed" : status===true ? "passed" : "pending";
   const issues = Array.isArray(row.schema?.issues) ? row.schema.issues : [];
@@ -289,10 +289,11 @@ function contract(row, scenarioIds, esc) {
     ${reason ? `<p>${esc(reason)}</p>` : ""}
     ${schemaResult(row,esc)}
     ${impactResult(row,scenarioIds,esc)}
+    ${mapLink?.(row.value) ?? ""}
   </div>`;
 }
 
-function contractsView(contracts,scenarios,failed,{esc}) {
+function contractsView(contracts,scenarios,failed,{esc,mapLink}) {
   if (!contracts.length) return '<p class="micro">尚无契约检查回执。</p>';
   const scenarioIds=new Set(scenarios.map(row=>row.id));
   const rejected=[], others=[];
@@ -307,7 +308,7 @@ function contractsView(contracts,scenarios,failed,{esc}) {
       <button type="button" class="btn small subtle" data-contract-reset>清空筛选</button>
     </div>
     ${contracts.some(row=>row.impact) ? '<small class="re-hint">根据冻结设计匹配仓库和场景。实际结果请核对联调回执。</small>' : ""}
-    ${rows.map(row=>contract(row,scenarioIds,esc)).join("")}
+    ${rows.map(row=>contract(row,scenarioIds,esc,mapLink)).join("")}
     <p class="empty" data-no-match hidden>没有匹配的契约，请更换关键词或清空筛选。</p>
   </div>`;
 }

@@ -441,8 +441,8 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     position();
   }
   function fit() {
+    // Resizing the viewport changes only the transform. Keep the rendered SVG and its nodes.
     const {x,y}=center();
-    paint();
     const padding=model.version===2?Math.min(67,y/5):8;
     scale=Math.min(zoomLimits[1],(x-8)*2/extent.width,Math.max(1,y-padding)*2/extent.height);
     tx=x-(extent.left+extent.width/2)*scale;
@@ -693,8 +693,8 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     pick([]);
     menu.value=name;
     hand=connecting=false;
-    fit();
     draw();
+    fit();
     focus();
   }
   function finish(apply) {
@@ -1196,8 +1196,8 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
   });
   root.replaceChildren(dialog);
   dialog.showModal();
-  fit();
   draw();
+  fit();
   observer.observe(canvas);
   return dialog;
 }

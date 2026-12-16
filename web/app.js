@@ -18,6 +18,7 @@ import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
 import {navIcon, searchable, filterList, deliverySections} from "./navigation.js";
 import {catalogPanel, mergeDependencies} from "./service-catalog.js";
+import {bindServiceMap, serviceMapPanel} from "./service-map.js";
 import {completionCard, completionDialog, completionLabel, rehearsalOptions, rehearsalPanel} from "./manual-completion.js";
 import {activeRelease, bindCanaryOption, bindContractFilters, bindReuseOption, deploymentState, liveGroup, releaseEvidenceCard, releaseVerdict,
   reuseOption, serviceRollout, stagedPolicy, stagedServicesOption} from "./release-evidence.js";
@@ -394,7 +395,7 @@ function requirements() {
     `<div class="stack">
       ${card("需求版本", `<div class="actions">${versions}</div><div class="actions lead">
         ${isCase && rev.number === 2 ? link("对比 v1 和 v2", anchor + "/versions") +
-          link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${classify}${confirm}${design}${writeDoc}${start}</div>${setupMessage}
+          link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${classify}${confirm}${design}${serviceMapEntry(project)}${writeDoc}${start}</div>${setupMessage}
         ${related.length ? '<div class="actions lead">关联文档' + related.map(doc =>
           link(doc.title + " · v" + doc.version, "documents/" + encodeURIComponent(doc.id), "small")).join("") + "</div>" : ""}`,
         badge(rev.status), (req.active ? `当前已确认版本 v${req.active}` : "等待产品确认") +
@@ -404,6 +405,12 @@ function requirements() {
       ${githubIssueEvidence(data, req.id, caseUI(), rev.number)}
       <div class="requirement-summary"><div>${isCase ? caseRequirement(data, req, rev, run, route, casePreview, caseControls) : generic}</div>${list}</div>
     </div>`;
+}
+
+function serviceMapEntry(project, focus = "") {
+  if (!project?.reviewed_services || !project.delivery_repositories_accessible) return "";
+  const payload = {project:project.id, ...(focus ? {focus} : {})};
+  return btn(focus ? "查看当前跨项目依赖" : "跨项目依赖", "preview_service_map", payload, "small");
 }
 
 function projects() {
@@ -417,7 +424,7 @@ function projects() {
         {project:project.id,repo:repo.name},"small sc-open") : "";
     const download = btn("下载恢复包", "ui:export_recovery", {project:project.id}, "small",
       index === 0 && canExportRecovery(data, project.id));
-    const controls = catalog + intake + download;
+    const controls = catalog + (index === 0 ? serviceMapEntry(project) : "") + intake + download;
     const restored = recovery && data.recovery.project === project.id;
     return [`<span>${esc(project.name)}</span>${controls ? `<div class="actions">${controls}</div>` : ""}`,
       project.mode === "new" ? "从模板创建" : "接入已有业务",
@@ -1201,7 +1208,8 @@ function trackedDetails(run) {
         `${source} · 测试在固定提交的独立快照上执行`)}
       ${githubIssueEvidence(data, req.id, caseUI(), run.version)}
       ${readTest ? frozenRequirementDesign(run, {esc, card, table, time}) : ""}`],
-      ["acceptance", "跨仓验收", readTest ? releaseEvidenceCard(run, {...caseUI(), environment:testEnvironment(data,run)}) : ""],
+      ["acceptance", "跨仓验收", readTest ? releaseEvidenceCard(run, {...caseUI(), environment:testEnvironment(data,run),
+        mapLink:value=>serviceMapEntry(data.projects[req.project],value)}) : ""],
       ["workflow", "执行与联调", readTest ? workflowCard(run) + repairCard(run) + developmentCard(run) +
         integrationCard(run) + remoteDeliveryCard(run) + handoffCard(run) : ""],
       ["subscriptions", "订阅与补收", readTest ? subscriptionMonitorCard(run, {esc,card}) : ""],
@@ -2107,6 +2115,34 @@ function evidenceDialog(title, body) {
   if (!panel.open) panel.showModal();
 }
 
+function openServiceMap(view, payload, saved) {
+  const panel = document.getElementById("dialog");
+  const prior = panel.open && panel.querySelector("[data-service-map]");
+  const query = payload.focus || prior && prior.querySelector("#service-map-query")?.value || "";
+  const direction = prior && prior.querySelector("#service-map-direction")?.value;
+  const status = prior && prior.querySelector("#service-map-status")?.value;
+  const message = saved ? {confirmed:"已确认依赖",dismissed:"已排除此项",pending:"决定已撤回"}[payload.status] : "";
+  evidenceDialog("跨项目依赖",serviceMapPanel({...view,query,message},caseUI()));
+  const content = panel.querySelector("[data-service-map]");
+  content.addEventListener("click", event => {
+    if (event.target.closest("[data-map-scenario]")) panel.close();
+  });
+  panel.onclose = () => {
+    if (!panel.open && content.isConnected) content.remove();
+    panel.onclose = null;
+  };
+  const select = panel.querySelector("#service-map-direction");
+  if (select && direction) select.value = direction;
+  if (!saved && status && select) panel.querySelector("#service-map-status").value = status;
+  bindServiceMap(panel);
+  panel.scrollTop = 0;
+  if (saved) {
+    const updated = panel.querySelector(`[data-map-row="${CSS.escape(payload.id)}"]`);
+    if (updated && !updated.hidden) updated.scrollIntoView({block:"nearest"});
+    notify(message);
+  }
+}
+
 function requirementDesignDialog(view, editedItem, message) {
   const {requirement, version, plan} = view;
   const req = data.requirements[requirement];
@@ -2306,7 +2342,15 @@ async function action(name, payload, button) {
       const origin = data.document_links?.[payload.requirement + "/" + payload.version];
       if (origin) payload = {...payload, document_digest:origin.confirmation};
     }
+    const inMap = name === "preview_service_map" || name === "review_service_map";
+    const from = location.hash;
+    const previous = inMap && button?.closest("dialog");
     ({result} = await api("/api/actions", {action: name, payload}));
+    if (inMap) {
+      if (location.hash !== from || !button?.isConnected || (previous && !previous.open)) return;
+      openServiceMap(result, payload, name === "review_service_map");
+      return;
+    }
     if (name === "preview_case_context") {
       evidenceDialog(`模型 ${result.model} · 续跑上下文`,
         `<p>前序窗口已使用 ${result.used_window}% · 当前输入 ${result.characters}/${result.budget} 字符</p>
@@ -2459,6 +2503,11 @@ async function action(name, payload, button) {
       notify("令牌已签发，页面暂时无法刷新", true);
       return;
     }
+    if ((name === "preview_service_map" || name === "review_service_map") && [403,404,409].includes(error.status)) {
+      const dialog = button?.closest("dialog");
+      dialog?.close();
+      dialog?.replaceChildren();
+    }
     if (name === "review_service_catalog" && [400,409,422].includes(error.status)) {
       const feedback = document.querySelector("[data-catalog-error]");
       if (feedback) {
@@ -2486,7 +2535,7 @@ async function action(name, payload, button) {
         return;
       }
     }
-    const refreshOnConflict = ["complete_delivery", "restore_directory_grant", "revoke_access_grant", "set_access_grant", "set_member_status", "accept_handoff", "activate_release_skill", "rollback_release_skill",
+    const refreshOnConflict = ["review_service_map","preview_service_map","complete_delivery", "restore_directory_grant", "revoke_access_grant", "set_access_grant", "set_member_status", "accept_handoff", "activate_release_skill", "rollback_release_skill",
       "acknowledge_canary_alert",
       "approve_repair_skill", "rollback_repair_skill", "approve_precheck_skill", "rollback_precheck_skill",
       "request_precheck_evaluation", "preview_precheck_evaluation",
@@ -2866,6 +2915,11 @@ app.addEventListener("submit", async (event) => {
     return;
   }
   const stored = JSON.parse(form.dataset.payload || "{}");
+  if (form.dataset.form === "service-map-review") {
+    const submitter = event.submitter;
+    if (submitter?.name !== "status") return;
+    return action("review_service_map", {...stored, note:fields.get("note"), status:submitter.value},submitter);
+  }
   if (form.dataset.form === "service-catalog") {
     return action("review_service_catalog", {...stored, owner:fields.get("owner"),
       data_scope:fields.get("data_scope"), environment:fields.get("environment"), selected:fields.getAll("selected")},
@@ -3051,7 +3105,8 @@ function effectiveScope(workspace) {
 
 async function refreshWorkflows() {
   if (!data || busy || refreshingWorkflow || document.hidden) return;
-  const restricted = currentPage() === "documents" || data.actor.role !== "owner" || !!data.maintenance?.directory;
+  const restricted = currentPage() === "documents" || data.actor.role !== "owner" || !!data.maintenance?.directory
+    || !!document.querySelector("dialog[open] [data-service-map]");
   if (!restricted && document.querySelector("dialog[open]")) return;
   const original = data;
   const route = location.hash;

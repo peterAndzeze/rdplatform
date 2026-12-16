@@ -238,6 +238,12 @@ const path=require("node:path");
     assert.equal(wide.version,2);
     assert.ok(wide.nodes[0].x<0 && wide.nodes[1].x>1000);
     await open("blank",true);
+    // The initial observer notification must not replace the just-rendered SVG.
+    assert.ok(await page.evaluate(async()=>{
+      const first=document.querySelector(".draw-scene [data-node=n1]");
+      await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+      return first?.isConnected;
+    }));
     for (const name of ["n1","n2"]) {
       const [cx,cy]=await center(node(name));
       assert.ok(cx>0 && cy>0 && cx<1440 && cy<940);

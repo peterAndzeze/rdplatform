@@ -1,6 +1,5 @@
 """Check reviewed literal API and event declarations in two local Git snapshots."""
 
-import re
 from collections import defaultdict
 from pathlib import PurePosixPath
 
@@ -9,51 +8,13 @@ from .git_workspace import GIT_OBJECT_ID, GitWorkspace
 
 
 KINDS = frozenset({"route", "call", "publish", "subscribe"})
-_LITERAL = re.compile(service_catalog.PATH + "|" + service_catalog.TOPIC)
-_STRINGS = r'"(?:\\.|[^"\\\n])*"' + "|" + r"'(?:\\.|[^'\\\n])*'"
-_TEXT_BLOCK = r'"""[\s\S]*?(?:"""|\Z)'
-_PYTHON = re.compile(_TEXT_BLOCK + r"|'''[\s\S]*?(?:'''|\Z)|#[^\n]*|" + _STRINGS)
-_OTHER = re.compile(_TEXT_BLOCK + r"|//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|`(?:\\.|[^`\\])*`|" + _STRINGS)
-
-
-def _mask(match):
-    # A commented prefix or an example string must not stand in for a declaration.
-    # Preserve line numbers, line lengths, and simple path/topic literals only.
-    token = match.group()
-    if _LITERAL.fullmatch(token):
-        return token
-    return re.sub(r"[^\n]", " " if token.startswith(("#", "//", "/*")) else "?", token)
 
 
 def _declarations(path, source):
-    """Use the same literal identities as the service catalog, without evaluating source."""
-    lexer = _PYTHON if path.endswith(".py") else _OTHER
-    source = lexer.sub(_mask, source)
-    lines = source.split("\n")
-    if path.endswith((".java", ".kt")):
-        for raw in lines:
-            line = raw.strip()
-            if line.startswith("@RequestMapping("):
-                prefix = service_catalog.PREFIX.match(line)
-                if not prefix or not line[prefix.end():].lstrip().startswith((")", ",")):
-                    raise ValueError("unsupported Spring prefix")
     matches = defaultdict(list)
-    for kind, value, number in service_catalog._facts(path, source):
-        if kind not in KINDS:
-            continue
-        stripped = lines[number - 1].strip()
-        if kind == "route":
-            match = (service_catalog.ROUTE.match(stripped) or service_catalog.SPRING.match(stripped)
-                     or service_catalog.CONDITION.match(stripped))
-        elif kind == "call":
-            match = service_catalog.CLIENT.search(stripped)
-        else:
-            match = service_catalog.EVENT.search(stripped)
-        if not match:
-            continue
-        if match.re is not service_catalog.CONDITION and not stripped[match.end():].lstrip().startswith((")", ",")):
-            continue  # concatenation or an incomplete literal is not a confirmed static endpoint
-        matches[kind, value].append(number)
+    for kind, value, number in service_catalog._facts(path, source, strict=True):
+        if kind in KINDS:
+            matches[kind, value].append(number)
     return matches
 
 
@@ -96,7 +57,7 @@ def _validated(facts, base):
         name = PurePosixPath(path)
         if (not isinstance(path, str) or len(path) > 512 or not path.isprintable() or name.is_absolute()
                 or str(name) != path or ".." in name.parts or service_catalog.IGNORED.intersection(name.parts)
-                or name.suffix not in service_catalog.SOURCE or path.endswith((".sql", ".min.js", ".test.js", ".spec.ts"))
+                or name.suffix not in service_catalog.SOURCE or path.endswith((".sql", ".min.js", ".test.js", ".spec.ts", "_test.go"))
                 or kind not in KINDS or type(line) is not int or line < 1
                 or not isinstance(value, str) or len(value) > 340
                 or row["id"] != service_catalog._hash([base, path, line, kind, value])[:24] or row["id"] in seen):

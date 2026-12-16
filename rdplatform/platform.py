@@ -22,7 +22,7 @@ from . import access, deployments, development, dispatch_maintenance, handoff, m
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
 from . import alert_delivery, subscription_monitor, documents, manual_completion, document_review
-from . import delivery_metrics, iteration, release_evidence, service_catalog, service_rollout, workbench
+from . import delivery_metrics, iteration, release_evidence, service_catalog, service_map, service_rollout, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
@@ -33,7 +33,7 @@ from .tracked import RepoBinding, TrackedDelivery, configured_integrations, defa
 EDITOR = {
     manual_completion.COMPLETE,
     alert_delivery.ACK,
-    service_catalog.PREVIEW,
+    service_catalog.PREVIEW, service_map.PREVIEW,
     "create_requirement", "preview_requirement_intake", "apply_requirement_intake", "revise", "demo_revision", "confirm",
     "start_delivery", "tracked_commit", "request_preproduction", "replay_release_skill", "prepare_handoff", "accept_handoff", "observe_receipt", "run_model", "handoff", "validate",
     "explore", "evaluate_skill", "run_skill", "template_override", "resolve_template",
@@ -44,7 +44,7 @@ EDITOR = {
 } | delivery_knowledge.EDITOR_ACTIONS | improvement_events.ACTIONS | recovery_improvements.ACTIONS | template_improvements.EDITOR_ACTIONS | {
     pr_review_automation.RETRY, requirement_design.PREVIEW, requirement_design.REVIEW, requirement_design.SAVE} | set(managed_baselines.OPERATIONS)
 OWNER = {
-    service_catalog.REVIEW,
+    service_catalog.REVIEW, service_map.REVIEW,
     "preview_project", "create_project", "sync_git_repository", "promote_skill", "rollback_skill",
     "publish_template", "set_policy", "model_probe", "start_workflow", "retry_workflow", "configure_employees",
     "switch_development_model", quality_gates.RETRY,
@@ -524,6 +524,11 @@ class Platform:
             return documents.apply(self.store, actor, action, payload)
         if action == "sync_git_repository":
             return self._sync_git_repository(actor, payload)
+        if action == service_map.PREVIEW:
+            with self.store.transaction(write=False) as db:
+                actor = maintenance.refresh_actor(db, actor)
+                state = self.store.load(db, actor.workspace) or seed(actor.workspace)
+                return service_map.preview(db, state, actor, payload)
         if action == service_catalog.PREVIEW:
             with self.store.transaction(write=False) as db:
                 actor = maintenance.refresh_actor(db, actor)
@@ -588,6 +593,8 @@ class Platform:
                     result = manual_completion.complete(db, state, run, actor, payload)
                 elif action == alert_delivery.ACK:
                     result = alert_delivery.acknowledge(db, state, actor, payload)
+                elif action == service_map.REVIEW:
+                    result = service_map.review(db, state, actor, payload)
                 elif action == service_catalog.REVIEW:
                     result = service_catalog.review(self, state, actor, payload)
                 elif action in model_approvals.ACTIONS:

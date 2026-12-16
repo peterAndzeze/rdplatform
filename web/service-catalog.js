@@ -69,7 +69,7 @@ export function catalogPanel(view, saved, ui) {
       ${facts(view,ui)}
       ${relationships(view.links,ui)}
       <details class="details"><summary>查看发现范围和限制</summary>
-        <p>只读接入提交中的 Python、Java、Kotlin、JavaScript、TypeScript 与 SQL 静态声明。支持常见路由、客户端、消息主题和建表语句。动态拼接和自定义框架需人工核查。</p>
+        <p>只读接入提交中的 Python、Go、Java、Kotlin、JavaScript、TypeScript 与 SQL 静态声明。包括 Go 标准库、Gin 和 Spring 的常见单行映射，以及客户端、消息主题和建表语句。动态拼接、路由分组、自定义框架和多行注解需人工核查。</p>
         <p>每仓最多选取 300 个文件、4 MB，单文件不超过 192 KB，最多展示 80 条。跳过符号链接和部分测试、构建及依赖目录。环境名称仅作登记。</p></details>
       <footer class="sc-footer">
         <small>${review ? `第 ${revision} 版 · ${esc(review.reviewer)} · ${esc(time(review.at))}` : "尚未核对"} </small>
