@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import defaultdict
 from copy import deepcopy
 from hashlib import sha256
 
@@ -12,6 +13,9 @@ from .domain import PlatformError
 
 def _digest(data):
     return sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+SCENARIO = re.compile(r"^\s*(?:[-*+]\s*)?(AC-[0-9]{1,8})(?![A-Za-z0-9_-])", re.I)
 
 
 def freeze(state, run):
@@ -39,7 +43,7 @@ def freeze(state, run):
     for clause in design["clauses"]:
         if clause["kind"] != "scenario":
             continue
-        match = re.match(r"^\s*(?:[-*+]\s*)?(AC-[0-9]{1,8})(?![A-Za-z0-9_-])", clause["text"], re.I)
+        match = SCENARIO.match(clause["text"])
         if not match or any(row["id"] == match[1].upper() for row in scenarios):
             raise PlatformError("跨仓验收场景须以唯一编号开头，例如 AC-03，修改需求后请重新确认设计", 409)
         scenarios.append({"id": match[1].upper(), "title": clause["text"][match.end():].lstrip(" ：:-")})
@@ -129,6 +133,23 @@ def matches_reuse(plan, commits):
             and all(sha and actual.get(repo) == sha for repo, sha in expected.items()))
 
 
+def _compatible_schema(schema):
+    """The old inline-200 format has none of the optional coverage fields."""
+    basic = {"path", "passed", "checked", "issues"}
+    extra = {"statuses", "candidate_statuses", "references"}
+    if (not isinstance(schema, dict) or schema.keys() not in (basic, basic | extra)
+            or schema["path"] != "openapi.json" or schema["passed"] is not True
+            or type(schema["checked"]) is not int or schema["checked"] < 0 or schema["issues"] != []):
+        return False
+    if schema.keys() == basic:
+        return True
+    codes = schema["statuses"]
+    return (type(schema["references"]) is int and 0 <= schema["references"] <= 2048
+            and isinstance(codes, list) and 1 <= len(codes) <= 506
+            and all(isinstance(code, str) and re.fullmatch(r"default|[1-5](?:[0-9]{2}|XX)", code) for code in codes)
+            and codes == sorted(set(codes)) == schema["candidate_statuses"])
+
+
 def gate(run):
     policy = run.get("release_policy")
     if not policy:
@@ -158,8 +179,7 @@ def gate(run):
                 if row["passed"] is not True or any(row[k] != fact[k] for k in ("kind", "value", "path", "line")):
                     return None
                 schema = row.get("schema")
-                if "schema" in row and (schema["path"] != "openapi.json" or schema["passed"] is not True
-                        or type(schema["checked"]) is not int or schema["checked"] < 0 or schema["issues"] != []):
+                if "schema" in row and not _compatible_schema(schema):
                     return None
                 if stage == "review":
                     schemas[identity] = schema
@@ -257,6 +277,62 @@ def _repositories(workspace, run):
     return list(rows.values())
 
 
+def _contract_rows(run, checks):
+    """Project only frozen facts in this delivery. Repository overlap is a retest hint."""
+    policy = run["release_policy"]
+    design = run.get("requirement_design") or {}
+    participants = {task["repo"] for task in run["tasks"]}
+    sources, clients = defaultdict(set), defaultdict(set)
+    evidence = {(row["repo"], row["id"]): row for row in checks}
+    facts = []
+    for repo, rows in policy["facts"].items():
+        if repo not in participants:
+            continue
+        for row in rows:
+            kind = row["kind"]
+            key = ("http" if kind in {"route", "call"} else "event", row["value"])
+            (sources if kind in {"route", "publish"} else clients)[key].add(repo)
+            facts.append((repo, row, key))
+
+    covered = defaultdict(set)
+    if design.get("sha256") == policy["design"]:
+        bindings = {t["repo"]: set(t.get("items", ())) for t in design.get("tasks", ())}
+        for clause in design.get("clauses", ()):
+            if clause["kind"] == "scenario" and (match := SCENARIO.match(clause["text"])):
+                for repo in clause.get("repos", ()):
+                    if clause.get("id") in bindings.get(repo, ()):
+                        covered[match[1].upper()].add(repo)
+
+    for repo, fact, key in facts:
+        providers, consumers = sources[key], clients[key]
+        names = providers | consumers
+        scenarios = [s["id"] for s in policy["scenarios"] if covered[s["id"]] & names]
+        impact = {"providers": sorted(providers), "consumers": sorted(consumers),
+                  "scenarios": scenarios, "ambiguous": len(providers) > 1}
+        row = evidence.get((repo, fact["id"]))
+        if not row or any(row.get(k) != fact[k] for k in ("kind", "value", "path", "line")):
+            row = {**fact, "repo": repo, "passed": None, "reason": "等待同组提交的契约检查回执"}
+        yield {**row, "impact": impact}
+
+
+def failed_contracts(workspace, run):
+    """Re-check the archived group before showing its outstanding risks on a later design."""
+    risks = defaultdict(set)
+    if not (run.get("release_policy") and run.get("commit_group") and run.get("workflow")
+            and all(t.get("change") for t in run["tasks"])
+            and run["commit_group"] == commit_group(workspace, run["key"], run["tasks"])):
+        return risks
+    for stage, key in (("review", "integration_review"), ("test", "integration_validation")):
+        proof = run.get(key)
+        if proof and proof.get("passed") is False and _matches(run, stage, proof):
+            for row in _contract_rows(run, proof["contracts"]):
+                if row["passed"] is False:
+                    impact = row["impact"]
+                    for repo in impact["providers"] + impact["consumers"]:
+                        risks[repo].add(row["value"])
+    return risks
+
+
 def public(state, run, project):
     policy = run.get("release_policy")
     if not policy:
@@ -291,6 +367,6 @@ def public(state, run, project):
         results["deployment"] = {r["id"]: r["passed"] for r in latest["scenarios"]}
     scenarios = [{**s, **{k: results.get(k, {}).get(s["id"]) for k in ("review", "test", "deployment")}}
                  for s in policy["scenarios"]]
-    return {"group": group, "repositories": _repositories(state["workspace"], run), "contracts": contracts,
+    return {"group": group, "repositories": _repositories(state["workspace"], run), "contracts": list(_contract_rows(run, contracts)),
             "scenarios": scenarios, "releases": releases, "history": list(reversed(run.get("release_history", []))),
             "passed": False if errors else eligible(run) if "test" in results else None, "error": "；".join(errors)}

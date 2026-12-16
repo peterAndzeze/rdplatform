@@ -19,7 +19,7 @@ import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats
 import {navIcon, searchable, filterList, deliverySections} from "./navigation.js";
 import {catalogPanel, mergeDependencies} from "./service-catalog.js";
 import {completionCard, completionDialog, completionLabel, rehearsalOptions, rehearsalPanel} from "./manual-completion.js";
-import {activeRelease, bindCanaryOption, bindReuseOption, deploymentState, liveGroup, releaseEvidenceCard, releaseVerdict,
+import {activeRelease, bindCanaryOption, bindContractFilters, bindReuseOption, deploymentState, liveGroup, releaseEvidenceCard, releaseVerdict,
   reuseOption, serviceRollout, stagedPolicy, stagedServicesOption} from "./release-evidence.js";
 
 import {documentOrigin} from "./document-origin.js";
@@ -2066,6 +2066,7 @@ function render({followCapabilityLink = false} = {}) {
       input.setSelectionRange(query.caret, query.caret);
     }
   }
+  bindContractFilters(app);
   if (type && document.getElementById("confirm-type")) document.getElementById("confirm-type").value = type;
   if (metricOpen && page === "metrics") app.querySelector("[data-metric-help]").open = true;
   if (reviewsOpen) app.querySelector("[data-review-summary]")?.setAttribute("open", "");

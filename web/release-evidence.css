@@ -151,6 +151,54 @@
 .re-schema {background:#f5f8fc; padding:8px 10px; border-radius:7px; color:#39526c; font-size:12px}
 .re-schema-error {background:#fff4f1; color:#913725}
 .re-schema ul {width:100%; margin:0; padding-left:18px}
+.re-section:has(.re-contracts)>summary>span {text-wrap:balance}
+.re-contracts {container-type:inline-size}
+.re-filters {
+  display:flex; align-items:center; gap:9px; flex-wrap:wrap; position:sticky; top:0; z-index:1;
+  padding:9px 0; background:var(--paper); border-bottom:1px solid var(--edge); font-size:12px; color:var(--muted);
+}
+.re-filters input[type=search] {
+  flex:1 1 208px; width:100%; min-width:0; min-height:36px; padding:6px 10px; background:#f8fafd;
+  border:1px solid #d5deea; border-radius:8px; font-size:13px; color:var(--ink);
+}
+.re-filters input[type=search]:focus {background:white}
+.re-filters label {
+  display:inline-flex; align-items:center; gap:6px; min-height:34px; border-radius:7px; cursor:pointer;
+  padding:5px 9px; background:#fff4f1; color:#8b3021; font-weight:600;
+}
+.re-filters label:has(:checked) {box-shadow:inset 0 0 0 1px #cc6e5b; background:#ffebe6}
+.re-filters input[type=checkbox] {width:15px; height:15px; margin:0; accent-color:#983315}
+.re-filters .btn {margin-left:auto}
+.re-hint {padding:7px 0}
+.re-contract {gap:6px; grid-template-columns:minmax(0,1fr); padding:13px 0}
+.re-contract>div:first-child {justify-content:space-between}
+.re-contract>div:first-child b {min-width:0}
+.re-contract[data-result=failed]>div:first-child b,.re-contract[data-result=failed] p {color:#982d1d}
+.re-contract p {margin:0; font-size:12px}
+.re-statuses {display:flex; flex-wrap:wrap; gap:4px 16px; width:100%}
+.re-statuses code {display:inline-block; padding:0 5px; border-radius:4px; background:#fff; color:#29456b}
+.re-statuses .re-delta {background:#ffe1d7; color:#852a1b; font-weight:600}
+.re-impact {
+  display:grid; grid-template-columns:4em minmax(0,1fr); align-items:baseline; gap:4px 10px;
+  margin:0; font-size:12px; line-height:1.6;
+}
+.re-impact dt {color:var(--muted)}
+.re-impact dd {display:flex; align-items:center; flex-wrap:wrap; gap:4px; margin:0; color:var(--muted)}
+.re-impact dd span:not(.badge) {padding:1px 7px; background:#f0f4f8; color:#253d5d; border-radius:5px}
+.re-impact button {
+  padding:3px 8px; color:#234aa0; background:#eef4ff; border:1px solid #d6e4ff;
+  min-height:29px; border-radius:6px; font-weight:600;
+}
+.re-impact button:hover {background:#dfebff}
+.re-scenario:focus {background:#edf4ff; outline:2px solid #6286ee; outline-offset:-2px; border-radius:6px}
+@container (max-width:490px) {
+  .re-filters {gap:6px; padding:7px 0}
+  .re-filters:has(label) input[type=search] {flex-basis:100%}
+  .re-filters .btn {padding-inline:2px}
+  .re-impact button {min-height:34px}
+  .re-contract>div:first-child {flex-wrap:nowrap; align-items:start}
+  .re-contract .badge {flex-shrink:0}
+}
 .re-recovery {background:#f6f8fb; padding:7px 10px; border-radius:7px}
 .re-recovery code {font-size:12px}
 .re-scenario {grid-template-columns:minmax(0,1fr) repeat(3,64px)}

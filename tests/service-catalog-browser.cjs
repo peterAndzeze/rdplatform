@@ -117,16 +117,33 @@ async function main(){
     await dialog.getByLabel("需求原文").fill(source);
     await button("核对需求").click();
     await button("确认新建需求").click();
+    let previousRun;
     for (const version of [1,2]) {
       if (version===2){
         await button("创建修订").click();
         await dialog.getByLabel("需求原文").fill(source.replace("返还库存","仅返还未核销行的库存"));
         await button("保存",dialog).click();
+        await button("确认 v2").waitFor();
+        const draftURL=page.url();
+        await button("需求核对与设计").click();
+        const prior=dialog.locator("[data-migration-preview]");
+        await prior.getByText(/确认新版会归档上版交付/).waitFor();
+        await prior.getByRole("link",{name:"查看 v1 交付任务"}).click();
+        await page.getByRole("heading",{name:"交付中心",exact:true}).waitFor();
+        assert.equal(page.url(),url+"#delivery/"+previousRun);
+        await page.goto(draftURL);
       }
       await button("确认 v"+version).click();
       await page.getByText("当前已确认版本 v"+version,{exact:false}).first().waitFor();
       await button("需求核对与设计").click();
       const rows=dialog.locator("[data-design-row]");
+      const migration=dialog.locator("[data-migration-preview]");
+      if (version===2) {
+        await migration.waitFor();
+        assert.equal(await migration.locator('[data-migration-action="pending"]').count(),3);
+        assert.equal(await migration.locator("a").getAttribute("href"),"#delivery/"+previousRun);
+        assert.match(await migration.innerText(),/上版交付已归档/);
+      }
       await button("技术设计",dialog).click();
       await dialog.locator("#design-notes-title:focus").waitFor();
       await button("需求条目 · 3",dialog).click();
@@ -158,6 +175,17 @@ async function main(){
       await button("批准需求设计").click();
       await button("按设计启动真实交付").waitFor();
       if(version===2){
+        assert.equal(await migration.locator('[data-migration-state="pending"]').count(),3);
+        assert.equal(await migration.locator('[data-migration-action="change"]').count(),2);
+        assert.equal(await migration.locator('[data-migration-repo="order-api"]').getAttribute("data-migration-action"),"review");
+        await width(390);
+        await button("版本影响",dialog).click();
+        await take("migration-mobile");
+        await button("核对新版设计",migration).click();
+        await dialog.locator("#design-notes-title:focus").waitFor();
+        await width(1330);
+        await button("版本影响",dialog).click();
+        await take("migration-desktop");
         await dialog.locator("summary").filter({hasText:"场景与 PR 追溯"}).click();
         assert.equal(await dialog.locator(".sc-trace").count(),2);
         assert.equal(await dialog.locator(".sc-trace a").count(),0);
@@ -172,6 +200,7 @@ async function main(){
       const run=Object.values(data.runs).find(r=>r.version===version);
       assert.equal(run.requirement_design.catalog_sha256.length,64);
       assert.deepEqual(run.tasks.map(t=>t.repo),["order-api","stock","audit"]);
+      previousRun=run.key;
       if(version===1)await page.goto(url+"#requirements/"+run.requirement+"/1/overview");
     }
     assert.deepEqual(errors,[]);

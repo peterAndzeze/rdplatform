@@ -1,4 +1,4 @@
-"""Conservative comparison of inline JSON shapes on reviewed OpenAPI 3.0 routes."""
+"""Conservative comparison of local JSON shapes on reviewed OpenAPI 3.0 routes."""
 
 import json
 import re
@@ -12,6 +12,8 @@ PATH = "openapi.json"
 MAX_NODES = 512
 MAX_DEPTH = 12
 MAX_ISSUES = 8
+_LOCAL_SCHEMA = re.compile(r"#/components/schemas/([A-Za-z0-9_.-]{1,128})")
+_INVALID = (KeyError, TypeError, ValueError)
 
 
 def _unique(pairs):
@@ -41,7 +43,7 @@ def _read(repository, revision):
     if (not isinstance(spec, dict) or not re.fullmatch(r"3\.0\.[0-9]+", spec["openapi"])
             or not isinstance(spec["paths"], dict)):
         raise ValueError("expected OpenAPI 3.0")
-    return spec["paths"]
+    return spec
 
 
 class _Field(NamedTuple):
@@ -56,56 +58,89 @@ def _only(value, keys):
         raise ValueError("unsupported schema feature")
 
 
-def _collect(shape, path, fields, required=False, depth=0):
-    """Include root and array nodes to catch structural changes such as [] → object."""
-    if depth > MAX_DEPTH or len(fields) >= MAX_NODES:
-        raise ValueError("schema bounds")
-    kind = shape["type"]
-    if kind not in ("object", "array", "integer", "number", "string", "boolean"):
-        raise ValueError("unsupported type")
-    keys = {"type", "nullable", "title", "description", "example"}
-    keys.update({"object": {"properties", "required"}, "array": {"items"}}.get(kind, {"format"}))
-    _only(shape, keys)
-    fmt, nullable = shape.get("format", ""), shape.get("nullable", False)
-    if not isinstance(fmt, str) or type(nullable) is not bool or type(required) is not bool:
-        raise ValueError("malformed field")
-    fields[path] = _Field(kind, fmt, nullable, required)
-    if kind == "array":
-        _collect(shape["items"], path + "[]", fields, depth=depth + 1)
-    elif kind == "object":
-        properties, mandatory = shape["properties"], shape.get("required", [])
-        if (not isinstance(properties, dict) or not properties or not isinstance(mandatory, list)
-                or len(set(mandatory)) != len(mandatory) or set(mandatory) - properties.keys()):
-            raise ValueError("malformed object")
-        for name, child in properties.items():
-            if not re.fullmatch(r"[\w-]{1,80}", name):
-                raise ValueError("unsupported field name")
-            _collect(child, path + "." + name, fields, name in mandatory, depth + 1)
+class _InvalidPayload(ValueError):
+    """Only carry a verified request / HTTP status label into the receipt."""
 
 
-def _payload(body, direction):
-    request = direction == "请求"
-    _only(body, {"content", "description", "required"} if request else {"content", "description"})
-    _only(body["content"], {"application/json"})
-    media = body["content"]["application/json"]
-    _only(media, {"schema", "example", "examples"})
-    fields = {}
-    _collect(media["schema"], direction, fields, body.get("required", False))
-    return fields
+class _Reader:
+    """Read one reviewed operation with a shared expansion budget for all bodies."""
 
+    def __init__(self, spec, references):
+        self.spec = spec
+        self.references = references
+        self.remaining = 2 * MAX_NODES
 
-def _operation(paths, route):
-    method, path = route.split(" ", 1)
-    item = paths[path]
-    _only(item, {"get", "post", "put", "patch", "delete", "head", "options", "trace", "summary", "description"})
-    operation = item[method.lower()]
-    _only(operation, {"requestBody", "responses", "description", "summary", "operationId", "tags", "deprecated"})
-    request = _payload(operation["requestBody"], "请求") if "requestBody" in operation else {}
-    statuses = operation["responses"]
-    if not isinstance(statuses, dict) or any(not re.fullmatch(r"default|[1-5](?:[0-9]{2}|XX)", k) for k in statuses):
-        raise ValueError("unsupported response map")
-    response = _payload(statuses["200"], "响应")
-    return request, response
+    def _collect(self, shape, path, fields, required=False, depth=0, active=frozenset()):
+        # Include roots and array nodes to catch structural changes such as [] → object.
+        self.remaining -= 1
+        if self.remaining < 0 or depth > MAX_DEPTH or len(fields) >= MAX_NODES or not isinstance(shape, dict):
+            raise ValueError("schema bounds")
+        if "$ref" in shape:
+            _only(shape, {"$ref"})
+            match = _LOCAL_SCHEMA.fullmatch(shape["$ref"])
+            if not match or match[1] in active:
+                raise ValueError("unsupported or recursive reference")
+            name = match[1]
+            target = self.spec["components"]["schemas"][name]
+            self.references.add(name)
+            self._collect(target, path, fields, required, depth + 1, active | {name})
+            return
+        kind = shape["type"]
+        if kind not in ("object", "array", "integer", "number", "string", "boolean"):
+            raise ValueError("unsupported type")
+        keys = {"type", "nullable", "title", "description", "example"}
+        keys.update({"object": {"properties", "required"}, "array": {"items"}}.get(kind, {"format"}))
+        _only(shape, keys)
+        fmt, nullable = shape.get("format", ""), shape.get("nullable", False)
+        if not isinstance(fmt, str) or type(nullable) is not bool or type(required) is not bool:
+            raise ValueError("malformed field")
+        fields[path] = _Field(kind, fmt, nullable, required)
+        if kind == "array":
+            self._collect(shape["items"], path + "[]", fields, depth=depth + 1, active=active)
+        elif kind == "object":
+            properties, mandatory = shape["properties"], shape.get("required", [])
+            if (not isinstance(properties, dict) or not 0 < len(properties) <= MAX_NODES
+                    or not isinstance(mandatory, list) or len(mandatory) > len(properties)
+                    or len(set(mandatory)) != len(mandatory) or set(mandatory) - properties.keys()):
+                raise ValueError("malformed object")
+            for name, child in properties.items():
+                if not re.fullmatch(r"[\w-]{1,80}", name):
+                    raise ValueError("unsupported field name")
+                self._collect(child, path + "." + name, fields, name in mandatory, depth + 1, active)
+
+    def _payload(self, body, status=None):
+        direction = "请求" if status is None else "响应" if status == "200" else f"HTTP {status} 响应"
+        try:
+            _only(body, {"content", "description", "required"} if status is None else {"content", "description"})
+            if "description" in body and not isinstance(body["description"], str):
+                raise ValueError("invalid description")
+            if status is not None and status != "200" and "content" not in body:
+                if not body["description"].strip():
+                    raise ValueError("missing response description")
+                return {}
+            if status in ("204", "205"):
+                raise ValueError("unexpected response content")
+            _only(body["content"], {"application/json"})
+            media = body["content"]["application/json"]
+            _only(media, {"schema", "example", "examples"})
+            fields = {}
+            self._collect(media["schema"], direction, fields, body.get("required", False))
+            return fields
+        except _INVALID:
+            raise _InvalidPayload("HTTP 200 响应" if status == "200" else direction) from None
+
+    def operation(self, route):
+        method, path = route.split(" ", 1)
+        item = self.spec["paths"][path]
+        _only(item, {"get", "post", "put", "patch", "delete", "head", "options", "trace", "summary", "description"})
+        operation = item[method.lower()]
+        _only(operation, {"requestBody", "responses", "description", "summary", "operationId", "tags", "deprecated"})
+        request = self._payload(operation["requestBody"]) if "requestBody" in operation else {}
+        statuses = operation["responses"]
+        if not isinstance(statuses, dict) or not statuses or any(
+                not re.fullmatch(r"default|[1-5](?:[0-9]{2}|XX)", k) for k in statuses):
+            raise ValueError("unsupported response map")
+        return request, {k: self._payload(statuses[k], k) for k in sorted(statuses)}
 
 
 def _issues(old, new, request):
@@ -133,8 +168,35 @@ def _result(issues, count=0):
     return {"path": PATH, "passed": not issues, "checked": count, "issues": issues[:MAX_ISSUES]}
 
 
+def _compare_route(before, after, route):
+    references = set()
+    old_in, old_out = _Reader(before, references).operation(route)
+    new_in, new_out = _Reader(after, references).operation(route)
+    issues = list(_issues(old_in, new_in, True))
+    # New explicit codes can override an existing range or default response.
+    # An old client is not known to handle a changed status set.
+    for status in sorted(old_out.keys() ^ new_out.keys()):
+        action = "已删除" if status in old_out else "新增，需复核客户端处理"
+        issues.append(f"HTTP {status} 响应{action}")
+    for status, fields in old_out.items():
+        if status not in new_out:
+            continue
+        if bool(fields) != bool(new_out[status]):
+            action = "移除" if fields else "新增"
+            issues.append(f"HTTP {status} {action}响应正文")
+        else:
+            issues.extend(_issues(fields, new_out[status], False))
+    count = sum("." in key and not key.endswith("[]") for fields in (old_in, *old_out.values()) for key in fields)
+    result = _result(issues, count)
+    # Retain the original receipt for inline-only HTTP 200 so a historical
+    # review and a new test of the same commits still compare equal.
+    if references or list(old_out) != ["200"] or list(new_out) != ["200"]:
+        result.update(statuses=list(old_out), candidate_statuses=list(new_out), references=len(references))
+    return result
+
+
 def compare(repository, base, head, routes):
-    """Read both files once. Never resolve links, references or unreviewed endpoints."""
+    """Read both files once. Only follow in-document schema references on reviewed endpoints."""
     if not routes:
         return {}
     try:
@@ -149,12 +211,9 @@ def compare(repository, base, head, routes):
     results = {}
     for route in routes:
         try:
-            old_in, old_out = _operation(before, route)
-            new_in, new_out = _operation(after, route)
-        except (KeyError, TypeError, ValueError):
-            results[route] = _result(["接口定义缺失或超出支持范围，请核对内联 JSON 请求和 200 响应"])
-            continue
-        count = sum("." in key and not key.endswith("[]") for fields in (old_in, old_out) for key in fields)
-        issues = [*_issues(old_in, new_in, True), *_issues(old_out, new_out, False)]
-        results[route] = _result(issues, count)
+            results[route] = _compare_route(before, after, route)
+        except _InvalidPayload as error:
+            results[route] = _result([f"{error} 定义无效或超出支持范围，请核对正文和文档内的组件引用"])
+        except _INVALID:
+            results[route] = _result(["接口定义缺失或超出支持范围，请核对请求和响应状态声明"])
     return results

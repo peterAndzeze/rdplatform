@@ -454,3 +454,83 @@ test("a missing field count stays pending, and duplicate failure reasons display
   item.schema={passed:false,checked:1,issues:[item.reason],path:"openapi.json"};
   assert.equal(releaseEvidenceCard(data,ui).split(item.reason).length,2);
 });
+
+function contractRun() {
+  const data=run();
+  data.status="tracked_verified";
+  const view=data.release_evidence;
+  view.releases=[];
+  view.contracts[0].impact={providers:["stock"],consumers:["store-order"],scenarios:["AC-03"],ambiguous:false};
+  view.contracts[0].schema={path:"openapi.json",passed:true,checked:7,issues:[],
+    statuses:["201","409","default"],candidate_statuses:["201","409","default"],references:2};
+  return data;
+}
+
+test("contract details tie the baseline and candidate statuses to consumers and recheck suggestions",()=>{
+  const data=contractRun(),html=releaseEvidenceCard(data,ui);
+  for(const word of ["基线响应","候选响应","201","409","default","引用 2 项","7 个字段","提供方","消费方",
+    'data-contract-scenario="AC-03"',"建议复验",'data-scenario="AC-03"','id="release-contracts"',
+    'data-result="passed"',"交付前核对通过"]) assert.ok(html.includes(word),word);
+  assert.match(html,/消费方[\s\S]*?store-order/);
+  assert.doesNotMatch(html,/实际调用|建议复验已通过|未匹配|只看失败/);
+});
+
+test("failed contracts appear first, status set drift blocks success and filter includes every row",()=>{
+  const data=contractRun(),row=data.release_evidence.contracts[0];
+  data.release_evidence.contracts.push({...row,id:"removed",value:"GET /refund",
+    schema:{...row.schema,candidate_statuses:["201","default"]}});
+  const html=releaseEvidenceCard(data,ui);
+  assert.ok(html.indexOf("GET /refund") < html.indexOf("POST /return"));
+  for(const word of ["只看失败","data-contract-failures","data-contract-reset",'data-result="failed"',
+    "1 项失败","交付前核对失败","字段不兼容"]) assert.ok(html.includes(word),word);
+  assert.doesNotMatch(releaseVerdict(data,String),/联调通过/);
+  assert.equal(row.value,"POST /return");
+});
+
+test("incomplete, unsorted, duplicate or malformed OpenAPI projections stay unverified",()=>{
+  for(const change of [{unknown:true},{statuses:null},{references:undefined},{references:2049},{references:-1},{references:true},
+    {statuses:[201]}, {candidate_statuses:[]},{statuses:["201","201"]},{statuses:["409","201"]},
+    {statuses:["200\n"]},{candidate_statuses:["<img>"]},{issues:""},{path:"other.json"}]) {
+    const data=contractRun(),row=data.release_evidence.contracts[0];
+    Object.assign(row.schema,change);
+    row.reason="已核对且确认兼容";
+    const html=releaseEvidenceCard(data,ui);
+    assert.match(html,/待核实/);
+    assert.doesNotMatch(html,/交付前核对通过|字段兼容|已核对且确认兼容|<img>|1\/1 通过|undefined|NaN/);
+    assert.doesNotMatch(releaseVerdict(data,String),/联调通过/);
+  }
+});
+
+test("missing links, ambiguous providers and incomplete impact metadata never invent calls or scenarios",()=>{
+  const data=contractRun(),row=data.release_evidence.contracts[0];
+  row.impact={providers:[],consumers:[],scenarios:[],ambiguous:false};
+  const empty=releaseEvidenceCard(data,ui);
+  assert.match(empty,/未匹配提供方/);
+  assert.match(empty,/未匹配消费方/);
+  assert.match(empty,/未关联场景/);
+  row.impact={providers:["stock","stock-2"],consumers:["<img>"],scenarios:["AC-77"],ambiguous:true};
+  const multiple=releaseEvidenceCard(data,ui);
+  assert.match(multiple,/多个提供方待核实/);
+  assert.match(multiple,/&lt;img&gt;/);
+  assert.doesNotMatch(multiple,/data-contract-scenario="AC-77"|<img>/);
+  for(const change of [{providers:"stock"},{ambiguous:null},{ambiguous:true},{consumers:[false]},
+    {scenarios:['AC-77" autofocus']},{scenarios:["AC-03","AC-03"]}]) {
+    const invalid=contractRun();
+    Object.assign(invalid.release_evidence.contracts[0].impact,change);
+    const html=releaseEvidenceCard(invalid,ui);
+    assert.match(html,/影响范围待核实/);
+    assert.doesNotMatch(html,/交付前核对通过|1\/1 通过|autofocus/);
+  }
+});
+
+test("a frozen event before the first receipt distinguishes planned scope from static checks",()=>{
+  const data=contractRun(),row=data.release_evidence.contracts[0];
+  delete row.schema;
+  Object.assign(row,{passed:null,kind:"publish",value:"orders.cancelled",reason:"等待核对"});
+  const html=releaseEvidenceCard(data,ui);
+  assert.match(html,/发布事件 · orders.cancelled/);
+  assert.match(html,/等待核对/);
+  assert.match(html,/data-result="pending"/);
+  assert.match(html,/建议复验/);
+  assert.doesNotMatch(html,/交付前核对通过|仅核对静态声明|仅静态声明/);
+});

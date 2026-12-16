@@ -5,7 +5,7 @@ import re
 from collections import Counter, defaultdict, deque
 from hashlib import sha256
 
-from . import access, remote_pr, requirement_review
+from . import access, iteration, release_evidence, remote_pr, requirement_review
 from .coordination import commit_group
 from .domain import PlatformError
 from .git_workspace import GIT_OBJECT_ID
@@ -218,16 +218,94 @@ def _paths(affected, tasks):
     return paths
 
 
+def _intact(plan):
+    frozen = {k: v for k, v in plan.items() if k not in {"sha256", "approved_at", "approved_by", "status"}}
+    return sha256(json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()).hexdigest() == plan.get("sha256")
+
+
+def _task_progress(workspace, run, task):
+    """Describe the recorded task only. No Git reads, checkout or claim of reusability."""
+    if task is None:
+        return "new", None
+    change = task.get("change")
+    if change is None:
+        return "pending", None
+    commit, base = change.get("commit"), task["base"]
+    if (any(not isinstance(oid, str) or not GIT_OBJECT_ID.fullmatch(oid) for oid in (base, commit))
+            or len(commit) != len(base) or commit == base
+            or change.get("repo") != task["repo"] or change.get("base") != base):
+        return "unverified", None
+    if "candidate_ref" not in change:
+        return "recorded", commit
+    if change["candidate_ref"] != f"refs/ai-rd/{workspace}/{run['key']}/{commit}":
+        return "unverified", None
+    return "candidate", commit
+
+
+def _migration_actions(before, after):
+    original = {t["repo"]: t for t in before["tasks"]}
+    current = {t["repo"]: t for t in after["tasks"]}
+    actions = {}
+    for repo in original.keys() - current.keys():
+        actions[repo] = ("remove", "新版未纳入此仓，请核对遗留改动与未关闭的 PR")
+    for repo, task in current.items():
+        if repo not in original:
+            actions[repo] = ("new", "新版新增仓库，需核对负责人、基线和联调范围")
+        elif any(before.get(k) != after.get(k) for k in ("compatibility", "release", "catalog_sha256")):
+            actions[repo] = ("change", "兼容策略、发布说明或服务证据有变化")
+        elif any(task.get(k) != original[repo].get(k) for k in ("git_source", "baseline", "requires")):
+            actions[repo] = ("change", "仓库来源、基线或依赖有变化")
+        elif iteration._scope(before, repo) != iteration._scope(after, repo):
+            actions[repo] = ("change", "采纳条款、适用仓库或核对结论有变化")
+    paths = _paths(sorted(actions), current)
+    for repo in current.keys() - actions.keys():
+        if repo in paths:
+            actions[repo] = ("retest", "上游变化，需重新联调 · " + " → ".join(paths[repo]))
+        else:
+            actions[repo] = ("review", "设计范围无变化，仍需核对实际进度和提交")
+    return actions
+
+
+def _migration(state, sides, items, designs, delivery):
+    """Preview only the exact authorized prior run, even before the new design is ready."""
+    key = delivery["previous"]["run"]
+    if not key or designs["previous"] != "approved" or items["previous"] is None:
+        return None
+    old = state["runs"][key]
+    previous = sides["previous"][1]["plan"]
+    tasks = {t["repo"]: t for t in old["tasks"]}
+    if (old.get("requirement_design") != previous or not _intact(previous)
+            or len(tasks) != len(old["tasks"]) or len(tasks) != len(previous["tasks"])
+            or any(t["repo"] not in tasks or tasks[t["repo"]]["base"] != t["baseline"]
+                   or tasks[t["repo"]].get("git_source") != t.get("git_source") for t in previous["tasks"])):
+        return None
+    current = (sides["current"][1] or {}).get("plan")
+    ready = (designs["current"] in {"approved", "draft"} and _intact(current)
+             and items["current"] is not None
+             and all(row["decision"] in {"adopted", "dismissed"} for row in items["current"]))
+    actions = _migration_actions(previous, current) if ready else {}
+    risks = release_evidence.failed_contracts(state["workspace"], old)
+    rows = []
+    for repo in dict.fromkeys([*tasks, *sorted(actions)]):
+        task = tasks.get(repo)
+        progress, commit = _task_progress(state["workspace"], old, task)
+        action, reason = actions.get(repo, ("pending", "待核对条款并保存最新设计"))
+        if risks.get(repo) and action == "review":
+            action, reason = "retest", "上版关联契约未通过，需核对改动并重新联调"
+        rows.append({"repo": repo, "task": (task or {}).get("id"), "state": progress,
+                     "failed_contracts": sorted(risks.get(repo, ())),
+                     "commit": commit, "action": action, "reason": reason})
+    status = {"superseded": "archived", "released": "released"}.get(old["status"], "active")
+    return {"run": key, "status": status, "repositories": rows}
+
+
 def _matching_prs(state, evidence, design, sheet):
     """PR links require both authenticated group receipts and the exact approved design."""
     if design != "approved" or not evidence["prs"]:
         return {}
     plan = sheet["plan"]
     run = state["runs"][evidence["run"]]
-    if run.get("requirement_design") != plan:
-        return {}
-    frozen = {k: v for k, v in plan.items() if k not in {"sha256", "approved_at", "approved_by", "status"}}
-    if sha256(json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != plan.get("sha256"):
+    if run.get("requirement_design") != plan or not _intact(plan):
         return {}
     prs = {p["repo"]: p for p in evidence["prs"]}
     if set(prs) != {r["repo"] for r in plan["tasks"]} or len(prs) != len(plan["tasks"]):
@@ -306,4 +384,5 @@ def project(state, actor, project, req, current, current_sheet, current_review):
     scenarios, downstream = _scenario_trace(state, sides, items, tasks, designs, delivery, clauses, repositories["affected"])
     return {"previous_version": previous["number"] if previous else None, "current_version": current["number"],
             "scenarios": scenarios, "downstream": downstream,
+            "migration": _migration(state, sides, items, designs, delivery),
             "clauses": clauses, "repositories": repositories, "designs": designs, "delivery": delivery, "gaps": gaps}

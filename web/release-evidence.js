@@ -1,4 +1,4 @@
-import {searchable} from "./navigation.js";
+import {filterList, searchable} from "./navigation.js";
 
 export function stagedServicesOption(run, retry) {
   if (retry || run.workflow || !run.release_evidence || !run.requirement_design || !(run.tasks?.length >= 2)) return "";
@@ -187,42 +187,191 @@ function migrationRow(row,{esc,key}) {
   </div>`;
 }
 
+function uniqueList(rows, valid) {
+  return Array.isArray(rows) && rows.every(value=>typeof value==="string" && valid(value))
+    && new Set(rows).size===rows.length;
+}
+
+function validStatuses(rows) {
+  return uniqueList(rows,code=>/^(?:default|[1-5](?:[0-9]{2}|XX))$/.test(code))
+    && rows.length>0 && rows.length<=506 && rows.every((code,i)=>!i || rows[i-1]<code);
+}
+
+function statusCoverage(schema) {
+  const basic=["path","checked","passed","issues"], extra=["statuses","candidate_statuses","references"];
+  const keys=Object.keys(schema);
+  if (keys.some(key=>!basic.includes(key) && !extra.includes(key))) return "invalid";
+  if (!extra.some(key=>Object.hasOwn(schema,key))) return "legacy";
+  const {statuses,candidate_statuses:next,references}=schema;
+  if (!validStatuses(statuses) || !validStatuses(next) || !Number.isSafeInteger(references)
+      || references<0 || references>2048) return "invalid";
+  return statuses.join()===next.join() ? "same" : "changed";
+}
+
+function validImpact(impact) {
+  const named = name=>name.trim().length>0;
+  return impact && uniqueList(impact.providers,named) && uniqueList(impact.consumers,named)
+    && uniqueList(impact.scenarios,id=>/^AC-[0-9]{1,8}$/.test(id)) && impact.ambiguous===(impact.providers.length>1);
+}
+
 function fieldStatus(schema) {
-  if (schema.passed===false || schema.issues?.length) return false;
-  if (schema.passed===true && Number.isSafeInteger(schema.checked) && schema.checked>=0 &&
-      Array.isArray(schema.issues)) return true;
+  if (!schema) return null;
+  const coverage=statusCoverage(schema);
+  if (schema.passed===false || schema.issues?.length || coverage==="changed") return false;
+  if (schema.passed===true && schema.path==="openapi.json" && Number.isSafeInteger(schema.checked)
+      && schema.checked>=0 && Array.isArray(schema.issues) && coverage!=="invalid") return true;
   return null;
 }
 
 function contractStatus(row) {
-  if (!row.schema || row.passed===false) return row.passed;
-  const fields = fieldStatus(row.schema);
-  return fields === true ? row.passed : fields;
+  if (row.passed===false) return false;
+  if (Object.hasOwn(row,"schema")) {
+    const fields = fieldStatus(row.schema);
+    if (fields!==true) return fields;
+  }
+  if (Object.hasOwn(row,"impact") && !validImpact(row.impact)) return null;
+  return row.passed===true ? true : null;
 }
 
-function schemaResult(schema,esc) {
-  if (!schema) return '<small>仅核对静态声明，未验证字段兼容性。</small>';
+function statuses(schema) {
+  const coverage=statusCoverage(schema);
+  if (coverage==="legacy") return "";
+  if (coverage==="invalid") return '<span>响应范围及引用待核实</span>';
+  const {statuses:base,candidate_statuses:next,references}=schema;
+  const codes=(rows,other)=>rows.map(code=>other.includes(code) ? `<code>${code}</code>`
+    : `<code class="re-delta">${code}</code>`).join(" ");
+  return `<div class="re-statuses">
+    <span>基线响应 ${codes(base,next)}</span><span>候选响应 ${codes(next,base)}</span>
+    <span>引用 ${references} 项</span>
+  </div>`;
+}
+
+function schemaResult(row,esc) {
+  const schema=row.schema;
+  if (!schema) {
+    if (Object.hasOwn(row,"schema")) return '<small>字段回执待核实</small>';
+    return typeof row.passed==="boolean" ? '<small>仅核对静态声明，未验证字段兼容性。</small>' : "";
+  }
   const passed = fieldStatus(schema);
   const issues = Array.isArray(schema.issues) ? schema.issues : [];
   const count = Number.isSafeInteger(schema.checked) && schema.checked>=0 ? ` · 核对 ${schema.checked} 个字段` : "";
   return `<div class="re-schema${passed===false ? " re-schema-error" : ""}">
-    ${verdict(passed,"字段兼容","字段不兼容")}<span>${esc(schema.path)}${count}</span>
+    ${passed===null ? tag("字段回执待核实","warning") : verdict(passed,"字段兼容","字段不兼容")}<span>${esc(schema.path)}${count}</span>
+    ${statuses(schema)}
     ${issues.length ? `<ul>${issues.map(problem=>`<li>${esc(problem)}</li>`).join("")}</ul>` : ""}
   </div>`;
 }
 
-function contract(row, {esc}) {
-  const reason = row.schema?.issues?.includes(row.reason) ? "" : row.reason;
-  return `<div class="re-item" data-list-row>
-    <div><b>${esc(kinds[row.kind] ?? "契约")} · ${esc(row.value)}</b>${verdict(contractStatus(row))}</div>
+function impactResult(row,scenarioIds,esc) {
+  if (!Object.hasOwn(row,"impact")) return "";
+  if (!validImpact(row.impact)) return '<small>影响范围待核实</small>';
+  const {providers,consumers,scenarios,ambiguous}=row.impact;
+  const repos=list=>list.map(name=>`<span>${esc(name)}</span>`).join("");
+  const links=scenarios.map(id=>scenarioIds.has(id)
+    ? `<button type="button" data-contract-scenario="${id}" aria-label="核对 ${id} 验收回执">${id} ↓</button>`
+    : `<span>${id}</span>`).join("");
+  return `<dl class="re-impact">
+    <dt>提供方</dt><dd>${repos(providers) || "未匹配提供方"}
+      ${ambiguous ? tag("多个提供方待核实","warning") : ""}</dd>
+    <dt>消费方</dt><dd>${repos(consumers) || "未匹配消费方"}</dd>
+    <dt>建议复验</dt><dd>${links || "未关联场景"}</dd>
+  </dl>`;
+}
+
+function contract(row, scenarioIds, esc) {
+  const status=contractStatus(row);
+  const result=status===false ? "failed" : status===true ? "passed" : "pending";
+  const issues = Array.isArray(row.schema?.issues) ? row.schema.issues : [];
+  const reason = issues.includes(row.reason) || (row.passed===true && status!==true) ? "" : row.reason;
+  return `<div class="re-item re-contract" data-result="${result}" data-list-row>
+    <div><b>${esc(kinds[row.kind] ?? "契约")} · ${esc(row.value)}</b>${verdict(status)}</div>
     <small>${esc(row.repo)} · ${esc(row.path)}${positive(row.line) ? ` · 第 ${row.line} 行` : ""}</small>
     ${reason ? `<p>${esc(reason)}</p>` : ""}
-    ${schemaResult(row.schema,esc)}
+    ${schemaResult(row,esc)}
+    ${impactResult(row,scenarioIds,esc)}
   </div>`;
 }
 
+function contractsView(contracts,scenarios,failed,{esc}) {
+  if (!contracts.length) return '<p class="micro">尚无契约检查回执。</p>';
+  const scenarioIds=new Set(scenarios.map(row=>row.id));
+  const rejected=[], others=[];
+  for (const row of contracts) (contractStatus(row)===false ? rejected : others).push(row);
+  const rows=[...rejected,...others];
+  return `<div class="re-contracts" data-search-area>
+    <div class="re-filters">
+      <input type="search" id="release-contracts" data-list-search autocomplete="off" maxlength="100"
+        placeholder="仓库、接口、场景、状态码或字段" aria-label="搜索仓库、接口、事件、场景、状态码或字段">
+      ${failed ? `<label><input type="checkbox" data-contract-failures>只看失败 (${failed})</label>` : ""}
+      <span role="status" aria-live="polite"></span>
+      <button type="button" class="btn small subtle" data-contract-reset>清空筛选</button>
+    </div>
+    ${contracts.some(row=>row.impact) ? '<small class="re-hint">根据冻结设计匹配仓库和场景。实际结果请核对联调回执。</small>' : ""}
+    ${rows.map(row=>contract(row,scenarioIds,esc)).join("")}
+    <p class="empty" data-no-match hidden>没有匹配的契约，请更换关键词或清空筛选。</p>
+  </div>`;
+}
+
+// The workflow refresh replaces the DOM. Keep only the checkbox for this commit group.
+const failuresOnly=new WeakMap();
+export function bindContractFilters(root) {
+  const area=root.querySelector(".re-contracts");
+  if (!area) {
+    failuresOnly.delete(root);
+    return;
+  }
+  const query=area.querySelector("#release-contracts"), failures=area.querySelector("[data-contract-failures]");
+  const group=area.closest(".release-evidence").querySelector(".re-current code").textContent;
+  const apply=()=>{
+    filterList(query);
+    failuresOnly.delete(root);
+    if (failures?.checked) {
+      failuresOnly.set(root,group);
+      let count=0;
+      for (const row of area.querySelectorAll(".re-contract")) {
+        if (row.dataset.result!=="failed") row.hidden=true;
+        if (!row.hidden) count++;
+      }
+      area.querySelector("[role=status]").textContent=`${count} 项`;
+      area.querySelector("[data-no-match]").hidden=count!==0;
+    }
+    area.closest(".re-body").scrollTop=0;
+  };
+  if (failures && failuresOnly.get(root)===group) {
+    failures.checked=true;
+    apply();
+  } else failuresOnly.delete(root);
+  query.addEventListener("input",event=>{
+    // The shared search handler does not apply the failure constraint.
+    event.stopPropagation();
+    apply();
+  });
+  failures?.addEventListener("change",apply);
+  area.querySelector("[data-contract-reset]").addEventListener("click",()=>{
+    query.value="";
+    if (failures) failures.checked=false;
+    apply();
+    query.focus();
+  });
+  area.addEventListener("click",event=>{
+    const id=event.target.closest("[data-contract-scenario]")?.dataset.contractScenario;
+    if (!id) return;
+    const card=area.closest(".release-evidence");
+    const target=[...card.querySelectorAll(".re-scenario")].find(node=>node.dataset.scenario===id);
+    if (!target) return;
+    if (target.hidden) {
+      const search=card.querySelector("#release-scenarios");
+      search.value="";
+      filterList(search);
+    }
+    target.closest("details").open=true;
+    target.focus({preventScroll:true});
+    target.scrollIntoView({block:"center"});
+  });
+}
+
 function scenario(row, {esc}) {
-  return `<div class="re-scenario" data-list-row>
+  return `<div class="re-scenario" tabindex="-1" data-scenario="${esc(row.id)}" data-list-row>
     <div><b>${esc(row.id)}</b> ${esc(row.title)}</div>
     ${Object.entries(stages).map(([key,label]) => `<span><small>${label}</small>${verdict(row[key])}</span>`).join("")}
   </div>`;
@@ -479,7 +628,7 @@ export function releaseVerdict(run, fallback) {
     const [state, tone] = deploymentState(current);
     return tag(current.status === "passed" && tone === "success" ? "测试部署通过" : state, tone);
   }
-  return evidence.passed === true ? tag("联调通过 · 待部署","info") : tag("待核对");
+  return evidence.passed === true && evidence.contracts?.length && evidence.contracts.every(row=>contractStatus(row)===true) ? tag("联调通过 · 待部署","info") : tag("待核对");
 }
 
 function recoveryNote(release, esc, route) {
@@ -508,7 +657,7 @@ export function releaseEvidenceCard(run, ui) {
   const fields = contracts.filter(c => c.schema).length;
   const contractSummary = contracts.length ? [
     `${verified}/${contracts.length} 通过`,
-    fields ? `字段检查 ${fields} 项` : "仅静态声明",
+    fields ? `字段检查 ${fields} 项` : failed || verified ? "仅静态声明" : "等待核对",
     failed ? `${failed} 项失败` : ""
   ].filter(Boolean).join(" · ") : "待核对";
   const latest = releases.find(r=>r.group===group);
@@ -523,7 +672,7 @@ export function releaseEvidenceCard(run, ui) {
     ${section(id,"01","提交与 PR / CI", coverage,
       repositories.map(row=>repository(row,ui)).join("") || '<p class="micro">未收到同组仓库回执。</p>', true)}
     ${section(id,"02","接口契约",contractSummary,
-      filterable(contracts,contract,ui,"release-contracts","搜索仓库、接口或事件","尚无契约检查回执。"), failed > 0)}
+      contractsView(contracts,scenarios,failed,ui), failed > 0 || verified < contracts.length)}
     ${section(id,"03","验收场景", scenarios.length ? `双岗通过 ${checked}/${scenarios.length}` : "待核对",
       filterable(scenarios,scenario,ui,"release-scenarios","搜索场景编号或标题","尚无场景回执。"), scenarios.length > 0)}
     ${releases.length ? section(id,"04","发布与回滚",`${releases.length} 次部署`,
@@ -534,7 +683,7 @@ export function releaseEvidenceCard(run, ui) {
       <a href="${route}release">查看部署与基线 →</a>
     </div>
   </div>`;
-  const passed = failed || evidence.passed===false ? false : verified===contracts.length ? evidence.passed : null;
+  const passed = failed || evidence.passed===false ? false : contracts.length && verified===contracts.length ? evidence.passed : null;
   const outcome = latest && Object.hasOwn(deployments,latest.status)
     ? tag(...deploymentState(latest)) : verdict(passed,"交付前核对通过","交付前核对失败");
   return card("跨仓验收", body, outcome,

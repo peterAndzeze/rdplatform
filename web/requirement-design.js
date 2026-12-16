@@ -262,6 +262,34 @@ function impactDelivery(version, evidence, {esc, table}) {
     ])) : ""}</div>`;
 }
 
+const migrationStates = {pending:"未完成", candidate:"已有候选提交", recorded:"已登记提交", unverified:"提交待核实", new:"无上版任务"};
+const migrationActions = {pending:"待补设计", change:"按新版重做", retest:"下游复验", remove:"移除待核对", new:"新建任务", review:"无变化待核对"};
+
+function migrationPreview(preview, previous, {esc}) {
+  if (!preview?.repositories?.length || !preview.run) return "";
+  const rows = preview.repositories;
+  const warning = preview.status === "active" ? "确认新版会归档上版交付，请先核对未完成的工作。"
+    : preview.status === "archived" ? "上版交付已归档。" : "上版已完成。";
+  const unsubmitted = rows.filter(r => r.state === "pending").length;
+  const blocked = rows.filter(r => r.failed_contracts?.length).length;
+  const changed = rows.filter(r => r.action === "change" || r.action === "retest").length;
+  return `<details class="details" data-migration-preview open>
+    <summary>任务迁移预览 · 上版未提交 ${unsubmitted}${blocked ? ` · 契约失败涉及 ${blocked} 仓` : ""} · 重做或复验 ${changed}</summary>
+    <p class="${preview.status === "active" ? "sc-warn" : "micro"}">${warning}本页仅供核对，不迁移任务或复用提交。</p>
+    ${rows.map(row => `<div class="rail-item" data-migration-repo="${esc(row.repo)}"
+        data-migration-state="${esc(row.state)}" data-migration-action="${esc(row.action)}">
+      <div class="sc-edge"><b>${esc(row.repo)}</b>
+        <span class="sc-kind${row.action === "retest" ? " sc-subscribe" : ""}">${migrationActions[row.action] ?? "待核对"}</span>
+        <small>${row.task ? esc(row.task)+" · " : ""}${migrationStates[row.state] ?? "进度待核实"}</small>
+        ${row.commit ? `<code title="${esc(row.commit)}">${esc(row.commit.slice(0,12))}</code>` : ""}</div>
+      <div class="micro">${esc(row.reason)}</div>
+      ${row.failed_contracts?.length ? `<div class="sc-warn">上版契约失败涉及本仓 · ${esc(row.failed_contracts.join("、"))}
+        <a href="#delivery/${encodeURIComponent(preview.run)}/section/acceptance">核对失败回执</a></div>` : ""}</div>`).join("")}
+    <div class="actions"><a href="#delivery/${encodeURIComponent(preview.run)}">查看 v${esc(previous)} 交付任务</a>
+      <button type="button" class="btn small" data-design-jump="design-notes-title">核对新版设计</button></div>
+  </details>`;
+}
+
 function requirementImpactPanel(impact, version, ui) {
   if (impact?.current_version !== version) return "";
   const {esc, table} = ui;
@@ -275,6 +303,7 @@ function requirementImpactPanel(impact, version, ui) {
   return `<section aria-labelledby="requirement-impact-title"><h3 id="requirement-impact-title">版本影响与证据</h3>
     <p class="micro">${previous == null ? "没有上一版本" : `${esc(oldLabel)} ${esc(impactDesignStates[designs.previous] ?? "状态未记录")} · `}
       ${esc(currentLabel)} ${esc(impactDesignStates[designs.current] ?? "状态未记录")}</p>
+    ${migrationPreview(impact.migration, previous, ui)}
     <details class="details" open><summary>采纳条目变化 · 新增 ${clauses.added.length} · 移除 ${clauses.removed.length} · 变更 ${clauses.changed.length}</summary>
       ${clauseRows.length ? table(["变化", oldLabel, currentLabel], clauseRows) : '<p class="micro">暂无可对照的采纳条目变化。</p>'}
       ${clauses.unchanged ? `<p class="micro">另有 ${esc(clauses.unchanged)} 项保持一致。</p>` : ""}</details>
