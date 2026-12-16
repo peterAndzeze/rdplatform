@@ -6,7 +6,10 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const fs = require("node:fs");
 const qa = process.env.RD_QA_DIR;
-const withDiagram = process.argv.includes("--drawing");
+const withOrderBoard = process.argv.includes("--order-board");
+const withDiagram = withOrderBoard || process.argv.includes("--drawing");
+const expiredNode=withOrderBoard?"n18":"n7";
+const expiredLabel=withOrderBoard?"AC-03 过期解绑不返券":"过期只关闭绑定";
 const script = `
 import json, tempfile, signal, secrets
 from rdplatform.domain import Actor, CASE_V2, REPOS
@@ -48,7 +51,30 @@ const call=async(page,action,trigger,expected=200)=>{
 };
 async function shot(page,name) {
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth+1));
-  if(qa) await page.screenshot({path:path.join(qa,(withDiagram?"board-":"collab-")+name+".png"),animations:"disabled"});
+  if(qa) await page.screenshot({path:path.join(qa,(withOrderBoard?"order-":withDiagram?"board-":"collab-")+name+".png"),animations:"disabled"});
+}
+async function checkOrderBoard(page,board) {
+  const {orderBoard}=await import("../web/order-board.js");
+  const expected=orderBoard();
+  const updated=expected.nodes.find(n=>n.id===expiredNode);
+  updated.label=expiredLabel;
+  assert.deepEqual(board,expected);
+  const scenarios=board.nodes.flatMap(n=>n.label.match(/AC-[0-9]{2}/g)||[]).sort();
+  assert.deepEqual(scenarios,["AC-01","AC-02","AC-03","AC-04","AC-05","AC-06"]);
+  // Compare renderer output in the same browser engine. Node and Chrome can
+  // round the final bit of a diagonal arrow's atan2 differently.
+  const svg=await page.evaluate(async graph=>(await import("/drawing.js")).drawingSVG(graph),board);
+  assert.equal(await page.locator("[data-diagram] [data-node]").count(),board.nodes.length);
+  assert.equal(await page.locator("[data-diagram] [data-edge]").count(),board.edges.length);
+  return {scenarios,svg};
+}
+async function captureOrderBoard(page) {
+  await page.locator("[data-draw=fit]").click();
+  await shot(page,"complete");
+  const [download]=await Promise.all([page.waitForEvent("download"),page.locator("[data-draw=download]").click()]);
+  const svg=fs.readFileSync(await download.path(),"utf8");
+  if(qa) fs.writeFileSync(path.join(qa,"order-complete.svg"),svg);
+  return svg;
 }
 (async()=>{
  try {
@@ -71,15 +97,16 @@ async function shot(page,name) {
   }
   A=await login(a); B=await login(b);
   const world=async page=>(await page.request.get(origin+"/api/workspace")).json();
+  let exported;
   phase="起草";
   await A.goto(origin+"/#requirements/REQ-042/1/overview");
   await A.getByRole("link",{name:"编写文档",exact:true}).click();
   if(withDiagram){
     await field(A,3).click();
     await doc(A,"drawing").click();
-    await A.locator(".draw-template").selectOption("store");
+    await A.locator(".draw-template").selectOption(withOrderBoard?"storeV2":"store");
     await A.locator("[data-draw=apply]").click();
-    await field(A,4).fill("取消订单与返券");
+    await field(A,4).fill(withOrderBoard?"门店订单部分取消 v2 · 订单、库存与营销":"取消订单与返券");
   }
   const initial=await call(A,"save_document",()=>doc(A,"save").click());
   await version(A,1);
@@ -99,10 +126,15 @@ async function shot(page,name) {
   phase="异块并发合并";
   const lines=source.split("\n");
   if(withDiagram) {
-    assert.ok(commented.comments[0].quote.includes("n5 → n7（否）"));
+    assert.ok(commented.comments[0].quote.includes(withOrderBoard?"n16 → n18（等于或晚于）":"n5 → n7（否）"));
     await A.locator("[data-diagram]").click();
-    await A.locator(".draw-dialog [data-node=n7]").click();
-    await A.locator(".draw-label").fill("过期只关闭绑定");
+    await A.locator(".draw-dialog [data-node="+expiredNode+"]").click();
+    await A.locator(".draw-label").fill(expiredLabel);
+    if (withOrderBoard) {
+      await A.locator(".draw-label").press("Enter");
+      await A.locator(".draw-canvas").click({position:{x:15,y:35}});
+      exported=await captureOrderBoard(A);
+    }
     await A.locator("[data-draw=apply]").click();
   }
   await field(A,1).fill(lines.slice(1,3).join("\n"));
@@ -113,8 +145,14 @@ async function shot(page,name) {
   assert.equal(updated.version,3);
   if(withDiagram){
     const graph=updated.blocks[4].drawing;
-    assert.equal(graph.nodes.find(node=>node.id==="n7").label,"过期只关闭绑定");
+    assert.equal(graph.nodes.find(node=>node.id===expiredNode).label,expiredLabel);
     proof.diagram={nodes:graph.nodes.length,edges:graph.edges.length,anchored:true};
+    if (withOrderBoard) {
+      const {scenarios,svg}=await checkOrderBoard(B,graph);
+      assert.equal(exported,svg);
+      proof.diagram.cases=scenarios;
+      proof.diagram.svg=true;
+    }
   }
   assert.deepEqual(updated.blocks.slice(0,4).map(row=>row.type),["heading1","paragraph","heading2","paragraph"]);
   assert.equal(updated.blocks.slice(0,4).map(row=>({heading1:"# ",heading2:"## "}[row.type]||"")+row.text).join("\n"),source);
@@ -199,6 +237,11 @@ async function shot(page,name) {
   await A.locator(".docs-version").filter({hasText:"只读"}).waitFor();
   assert.equal(await A.locator(".docs-text").count(),withDiagram ? 5 : 4);
   if(withDiagram)assert.equal(await A.locator("[data-diagram]").count(),1);
+  if(withOrderBoard) {
+    assert.equal(await A.locator("[data-diagram] [data-node="+expiredNode+"] title").textContent(),expiredLabel);
+    assert.equal(await A.locator("[data-diagram] [data-edge]").count(),proof.diagram.edges);
+    assert.equal(proof.tasks.find(row=>row.task==="T-03").repo,"promotion-service");
+  }
   proof.backlink=true;
   assert.deepEqual(proof.errors,[]);
   assert.deepEqual(proof.unexpectedOrigins,[]);

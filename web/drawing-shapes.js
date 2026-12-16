@@ -91,6 +91,10 @@ const details={
 };
 
 export function outline(node,colors) {
+  const body=drawOutline(node,colors);
+  return node.width ? `<g transform="scale(${node.width/160} ${node.height/90})">${body}</g>` : body;
+}
+function drawOutline(node,colors) {
   const [,stroke,fill]=colors[node.color];
   const base=borders[node.kind].svg;
   if (node.kind==="text") return base+' fill="transparent"/>';
@@ -110,10 +114,12 @@ const boxes={
 const escape=value=>value.replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
 const advance=char=>/[MW@#%]/.test(char) ? 1 : /[ -~]/.test(char) ? .65 : 1;
 export function caption(node,colors) {
-  const [width,height,x=0,y=0]=boxes[node.kind] || [130,58];
+  const [w,h,a=0,b=0]=boxes[node.kind] || [130,58];
+  const sx=(node.width??160)/160,sy=(node.height??90)/90;
+  const width=w*sx,height=h*sy,x=a*sx,y=b*sy;
   let size=node.kind==="text" ? 21 : 17;
   let lines;
-  for (;size>3;size--) {
+  for (;size>0;size--) {
     lines=[""];
     let used=0;
     for (const char of node.label) {
@@ -124,12 +130,13 @@ export function caption(node,colors) {
     }
     if (size*lines.length*1.16<=height) break;
   }
-  return `<text font-size="${size}" fill="${colors[node.color][3]}" font-weight="600">${lines.map((line,i)=>
+  return `<text font-size="${Math.max(size,1)}" fill="${colors[node.color][3]}" font-weight="600">${lines.map((line,i)=>
     `<tspan x="${x}" y="${y+(i-(lines.length-1)/2)*size*1.16+size*.34}">${escape(line)}</tspan>`).join("")}</text>`;
 }
 
 export function endpoint(node,cx,cy) {
-  const dx=cx-node.x,dy=cy-node.y;
+  const sx=(node.width??160)/160,sy=(node.height??90)/90;
+  const dx=(cx-node.x)/sx,dy=(cy-node.y)/sy;
   if (!dx && !dy) return [node.x,node.y];
   const {radii,points}=borders[node.kind];
   let scale=Infinity;
@@ -147,5 +154,5 @@ export function endpoint(node,cx,cy) {
       ax=bx; ay=by;
     }
   }
-  return [node.x+dx*scale,node.y+dy*scale];
+  return [node.x+dx*scale*sx,node.y+dy*scale*sy];
 }

@@ -23,7 +23,7 @@ const path=require("node:path");
           {template,readonly:read,onApply:value=>window.saved=value});
         window.board();
         </script>`});
-      for(const asset of ["styles.css","drawing.css","drawing.js","drawing-shapes.js","drawing-routes.js"]) {
+      for(const asset of ["styles.css","drawing.css","drawing.js","drawing-shapes.js","drawing-routes.js","drawing-workspace.js","order-board.js"]) {
         if(url===origin+"/"+asset) return route.fulfill({path:path.join(__dirname,"../web",asset)});
       }
       proof.unexpectedRequests.push(url);
@@ -207,6 +207,95 @@ const path=require("node:path");
       assert.deepEqual(saved.edges[1],{from:"n2",to:"n1",label:"",fromPort:"bottom",toPort:"bottom"});
       proof.snapped=true;
     }
+    // Place objects several viewports beyond both edges of the old 1000x600 page.
+    await open("blank");
+    const pan=async dx=>{
+      const [x,y]=await center(canvas);
+      await page.keyboard.down("Space");
+      for (let i=0;i<3;i++) await drag([x,y],[x+dx,y]);
+      await page.keyboard.up("Space");
+    };
+    await pan(490);
+    await btn("rect").click();
+    await edit("在原点左侧");
+    const leftNode=await center(node("n1"));
+    assert.ok(Math.abs(leftNode[0]-(await center(canvas))[0])<4);
+    await node("n1").dblclick();
+    await edit("申请取消");
+    await pan(-490);
+    await pan(-490);
+    await btn("diamond").click();
+    await edit("履约校验");
+    await btn("fit").click();
+    const [lx,ly]=await center(node("n1")), [rx,ry]=await center(node("n2"));
+    assert.ok(rx-lx>680 && Math.abs(ly-ry)<2);
+    await node("n1").click();
+    await btn("connect").click();
+    await node("n2").click();
+    assert.equal(await edges.count(),1);
+    await btn("apply").click();
+    const wide=await page.evaluate(()=>window.saved);
+    assert.equal(wide.version,2);
+    assert.ok(wide.nodes[0].x<0 && wide.nodes[1].x>1000);
+    await open("blank",true);
+    for (const name of ["n1","n2"]) {
+      const [cx,cy]=await center(node(name));
+      assert.ok(cx>0 && cy>0 && cx<1440 && cy<940);
+    }
+    await btn("close").click();
+    proof.infinite=true;
+    await open("blank");
+    await btn("rect").click();
+    await edit("跨屏移动");
+    const bounds=await canvas.boundingBox();
+    await page.mouse.move(...await center(node("n1")));
+    await page.mouse.down();
+    await page.mouse.move(bounds.x+bounds.width-6,bounds.y+bounds.height/2,{steps:6});
+    await page.waitForFunction(()=>{
+      const g=document.querySelector(".draw-scene [data-node=n1]");
+      return g.transform.baseVal.getItem(0).matrix.e>1150;
+    });
+    await page.mouse.up();
+    await btn("fit").click();
+    assert.ok(Math.abs((await center(node("n1")))[0]-(await center(canvas))[0])<2);
+    await btn("undo").click();
+    await btn("apply").click();
+    assert.equal(await page.evaluate(()=>window.saved.nodes[0].x),500);
+    proof.edgePan=true;
+
+    await open("flow");
+    const [nx,ny]=await center(node("n5"));
+    const [tx,ty]=await center(node("n2"));
+    const [px]=await center(node("n3"));
+    await page.mouse.move(nx,ny);
+    await page.mouse.down();
+    await page.mouse.move(tx+3,ny-25,{steps:10});
+    assert.equal(await board.locator("[data-guide=x]").count(),1);
+    await shot("alignment");
+    await page.mouse.up();
+    assert.ok(Math.abs((await center(node("n5")))[0]-tx)<1);
+    assert.equal(await board.locator("[data-guide]").count(),0);
+    await btn("undo").click();
+    assert.ok(Math.abs((await center(node("n5")))[0]-px)<1);
+    await page.keyboard.down("Alt");
+    await drag([nx,ny],[tx+4,ny-25]);
+    await page.keyboard.up("Alt");
+    assert.ok(Math.abs((await center(node("n5")))[0]-tx)>2);
+    await btn("undo").click();
+    await node("n2").click();
+    const handle=board.locator("[data-resize=se]");
+    const size=async()=>board.locator(".draw-frame").boundingBox();
+    const before=await size();
+    const [hx,hy]=await center(handle);
+    await page.keyboard.down("Shift");
+    await drag([hx,hy],[hx+64,hy+15]);
+    await page.keyboard.up("Shift");
+    const after=await size();
+    assert.ok(after.width>before.width && Math.abs(after.width/after.height-before.width/before.height)<.02);
+    await btn("undo").click();
+    await btn("apply").click();
+    proof.guides=proof.proportional=true;
+
     await open("store");
     assert.equal(await node("n8").count(),1);
     await node("n5").click();

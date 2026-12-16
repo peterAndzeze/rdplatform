@@ -103,6 +103,9 @@ test("画布边缘和密集布局仍产生可保存的整数位置",()=>{
     const parent=model.nodes.at(-1);
     model.nodes.push({...parent,id:"n"+(i+9),...nextPlacement(model.nodes,parent,"left")});
   }
+  assert.ok(model.nodes.some(n=>n.x<0));
+  assert.throws(()=>validateDrawing(model));
+  model.version=2;
   assert.deepEqual(validateDrawing(model),model);
   assert.equal(new Set(model.nodes.map(({x,y})=>x+","+y)).size,40);
 });

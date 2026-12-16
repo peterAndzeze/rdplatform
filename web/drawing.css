@@ -206,3 +206,60 @@
   .draw-kind-group+.draw-kind-group{border-top:1px solid #eef1f6}
   .draw-dialog button[data-end]::after{inset:-10px}
 }
+
+/* The live scene has a stable origin. Only the visible viewport clips the drawing. */
+.draw-scene svg{overflow:visible}
+.draw-canvas.draw-selecting{cursor:default}
+.draw-canvas.draw-selecting [data-node]{cursor:move}
+.draw-rubber,.draw-frame,.draw-guides,.draw-guides i{
+  position:absolute;pointer-events:none;box-sizing:border-box
+}
+.draw-rubber{border:1px solid #3062d6;background:#3062d617;border-radius:2px}
+.draw-guides{inset:0}
+.draw-guides i{background:#e75088;box-shadow:0 0 0 1px #fff8}
+.draw-guides i[data-guide=x]{width:1.5px;margin-top:-12px;padding-bottom:24px;box-sizing:content-box}
+.draw-guides i[data-guide=y]{height:1.5px;margin-left:-12px;padding-right:24px;box-sizing:content-box}
+.draw-frame{border:1px solid #2461eb}
+.draw-frame.draw-many{background:#3266de06;border:1.5px solid #265fdb}
+.draw-frame.draw-many [data-resize]{display:none}
+.draw-frame.draw-sizing:after{
+  content:attr(data-size);position:absolute;bottom:-32px;left:50%;transform:translateX(-50%);
+  color:white;background:#2258d3;border-radius:5px;white-space:nowrap;padding:3px 8px;font-size:12px
+}
+.draw-dialog button[data-resize]{
+  width:10px;height:10px;min-width:0;min-height:0;padding:0;pointer-events:auto;touch-action:none;
+  position:absolute;background:white;border:1.5px solid #215fee;border-radius:2px;transform:translate(-50%,-50%);
+}
+.draw-dialog button[data-resize]::before{content:"";position:absolute;inset:-4px}
+.draw-dialog button[data-resize]:hover{background:#255fe3}
+.draw-frame [data-resize^=n]{top:0}
+.draw-frame [data-resize^=s]{top:100%}
+.draw-frame [data-resize$=w]{left:0}
+.draw-frame [data-resize$=e]{left:100%}
+.draw-frame :is([data-resize=n],[data-resize=s]){left:50%;cursor:ns-resize}
+.draw-frame :is([data-resize=w],[data-resize=e]){top:50%;cursor:ew-resize}
+.draw-frame :is([data-resize=nw],[data-resize=se]){cursor:nwse-resize}
+.draw-frame :is([data-resize=ne],[data-resize=sw]){cursor:nesw-resize}
+.draw-batch{
+  position:absolute;left:50%;top:14px;transform:translateX(-50%);white-space:nowrap;
+  display:flex;gap:5px;align-items:center;border:1px solid var(--line);border-radius:12px;
+  background:white;box-shadow:var(--float);padding:5px;
+}
+.draw-batch.draw-bottom{top:auto;bottom:76px}
+.draw-batch span{padding:3px 12px;color:#506584;font-size:13px;border-right:1px solid var(--line)}
+.draw-batch button[data-draw=group],.draw-batch button[data-draw=ungroup]{color:#245ac6;background:var(--soft)}
+.draw-dialog [data-template=storeV2] svg{color:#107760;background:#e6f8f2}
+.draw-dialog .draw-template{max-width:184px}
+.doc-graph svg{max-height:76vh}
+@media(max-width:680px){
+  .draw-batch:not(.draw-bottom){top:86px}
+  .draw-batch{gap:2px}
+  .draw-batch span{padding-inline:8px}
+  .draw-dialog button[data-resize]{width:12px;height:12px}
+  .draw-view button[data-draw]{min-width:28px;padding-inline:5px}
+  .draw-view button[data-draw=zoom]{width:43px}
+}
+@media(max-width:360px){
+  .draw-view button[data-draw]{min-width:26px;padding-inline:4px}
+  .draw-history button[data-draw]{min-width:29px;padding-inline:5px}
+}

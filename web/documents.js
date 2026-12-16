@@ -361,9 +361,15 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     history.replaceState(null, "", state.route);
   }
 
-  function quickStart(board = false) {
+  function quickStart(board = false,template = "blank") {
     const project = [filter.value,doc?.project,allowed[0]].find(id => allowed.includes(id));
-    if (start(project,"blank") && board) diagram(0,false);
+    if (start(project,"blank") && board) {
+      if (template==="storeV2") {
+        doc.title="门店订单部分取消 v2 · 完整流程";
+        find(".docs-title").value=doc.title;
+      }
+      diagram(0,false,template);
+    }
   }
 
   function start(project, mode, req, version) {
@@ -1479,7 +1485,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   try {
     const [, ref, version, snapshot] = location.hash.split("/");
     const id = decodeURIComponent(ref || "");
-    if (id === "board" && canCreate) quickStart(true);
+    if (id === "board" && canCreate) quickStart(true,version==="storeV2"?"storeV2":"blank");
     else if (id.startsWith("REQ-")) start(data.requirements[id]?.project, "requirement", data.requirements[id], Number(version));
     else if (id && id !== "new") {
       if (version === "v" && !/^[1-9][0-9]*$/.test(snapshot)) throw new Error("历史版本编号无效");

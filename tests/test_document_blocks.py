@@ -95,6 +95,91 @@ class DocumentBlockTests(unittest.TestCase):
         source, _ = document_review._source(doc)
         self.assertEqual(source.splitlines()[1:], [f"n{i} · {label} · 步骤{i}" for i, label in enumerate(labels, 1)])
 
+    def test_canvas_upgrade_keeps_old_revisions_and_review_text_after_group_motion(self):
+        original = self.save([diagram()])
+        block = diagram()
+        graph = block["drawing"]
+        graph["version"] = 2
+        graph["nodes"][0].update(group="g12345678", x=-800, y=-120, width=48, height=32)
+        graph["nodes"][1].update(group="g12345678", x=1300, y=1770, width=1200, height=900)
+        grouped = self.save([block], original)
+        for member in graph["nodes"][:2]:
+            member["x"] -= 33
+            member["y"] += 135
+        moved = self.save([block], grouped)
+        self.assertEqual(moved["version"], 3)
+        self.assertEqual(moved["block_ids"], original["block_ids"])
+        self.assertEqual(moved["blocks"], [block])
+        self.assertEqual(document_review._source(original), document_review._source(moved))
+        self.assertEqual(document_analysis._evidence(original, []), document_analysis._evidence(moved, []))
+        for revision in (original, grouped):
+            read = self.platform.apply(self.actor, "get_document", dict(document=moved["id"], version=revision["version"]))
+            self.assertEqual(read["blocks"], revision["blocks"])
+        with self.assertRaises(PlatformError) as conflict:
+            self.save([diagram()], grouped)
+        self.assertEqual(conflict.exception.status, 409)
+
+    def test_canvas_requires_explicit_version_paired_dimensions_and_valid_groups(self):
+        def reject_graph(**changes):
+            self.reject([{**diagram(), "drawing": {**diagram()["drawing"], **changes}}])
+        for version in (None, True, False, 1, 3, "2", 2.0, {}, []):
+            reject_graph(version=version)
+        reject_graph(version=2, style={})
+        for change in (dict(width=100, height=50), dict(group="g1"), dict(x=-10)):
+            reject_graph(nodes=[node(i, "旧图", **change) for i in range(1, 4)])
+        for change in (dict(x=-10_000_001), dict(x=10_000_001), dict(y=10_000_001), dict(y=-10_000_001),
+                       dict(x=1.0), dict(y=True), dict(width=90), dict(height=40), dict(width=48, height=31),
+                       dict(width=47, height=32), dict(width=1201, height=32), dict(width=48, height=901),
+                       dict(width=48.0, height=32), dict(width=48, height=None), dict(width=True, height=False),
+                       dict(group="g1"), dict(group=None), dict(group=[]), dict(group=True), dict(group="g"),
+                       dict(group="g９"), dict(group="g123456789"), dict(group="g1\n"), dict(group="__proto__"),
+                       dict(svg="unsafe")):
+            with self.subTest(change=change):
+                nodes = diagram()["drawing"]["nodes"]
+                nodes[0].update(change)
+                reject_graph(version=2, nodes=nodes)
+        for links in ([edge(1, 1)], [edge(1, 2), edge(1, 2)], [edge(3, 4)], [dict(edge(2, 3), route=2)]):
+            reject_graph(version=2, edges=links)
+        self.assertEqual(self.platform.view(self.actor)["documents"], [])
+
+    def test_canvas_limits_include_negative_coordinates_and_large_graphs(self):
+        nodes = [node(i, "处理", x=i*100, group=f"g{i//2}") for i in range(160)]
+        nodes[0].update(x=-10_000_000, y=10_000_000)
+        nodes[-1].update(x=10_000_000, y=-10_000_000)
+        edges = [edge(i, j) for i in range(2) for j in range(2, 130)]
+        graph = dict(version=2, nodes=nodes, edges=edges)
+        block = {**diagram(), "drawing": graph}
+        self.assertEqual(self.save([block])["blocks"], [block])
+        self.reject([{**block, "drawing": dict(graph, nodes=[*nodes, node(160, "新增")])}])
+        self.reject([{**block, "drawing": dict(graph, edges=[*edges, edge(2, 3)])}])
+
+    def test_canvas_reader_and_revoked_editor_cannot_change_geometry_or_access_old_versions(self):
+        reader = Actor("只读", self.actor.workspace, "viewer", "reader")
+        editor = Actor("编辑", self.actor.workspace, "editor", "editor")
+        maintenance.register_bootstrap(self.platform.store, [self.actor, reader, editor])
+        old = self.save([diagram()])
+        block = diagram()
+        block["drawing"]["version"] = 2
+        block["drawing"]["nodes"][0].update(x=-400, width=500, height=64)
+        payload = dict(project="P-01", title=old["title"], document=old["id"], expected_version=1,
+                       block_ids=old["block_ids"], blocks=[block])
+        def grant(actor, repos):
+            self.platform.apply(self.actor, "set_access_grant", dict(project="P-01", kind="member",
+                                subject=actor.identity, repos=repos, environments={}))
+        for actor in (reader, editor):
+            grant(actor, ["stock-service", "store-order", "promotion-service"])
+        with self.assertRaises(PlatformError):
+            self.platform.apply(reader, "save_document", payload)
+        latest = self.platform.apply(editor, "save_document", payload)
+        self.assertEqual(latest["version"], 2)
+        self.assertFalse(self.platform.apply(reader, "get_document", dict(document=old["id"]))["can_edit"])
+        grant(editor, ["store-order"])
+        with self.assertRaises(PlatformError):
+            self.platform.apply(editor, "save_document", dict(payload, expected_version=2, blocks=[diagram()]))
+        for version in (1, 2):
+            with self.assertRaises(PlatformError):
+                self.platform.apply(editor, "get_document", dict(document=old["id"], version=version))
+
     def test_connector_options_preserve_history_without_changing_model_input(self):
         old = self.save([diagram()])
         styled = diagram()

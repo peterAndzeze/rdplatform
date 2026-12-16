@@ -1,3 +1,5 @@
+import {LIMIT,frame,bounds,expanded,members,inside,groupNodes,subset,duplicate,translate,resize,freePoint} from "./drawing-workspace.js";
+import {orderBoard} from "./order-board.js";
 import {shapes,shapeGlyphs,shapeGroups,outline,caption,endpoint} from "./drawing-shapes.js";
 import {edgeGeometry} from "./drawing-routes.js";
 
@@ -11,6 +13,9 @@ const colors = {
 const routes={auto:"自动",straight:"直线",elbow:"折线",curve:"曲线"};
 const glyphs = {
   ...shapeGlyphs,
+  select:"M3 8V3h5M16 3h5v5M3 16v5h5M21 16v5h-5M9 9l10 4-5 1-1 5Z",
+  group:"M4 4h16v16H4zM7 7h6v6H7zM12 12h5v5h-5",
+  ungroup:"M3 3h8v8H3zM13 13h8v8h-8zM16 4h4v4M4 16v4h4",
   library:"M3 3h7v7H3z M14 3h7v7h-7z M3 17a3.5 3.5 0 1 0 7 0 3.5 3.5 0 1 0-7 0 M17.5 13v8M13.5 17h8",
   change:"M3 4h8v8H3z M13 17a4 4 0 1 0 8 0 4 4 0 1 0-8 0 M15 5h4v4M5 15v4h4",
   reverse:"M3 7h17 M15 2l5 5-5 5 M21 17H4 M9 12l-5 5 5 5",
@@ -39,18 +44,33 @@ const onlyFields = (value,fields) => value !== null && typeof value === "object"
   !Array.isArray(value) && Object.keys(value).length === fields.length && fields.every(key=>Object.hasOwn(value,key));
 
 export function validateDrawing(value) {
-  if (!onlyFields(value,["nodes","edges"]) || !Array.isArray(value.nodes) || !value.nodes.length || value.nodes.length > 40 ||
-      !Array.isArray(value.edges) || value.edges.length > 64) throw new Error("请保留 1 至 40 个图形，最多 64 条连线。");
-  const ids = new Set(), links = new Set();
+  const wide=value?.version===2;
+  if (!onlyFields(value,wide?["version","nodes","edges"]:["nodes","edges"]) || !Array.isArray(value.nodes) ||
+      !value.nodes.length || value.nodes.length>(wide?160:40) || !Array.isArray(value.edges) ||
+      value.edges.length>(wide?256:64)) throw new Error("请检查画板格式、图形和连线数量。");
+  const ids = new Set(), links = new Set(), groups=new Map();
   for (const node of value.nodes) {
-    if (!onlyFields(node,["id","kind","label","x","y","color"]) || typeof node.id !== "string" || !/^n[0-9]{1,8}$/.test(node.id) || ids.has(node.id) ||
+    const fields=["id","kind","label","x","y","color"];
+    if (wide && Object.hasOwn(node??{},"width")) {
+      if (!Number.isInteger(node.width) || !Number.isInteger(node.height) ||
+          node.width<48 || node.width>1200 || node.height<32 || node.height>900) throw new Error("请检查图形尺寸。");
+      fields.push("width","height");
+    }
+    if (wide && Object.hasOwn(node??{},"group")) {
+      if (typeof node.group!=="string" || !/^g[0-9]{1,8}$/.test(node.group)) throw new Error("请检查组合编号。");
+      groups.set(node.group,(groups.get(node.group)||0)+1);
+      fields.push("group");
+    }
+    if (!onlyFields(node,fields) || typeof node.id !== "string" || !/^n[0-9]{1,8}$/.test(node.id) || ids.has(node.id) ||
         typeof node.kind !== "string" || !Object.hasOwn(shapes,node.kind) ||
         typeof node.color !== "string" || !Object.hasOwn(colors,node.color) ||
-        !Number.isInteger(node.x) || !Number.isInteger(node.y) || node.x < 80 || node.x > 920 ||
-        node.y < 45 || node.y > 555) throw new Error("请检查图形类型、编号、颜色和位置。");
+        !Number.isInteger(node.x) || !Number.isInteger(node.y) ||
+        (wide ? Math.abs(node.x)>LIMIT || Math.abs(node.y)>LIMIT :
+          node.x<80 || node.x>920 || node.y<45 || node.y>555)) throw new Error("请检查图形类型、编号、颜色和位置。");
     if (!validText(node.label,50) || !node.label.trim()) throw new Error("图形文字需要 1 至 50 字，请使用单行文本。");
     ids.add(node.id);
   }
+  if ([...groups.values()].includes(1)) throw new Error("每组至少需要两个图形。");
   for (const edge of value.edges) {
     const options=["route","fromPort","toPort"].filter(key=>Object.hasOwn(edge ?? {},key));
     if (!onlyFields(edge,["from","to","label",...options]) || !ids.has(edge.from) || !ids.has(edge.to) || edge.from === edge.to) throw new Error("请选择两个不同的图形。");
@@ -71,6 +91,7 @@ export function drawingTemplate(type) {
   const nodes = [], edges = [];
   const add = (label,x,y,kind="rect",color="blue") => nodes.push({id:"n"+(nodes.length+1),label,x,y,kind,color});
   const link = (a,b,label="") => edges.push({from:"n"+a,to:"n"+b,label});
+  if (type === "storeV2") return orderBoard();
   if (type === "store") {
     add("按行取消",110,300,"ellipse"); add("释放库存",350,300,"rect","teal");
     add("最后一件？",590,300,"diamond","orange");
@@ -91,13 +112,22 @@ export function drawingTemplate(type) {
 }
 
 const measure = text => Array.from(text).reduce((width,c)=>width+(/[ -~]/.test(c) ? .65 : 1),0);
-function connector(edge,i,map,back,selected,editing) {
+function connector(edge,i,map,back,selected,editing,extent) {
   const a=map.get(edge.from), b=map.get(edge.to);
   const geometry=edgeGeometry(edge,map,back,endpoint);
   const {path,u,v,angle}=geometry;
   const color=selected?"#2355ee":"#768ba8";
   const width=Math.ceil(measure(edge.label)*14)+16;
-  const mx=bounded(geometry.mx,width/2,1000-width/2),my=bounded(geometry.my,14,586);
+  const mx=Math.round(geometry.mx),my=Math.round(geometry.my);
+  if (extent) {
+    // Include curve control points, detours and label backgrounds in export bounds.
+    const coords=path.match(/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/ig).map(Number);
+    for (let k=0;k<coords.length;k+=2) include(extent,coords[k],coords[k+1]);
+    if (edge.label) {
+      include(extent,mx-width/2,my-12);
+      include(extent,mx+width/2,my+12);
+    }
+  }
   return `<g data-edge="${i}"><title>${escape(a.label)} → ${escape(b.label)}</title>
     ${editing ? `<path d="${path}" fill="none" stroke="transparent" stroke-width="22"/>` : ""}
     <path d="${path}" fill="none" stroke="${color}" stroke-width="${selected?4:2}"/>
@@ -106,15 +136,41 @@ function connector(edge,i,map,back,selected,editing) {
     <text x="${mx}" y="${my+5}" fill="#415776" font-size="14">${escape(edge.label)}</text>`:""}</g>`;
 }
 
-function picture({nodes,edges}, selection) {
+function include(box,x,y) {
+  box.left=Math.min(box.left,x);
+  box.top=Math.min(box.top,y);
+  box.right=Math.max(box.right,x);
+  box.bottom=Math.max(box.bottom,y);
+}
+
+function picture(graph,selection,activeIds=new Set(),live=null) {
+  const {nodes,edges}=graph;
+  const extent=nodes.length ? bounds(nodes) : null;
   const map = new Map(nodes.map(n=>[n.id,n]));
-  const connectors = edges.map((edge,i)=>connector(edge,i,map,
-    edges.some(e=>e.from===edge.to && e.to===edge.from),selection===i,selection!==undefined));
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="600" viewBox="0 0 1000 600" text-anchor="middle" font-family="system-ui, sans-serif" role="img" aria-label="画板，${nodes.length} 个图形，${edges.length} 条连线">
-    ${selection===undefined?'<rect width="1000" height="600" fill="#fff"/>':""}
+  const pairs=new Set(edges.map(e=>e.from+":"+e.to));
+  const connectors=edges.map((edge,i)=>connector(edge,i,map,pairs.has(edge.to+":"+edge.from),
+    selection===i,selection!==undefined,extent));
+  const wide=graph.version===2;
+  const [left,top,right,bottom]=extent ? [
+    wide || extent.left<0?Math.floor(extent.left)-36:0,
+    wide || extent.top<0?Math.floor(extent.top)-36:0,
+    wide || extent.right>1000?Math.ceil(extent.right)+36:1000,
+    wide || extent.bottom>600?Math.ceil(extent.bottom)+36:600,
+  ] : [0,0,1000,600];
+  const width=right-left,height=bottom-top;
+  if (live) Object.assign(live,{left,top,width,height});
+  // Keep the live SVG origin stable when a dragged object becomes the leftmost node.
+  const box=live?"0 0 1000 600":`${left} ${top} ${width} ${height}`;
+  const factor=Math.min(1,8192/Math.max(width,height));
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${live?1000:Math.max(1,Math.round(width*factor))}" height="${live?600:Math.max(1,Math.round(height*factor))}" viewBox="${box}" text-anchor="middle" font-family="system-ui, sans-serif" role="img" aria-label="画板，${nodes.length} 个图形，${edges.length} 条连线">
+    ${live?"":`<rect x="${left}" y="${top}" width="${width}" height="${height}" fill="#fff"/>`}
     ${connectors.join("")}
-    ${nodes.map(node=>`<g transform="translate(${node.x} ${node.y})" data-node="${node.id}"><title>${escape(node.label)}</title>
-      ${outline(node,colors)}${caption(node,colors)}${selection===node.id?'<rect x="-79" y="-44" width="158" height="88" rx="10" stroke="#285bee" fill="none" stroke-width="2" stroke-dasharray="5 4"/>':""}</g>`).join("")}
+    ${nodes.map(node=>{
+      const w=node.width??160,h=node.height??90;
+      const highlight=activeIds.has(node.id) ? `<rect x="${-w/2}" y="${-h/2}" width="${w}" height="${h}" stroke="#285bee" fill="none" vector-effect="non-scaling-stroke" stroke-width="1.5" stroke-dasharray="5 4"/>`:"";
+      return `<g transform="translate(${node.x} ${node.y})" data-node="${node.id}"><title>${escape(node.label)}</title>
+        ${outline(node,colors)}${caption(node,colors)}${highlight}</g>`;
+    }).join("")}
   </svg>`;
 }
 
@@ -123,9 +179,10 @@ export function drawingSVG(drawing) {
 }
 
 export function deleteSelection(drawing,selected) {
-  return {
-    nodes:drawing.nodes.filter(n=>n.id!==selected),
-    edges:drawing.edges.filter((e,i)=>i!==selected && e.from!==selected && e.to!==selected),
+  const ids=new Set(members(drawing.nodes,new Set([selected])).map(node=>node.id));
+  return {...drawing,
+    nodes:drawing.nodes.filter(n=>!ids.has(n.id)),
+    edges:drawing.edges.filter((e,i)=>i!==selected && !ids.has(e.from) && !ids.has(e.to)),
   };
 }
 
@@ -169,23 +226,8 @@ function button(name,title,compact=false) {
 
 const directions={left:[-1,0],right:[1,0],top:[0,-1],bottom:[0,1]};
 const clamp=(n,min,max)=>Math.max(min,Math.min(n,max));
-const makePoint=(x,y)=>({x:bounded(x,80,920),y:bounded(y,45,555)});
-
-// Prefer the requested side, then the nearest free slot in reading order.
-export function nextPlacement(nodes,target,side) {
-  const direction=directions[side] || [0,0];
-  const x=target.x+direction[0]*214, y=target.y+direction[1]*136;
-  const options=[makePoint(x,y)];
-  for(let j=52;j<=555;j+=99) {
-    for(let i=80;i<=920;i+=168) options.push({x:i,y:j});
-  }
-  const clear=p=>nodes.every(n=>Math.abs(n.x-p.x)>=160 || Math.abs(n.y-p.y)>=90);
-  const available=options.filter(clear);
-  if (available.length) return available.sort((a,b)=>Math.hypot(a.x-x,a.y-y)-Math.hypot(b.x-x,b.y-y))[0];
-  // Users can still reach the 40-node limit with a crowded canvas.
-  const space=p=>Math.min(...nodes.map(n=>Math.hypot((n.x-p.x)/160,(n.y-p.y)/90)));
-  return options.sort((a,b)=>space(b)-space(a))[0];
-}
+const makePoint=(x,y)=>({x:bounded(x,-LIMIT,LIMIT),y:bounded(y,-LIMIT,LIMIT)});
+export const nextPlacement=freePoint;
 
 // The same set of objects is available for adding, extending and replacing.
 function shapePalette() {
@@ -208,7 +250,7 @@ function lineTools() {
   </div>`;
 }
 
-const templates={blank:"空白画板",flow:"流程图",mind:"思维导图",store:"门店部分取消"};
+const templates={blank:"空白画板",flow:"流程图",mind:"思维导图",storeV2:"门店部分取消 v2 · 完整流程",store:"门店部分取消 · 简图"};
 function layout(readonly) {
   const tool=name=>button(name,shapes[name]);
   return `<header>
@@ -227,7 +269,12 @@ function layout(readonly) {
     <div class="draw-stage">
       <div class="draw-canvas" tabindex="0" autofocus aria-label="绘图区">
         <div class="draw-scene"></div>
-        ${!readonly?`<div class="draw-ports" hidden>${Object.keys(directions).map(key=>
+        ${!readonly?`<div class="draw-guides"></div><div class="draw-rubber" hidden></div>
+          <div class="draw-frame" hidden>
+            ${Object.entries({nw:"左上",n:"上",ne:"右上",e:"右",se:"右下",s:"下",sw:"左下",w:"左"}).map(([side,name])=>
+              `<button type="button" tabindex="-1" data-resize="${side}" title="${name}拉伸 · Shift 等比例" aria-label="${name}调整大小"></button>`).join("")}
+          </div>
+          <div class="draw-ports" hidden>${Object.keys(directions).map(key=>
           `<button type="button" data-port="${key}" aria-label="向${({left:"左",right:"右",top:"上",bottom:"下"})[key]}扩展" title="点击选择下一步图形，也可拖到空白处或已有图形">+</button>`).join("")}</div>
           <div class="draw-ends" hidden>
             <button type="button" data-end="from" aria-label="调整起点" title="拖动起点，或点击后选择新起点"></button>
@@ -241,7 +288,12 @@ function layout(readonly) {
       <div class="draw-start">
         <strong>双击画布添加文字</strong>
         <p>从图形库添加节点，点节点旁的 ＋ 选择下一步</p>
-        <div>${["flow","mind","store"].map((key,i)=>`<button type="button" data-template="${key}">${icon(["connect","insert","drawing"][i])}${templates[key]}</button>`).join("")}</div>
+        <div>${["flow","mind","storeV2"].map((key,i)=>`<button type="button" data-template="${key}">${icon(["connect","insert","drawing"][i])}${key==="storeV2"?"门店取消 v2":templates[key]}</button>`).join("")}</div>
+      </div>
+      <div class="draw-batch" hidden>
+        <span></span>${button("group","组合")}${button("ungroup","取消组合")}
+        <button type="button" data-draw="duplicateMany" title="复制所选图形和内部连线" aria-label="复制所选">${icon("duplicate")}</button>
+        <button type="button" data-draw="removeMany" title="删除所选图形" aria-label="删除所选">${icon("remove")}</button>
       </div>
       <div class="draw-properties" hidden>
         <input aria-label="编辑选中文字" class="draw-label" type="text" autocomplete="off">
@@ -254,7 +306,7 @@ function layout(readonly) {
       <footer>
         <span role="status"></span>
         <div class="draw-view">
-          ${button("pan","平移画布",true)}
+          ${readonly?"":button("select","框选",true)}${button("pan","平移画布",true)}
           ${button("zoomOut","缩小",true)}<button type="button" data-draw="zoom" title="切换原始大小或适应窗口"></button>${button("zoomIn","放大",true)}
           ${button("fit","适应窗口",true)}
         </div>
@@ -284,7 +336,37 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
   const chosen=()=>typeof selected==="number"?model.edges[selected]:nodeById(selected);
   let selected=null, connecting=false, drag=null, typing=false, clipboard=null, hand=false, space=false;
   let scale=1, tx=0, ty=0, fitted=true;
-  const zoomLimits=[.18,4];
+  const zoomLimits=[.02,5];
+  const extent={},handles=find(".draw-frame"),rubber=find(".draw-rubber"),guides=find(".draw-guides");
+  const batch=find(".draw-batch");
+  let picks=new Set();
+  const selection=()=>typeof selected==="string" ? (picks.has(selected)?picks:new Set([selected])) : new Set();
+  const multi=()=>selection().size>1;
+  function pick(nodes) {
+    picks=new Set(nodes.map(n=>n.id));
+    selected=nodes[0]?.id??null;
+    redirect=null;
+    connecting=false;
+  }
+  function selectionBox() {
+    const ids=selection();
+    return bounds(model.nodes.filter(n=>ids.has(n.id)));
+  }
+  function placeBox(element,box) {
+    const {x,y}=screen({x:box.left,y:box.top});
+    Object.assign(element.style,{left:x+"px",top:y+"px",width:(box.right-box.left)*scale+"px",height:(box.bottom-box.top)*scale+"px"});
+  }
+  function decorations(lines=[]) {
+    if (!lines.length) {guides.replaceChildren();return;}
+    const box=selectionBox();
+    guides.innerHTML=lines.map(({axis,value,other})=>{
+      const x=axis==="x";
+      const start=Math.min(x?box.top:box.left,x?other.top:other.left);
+      const end=Math.max(x?box.bottom:box.right,x?other.bottom:other.right);
+      const pos=screen(x?{x:value,y:start}:{x:start,y:value});
+      return `<i data-guide="${axis}" style="left:${pos.x}px;top:${pos.y}px;${x?"height":"width"}:${(end-start)*scale}px"></i>`;
+    }).join("");
+  }
   const focus=()=>canvas.focus({preventScroll:true});
   const client=event=>{
     const rect=canvas.getBoundingClientRect();
@@ -303,7 +385,15 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     if (readonly) return;
     const item=chosen();
     const hideTools=connecting || !!drag || hand || space || !!chooser;
-    ports.hidden=!item?.kind || hideTools;
+    handles.hidden=!item?.kind || !inline.hidden || hand || space || connecting || !!chooser || drag?.type==="port";
+    if (!handles.hidden) {
+      const box=selectionBox();
+      handles.classList.toggle("draw-many",multi());
+      placeBox(handles,box);
+      handles.dataset.size=multi()?selection().size+" 个图形":(item.width??160)+" × "+(item.height??90);
+      handles.classList.toggle("draw-sizing",drag?.type==="resize");
+    }
+    ports.hidden=!item?.kind || multi() || hideTools;
     ends.hidden=!item || !!item.kind || hideTools || !inline.hidden;
     if (!ends.hidden) {
       const path=scene.querySelector(`[data-edge="${selected}"] path[stroke=transparent]`);
@@ -320,13 +410,13 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     const {x,y}=selectedPoint();
     // Move the floating inspector away from the geometry being edited.
     find(".draw-properties").classList.toggle("draw-bottom",y < 88 + 45 * scale);
-    const inputWidth=Math.min(canvas.clientWidth-20,clamp(156*scale,160,300));
+    const inputWidth=Math.min(canvas.clientWidth-20,clamp((item.width??160)*scale,160,460));
     if (!ports.hidden) {
       for (const el of ports.children) {
         const [dx,dy]=directions[el.dataset.port];
-        const halfWidth=inline.hidden?79*scale:Math.max(79*scale,inputWidth/2+2);
-        el.style.left=clamp(x+dx*(halfWidth+14),14,canvas.clientWidth-14)+"px";
-        el.style.top=clamp(y+dy*(Math.max(44*scale,inline.hidden?0:24)+14),14,canvas.clientHeight-14)+"px";
+        const halfWidth=Math.max((item.width??160)*scale/2,inline.hidden?0:inputWidth/2+2);
+        el.style.left=clamp(x+dx*(halfWidth+20),14,canvas.clientWidth-14)+"px";
+        el.style.top=clamp(y+dy*(Math.max((item.height??90)*scale/2,inline.hidden?0:24)+20),14,canvas.clientHeight-14)+"px";
         el.hidden=x<0 || y<0 || x>canvas.clientWidth || y>canvas.clientHeight;
       }
     }
@@ -338,20 +428,25 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     }
   }
   function view() {
-    tx=clamp(tx,38-1000*scale,canvas.clientWidth-38);
-    ty=clamp(ty,38-600*scale,canvas.clientHeight-38);
+    // Pan freely in both directions. Only the storage precision bounds the view.
+    tx=clamp(tx,-LIMIT*scale,canvas.clientWidth+LIMIT*scale);
+    ty=clamp(ty,-LIMIT*scale,canvas.clientHeight+LIMIT*scale);
     scene.style.transform=`translate(${tx}px,${ty}px) scale(${scale})`;
-    canvas.style.backgroundPosition=`${tx}px ${ty}px`;
-    control("zoom").textContent=Math.round(scale*100)+"%";
+    const step=20*scale*2**Math.ceil(Math.log2(12/(20*scale)));
+    canvas.style.backgroundSize=`${step}px ${step}px`;
+    canvas.style.backgroundPosition=`${tx%step}px ${ty%step}px`;
+    control("zoom").textContent=scale<.01?"<1%":Math.round(scale*100)+"%";
     control("zoomIn").disabled=scale>=zoomLimits[1];
     control("zoomOut").disabled=scale<=zoomLimits[0];
     position();
   }
   function fit() {
     const {x,y}=center();
-    scale=clamp(Math.min((x-8)/500,(y-8)/300),...zoomLimits);
-    tx=x-500*scale;
-    ty=y-300*scale;
+    paint();
+    const padding=model.version===2?Math.min(67,y/5):8;
+    scale=Math.min(zoomLimits[1],(x-8)*2/extent.width,Math.max(1,y-padding)*2/extent.height);
+    tx=x-(extent.left+extent.width/2)*scale;
+    ty=y-(extent.top+extent.height/2)*scale;
     fitted=true;
     view();
   }
@@ -364,7 +459,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     view();
   }
   function paint() {
-    scene.innerHTML=picture(model,readonly ? undefined : selected);
+    scene.innerHTML=picture(model,readonly ? undefined : selected,selection(),extent);
     position();
   }
   function draw() {
@@ -376,7 +471,18 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     if (readonly) return tell("只读 · 拖动平移，滚轮缩放");
     const item=chosen();
     find(".draw-start").hidden=!!model.nodes.length;
-    find(".draw-properties").hidden=!item;
+    control("select").setAttribute("aria-pressed",String(!hand && !connecting));
+    canvas.classList.toggle("draw-selecting",!hand && !space && !connecting);
+    find(".draw-properties").hidden=!item || multi();
+    batch.hidden=!multi();
+    if (multi()) {
+      const ids=selection(), group=item.group;
+      const grouped=group && model.nodes.every(n=>!ids.has(n.id) || n.group===group);
+      batch.querySelector("span").textContent=ids.size+" 个图形";
+      control("group").hidden=!!grouped;
+      control("ungroup").hidden=!grouped;
+      batch.classList.toggle("draw-bottom",screen({x:0,y:selectionBox().top}).y<90);
+    }
     control("apply").disabled=!model.nodes.length;
     control("undo").disabled=!undo.length;
     control("redo").disabled=!redo.length;
@@ -395,8 +501,9 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     });
     tell(redirect ? `选择新的${redirect==="from"?"起点":"终点"} · Esc 取消` :
       connecting ? item?.kind?"选择终点，或点空白处添加下一步":"请选择连线起点" :
-      item?.kind?"点 ＋ 选下一步 · 拖到图形连线 · 双击改字" :
-        item?"拖动两端改接 · 双击连线写说明":"双击写字 · 拖动平移 · 滚轮缩放");
+      multi()?"拖动一起移动 · Ctrl / ⌘ + G 组合 · Shift 点选增减" :
+      item?.kind?"点 ＋ 选下一步 · 拖边角缩放 · Alt 暂停吸附" :
+        item?"拖动两端改接 · 双击连线写说明":"拖动框选 · 空格拖动平移 · 滚轮缩放 · 双击写字");
   }
 
   function checkpoint(before=model) {
@@ -437,8 +544,8 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
   }
   function openPalette(mode,options={}) {
     if (readonly) return;
-    if (mode!=="change" && model.nodes.length>=40) {draw();return tell("最多 40 个图形。",true);}
-    if ((mode==="next" || mode==="insert") && model.edges.length>=64) {draw();return tell("最多 64 条连线。",true);}
+    if (mode!=="change" && model.nodes.length>=160) {draw();return tell("最多 160 个图形。",true);}
+    if ((mode==="next" || mode==="insert") && model.edges.length>=256) {draw();return tell("最多 256 条连线。",true);}
     previousPress=redirect=null;
     hand=connecting=false;
     chooser={mode,...options};
@@ -464,7 +571,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     const w=palette.offsetWidth,h=palette.offsetHeight;
     const p=selectedPoint();
     const x=p.x+canvas.offsetLeft, y=p.y+canvas.offsetTop;
-    const margin=chosen()?.kind?Math.max(48,80*scale+28):32;
+    const margin=chosen()?.kind?Math.max(48,(chosen().width??160)/2*scale+28):32;
     const right=x+margin+w+8<=stage.clientWidth;
     const left=x-margin-w-8>=0;
     const preferRight=chooser.place ? screen(chooser.place).x<p.x : true;
@@ -529,37 +636,39 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     } catch(error) {draw();tell(error.message,true);}
     focus();
   }
-  function add(kind,{near,copy,side,point,extend=false,split,rename=true}={}) {
-    if (model.nodes.length>=40) return tell("最多 40 个图形。",true);
-    if ((extend || split!==undefined) && model.edges.length>=64) return tell("最多 64 条连线。",true);
+  function add(kind,{near,side,point,extend=false,split}={}) {
+    if (model.nodes.length>=160) return tell("最多 160 个图形。",true);
+    if ((extend || split!==undefined) && model.edges.length>=256) return tell("最多 256 条连线。",true);
     let id=1;
     while (nodeById("n"+id)) id++;
     const place=point && !extend ? makePoint(point.x,point.y) :
       nextPlacement(model.nodes,point || near || local(center()),point ? null : side);
     const next="n"+id;
-    const node={id:next,kind,...place,label:copy?.label || shapes[kind],color:copy?.color || (kind==="note"?"orange":"blue")};
-    const graph={...model,nodes:[...model.nodes,node]};
+    const node={id:next,kind,...place,label:shapes[kind],color:kind==="note"?"orange":"blue"};
+    const graph=expanded({...model,nodes:[...model.nodes,node],...(model.edges.length>=64?{version:2}:{})});
     if (extend) graph.edges=[...model.edges,{from:near.id,to:next,label:""}];
     const result=split===undefined ? validateDrawing(graph) : editConnection(graph,split,"insert",next);
     checkpoint();
-    selected=next;
+    pick([node]);
     model=result;
     hand=connecting=false;
     // On a phone, fitting the whole blank page makes the first caption unreadably small.
     if (fitted && model.nodes.length===1 && scale<.75) zoom(.9,screen(node));
     draw();
     ensureVisible();
-    if (rename) edit();
-    else focus();
+    edit();
   }
   function link(from,to,fromPort,toPort) {
     const edge={from,to,label:""};
     if (fromPort) edge.fromPort=fromPort;
     if (toPort) edge.toPort=toPort;
-    try {validateDrawing({...model,edges:[...model.edges,edge]});}
+    const graph=expanded({...model,edges:[...model.edges,edge]});
+    try {validateDrawing(graph);}
     catch(error) {draw(); return tell(error.message,true);}
     checkpoint();
-    selected=model.edges.push(edge)-1;
+    model=graph;
+    picks.clear();
+    selected=graph.edges.length-1;
     connecting=false;
     draw();
   }
@@ -568,7 +677,9 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     redirect=null;
     if (connecting && chosen()?.kind && typeof id==="string") return link(selected,id);
     selected=id;
+    picks.clear();
     if (typeof id!=="string") connecting=false;
+    else if (!connecting) picks=new Set(members(model.nodes,new Set([id])).map(n=>n.id));
     draw();
   }
   function useTemplate(name) {
@@ -579,7 +690,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     }
     checkpoint();
     model=drawingTemplate(name);
-    selected=null;
+    pick([]);
     menu.value=name;
     hand=connecting=false;
     fit();
@@ -594,6 +705,19 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     root.replaceChildren();
     onClose?.();
   }
+  function pasteNodes(piece) {
+    try {
+      const result=duplicate(model,piece);
+      validateDrawing(result.graph);
+      checkpoint();
+      model=result.graph;
+      pick(result.copies);
+      hand=false;
+      draw();
+      ensureVisible();
+      focus();
+    } catch(error) {tell(error.message,true);}
+  }
   function handle(name,color,keyboard=false) {
     redirect=null;
     if (name==="close") return finish(false);
@@ -601,8 +725,8 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     if (name==="zoom") return fitted?zoom(scale<.8?1:1.5):fit();
     if (name==="zoomIn") return zoom(scale*1.25);
     if (name==="zoomOut") return zoom(scale/1.25);
-    if (name==="pan") {
-      hand=!hand; connecting=false;
+    if (name==="pan" || name==="select") {
+      hand=name==="pan" && !hand; connecting=false;
       focus();
       return draw();
     }
@@ -620,9 +744,19 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     if (name==="library" || name==="change" || name==="insert") return openPalette(name,{keyboard});
     if (name==="reverse") return adjust("reverse");
     if (Object.hasOwn(shapes,name)) return add(name);
-    if (name==="duplicate" && chosen()?.kind) return add(chosen().kind,{near:chosen(),copy:chosen(),rename:false});
+    if (name==="duplicateMany" || name==="duplicate") return pasteNodes(subset(model,selection()));
+    if (name==="group" || name==="ungroup") {
+      if (!multi()) return;
+      const updated=groupNodes(model,selection(),name==="ungroup");
+      if (JSON.stringify(updated)!==JSON.stringify(model)) {
+        checkpoint();
+        model=updated;
+      }
+      focus();
+      return draw();
+    }
     if (name==="connect") {
-      if (!chosen()?.kind) selected=null;
+      if (!chosen()?.kind || multi()) pick([]);
       hand=false;
       connecting=!connecting;
     } else if (name==="undo" || name==="redo") {
@@ -630,13 +764,17 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
       if (!from.length) return;
       to.push(model);
       model=from.pop();
-      selected=null;
+      pick([]);
       connecting=false;
       menu.value="";
-    } else if (name==="remove" && chosen()) {
+    } else if ((name==="remove" || name==="removeMany") && chosen()) {
       checkpoint();
-      model=deleteSelection(model,selected);
-      selected=null;
+      const ids=selection();
+      if (ids.size) {
+        model={...model,nodes:model.nodes.filter(n=>!ids.has(n.id)),
+          edges:model.edges.filter(e=>!ids.has(e.from) && !ids.has(e.to))};
+      } else model=deleteSelection(model,selected);
+      pick([]);
       connecting=false;
     } else if (color && Object.hasOwn(colors,color) && chosen()?.kind && chosen().color!==color) {
       checkpoint();
@@ -678,7 +816,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     event.stopPropagation();
     if (event.key==="Escape" && drag) {
       event.preventDefault();
-      if (drag.type==="move") model=drag.before;
+      abortDrag();
       const {pointer}=drag;
       drag=null;
       if (canvas.hasPointerCapture(pointer)) canvas.releasePointerCapture(pointer);
@@ -722,29 +860,35 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     } else if (key==="Escape" && (hand || connecting || redirect)) {
       event.preventDefault(); redirect=null; connecting=hand=false; draw();
     } else if (!readonly) {
-      if (mod && key.toLowerCase()==="z") {
+      if (key==="Escape" && chosen()) {
+        event.preventDefault(); choose(null);
+      } else if (mod && key.toLowerCase()==="a") {
+        event.preventDefault(); pick(model.nodes); draw();
+      } else if (mod && key.toLowerCase()==="g") {
+        event.preventDefault(); handle(event.shiftKey?"ungroup":"group");
+      } else if (mod && key.toLowerCase()==="z") {
         event.preventDefault(); handle(event.shiftKey?"redo":"undo");
       } else if (mod && key.toLowerCase()==="d" && chosen()?.kind) {
         event.preventDefault(); handle("duplicate");
       } else if (mod && key.toLowerCase()==="c" && chosen()?.kind) {
-        event.preventDefault(); clipboard={...chosen()};
+        event.preventDefault(); clipboard=structuredClone(subset(model,selection()));
       } else if (mod && key.toLowerCase()==="v" && clipboard) {
-        event.preventDefault(); add(clipboard.kind,{near:chosen()?.kind?chosen():clipboard,copy:clipboard,rename:false});
+        event.preventDefault(); pasteNodes(clipboard);
       } else if (mod && key==="Enter" && !control("apply").disabled) {
         event.preventDefault(); handle("apply");
-      } else if (key==="Enter" && chosen() && event.target===canvas) {
+      } else if (key==="Enter" && chosen() && !multi() && event.target===canvas) {
         event.preventDefault();edit();
       } else if (key==="Delete" || key==="Backspace") {
         event.preventDefault();handle("remove");
       } else if (key.startsWith("Arrow") && chosen()?.kind) {
         event.preventDefault();
-        const node=chosen(), d=event.shiftKey?10:1;
+        const d=event.shiftKey?10:1;
         checkpoint();
-        node.x=bounded(node.x+(key==="ArrowLeft"?-d:key==="ArrowRight"?d:0),80,920);
-        node.y=bounded(node.y+(key==="ArrowUp"?-d:key==="ArrowDown"?d:0),45,555);
+        model=translate(model,selection(),key==="ArrowLeft"?-d:key==="ArrowRight"?d:0,
+          key==="ArrowUp"?-d:key==="ArrowDown"?d:0).graph;
         ensureVisible();
         draw();
-      } else if (key.length===1 && !mod && !event.altKey && chosen() && event.target===canvas) {
+      } else if (key.length===1 && !mod && !event.altKey && chosen() && !multi() && event.target===canvas) {
         edit();
       }
     }
@@ -841,6 +985,11 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
       </g>`);
     tell(hit?"松开连接到「"+nodeById(hit.id).label+"」":drag.end?"拖到新图形或连接点，松开空白处取消":"松开选择下一步图形");
   }
+  function abortDrag() {
+    if (drag?.before) model=drag.before;
+    if (drag?.type==="marquee") pick(drag.initial);
+    if (!readonly) {rubber.hidden=true; decorations();}
+  }
   let previousPress=null, pinch=null;
   const fingers=new Map();
   function fingerPair() {
@@ -854,7 +1003,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     canvas.setPointerCapture(event.pointerId);
     fingers.set(event.pointerId,client(event));
     if (fingers.size!==2) return;
-    if (drag?.type==="move") model=drag.before;
+    abortDrag();
     previousPress=drag=null;
     const pair=fingerPair();
     pinch={ratio:scale/pair.distance,anchor:local(pair)};
@@ -884,6 +1033,13 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     const id=target ? target.dataset.node ?? Number(target.dataset.edge) : null;
     const cursor=client(event), point=local(cursor);
     focus();
+    const handle=event.target.dataset.resize;
+    if (handle && !pan && chosen()?.kind && !multi()) {
+      previousPress=null;
+      drag={type:"resize",handle,id:selected,pointer:event.pointerId,cursor,point,before:model};
+      canvas.setPointerCapture(event.pointerId);
+      return;
+    }
     if (side && !pan && chosen()?.kind) {
       previousPress=null;
       drag={type:"port",side,origin:chosen(),pointer:event.pointerId,cursor};
@@ -897,26 +1053,69 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
       canvas.setPointerCapture(event.pointerId);
       return;
     }
-    const twice=!pan && !connecting && !redirect && previousPress?.id===id && selected===id &&
+    const extend=event.shiftKey || event.ctrlKey || event.metaKey;
+    if (!pan && !connecting && !redirect && typeof id==="string" && extend) {
+      const ids=selection(), toggle=ids.has(id);
+      const next=new Set(ids);
+      for (const n of members(model.nodes,new Set([id]))) {
+        if (toggle) next.delete(n.id);
+        else next.add(n.id);
+      }
+      previousPress=null;
+      pick(model.nodes.filter(n=>next.has(n.id)));
+      draw();
+      return;
+    }
+    const twice=!pan && !connecting && !redirect && !extend && previousPress?.id===id && selected===id &&
       event.timeStamp-previousPress.time<410 &&
       Math.hypot(cursor.x-previousPress.x,cursor.y-previousPress.y)<8;
     previousPress=pan || connecting || twice ? null : {id,time:event.timeStamp,...cursor};
     if (twice) return target ? edit() : add("text",{point});
     if (!pan && !target && connecting && chosen()?.kind) return openPalette("next",{point});
     if (pan || !target) {
-      drag={type:"pan",pointer:event.pointerId,cursor,tx,ty,clear:!pan};
+      drag=pan ? {type:"pan",pointer:event.pointerId,cursor,tx,ty} :
+        {type:"marquee",pointer:event.pointerId,cursor,point,extend,initial:model.nodes.filter(n=>selection().has(n.id))};
       canvas.setPointerCapture(event.pointerId);
     } else {
       if (!connecting && !redirect && typeof id==="string") {
-        drag={type:"move",id,pointer:event.pointerId,point,cursor,before:structuredClone(model)};
+        const included=selection().has(id);
+        drag={type:"move",id,pointer:event.pointerId,point,cursor,before:model};
         canvas.setPointerCapture(event.pointerId);
+        if (included && multi()) {
+          selected=id;
+          draw();
+          return;
+        }
       }
       choose(id);
     }
   });
+  // Auto-pan at the viewport edge while keeping the pointer attached to the
+  // original world coordinate. All frames of a drag share one undo snapshot.
+  let panFrame=0;
+  function edgePan() {
+    panFrame=0;
+    if (!drag?.current || !drag.moved || drag.type==="pan" || !dialog.isConnected || document.hidden) return;
+    const {x,y}=drag.current;
+    const speed=(value,size)=>value<32?Math.min(18,(32-value)*.45):
+      value>size-32?-Math.min(18,(value-size+32)*.45):0;
+    const vx=speed(x,canvas.clientWidth),vy=speed(y,canvas.clientHeight);
+    if (!vx && !vy) return;
+    fitted=false;
+    tx+=vx; ty+=vy;
+    view();
+    moveDrag(drag.current,drag.modifiers);
+    panFrame=requestAnimationFrame(edgePan);
+  }
   canvas.addEventListener("pointermove",event=>{
     if (drag?.pointer!==event.pointerId) return;
-    const cursor=client(event), point=local(cursor);
+    drag.current=client(event);
+    drag.modifiers={altKey:event.altKey,shiftKey:event.shiftKey};
+    moveDrag(drag.current,drag.modifiers);
+    if (!panFrame && drag?.moved && drag.type!=="pan") panFrame=requestAnimationFrame(edgePan);
+  });
+  function moveDrag(cursor,event) {
+    const point=local(cursor);
     const dx=cursor.x-drag.cursor.x, dy=cursor.y-drag.cursor.y;
     if (!drag.moved && Math.hypot(dx,dy)<3) return;
     drag.moved=true;
@@ -928,21 +1127,36 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
       view();
     } else if (drag.type==="port") {
       previewLink(point);
+    } else if (drag.type==="marquee") {
+      const a=drag.point;
+      rubber.hidden=false;
+      placeBox(rubber,{left:Math.min(a.x,point.x),top:Math.min(a.y,point.y),
+        right:Math.max(a.x,point.x),bottom:Math.max(a.y,point.y)});
+      const hits=inside(model.nodes,a,point);
+      pick(drag.extend ? [...drag.initial,...hits] : hits);
+      draw();
     } else {
-      const start=drag.before.nodes.find(n=>n.id===drag.id), node=nodeById(drag.id);
-      node.x=bounded(start.x+point.x-drag.point.x,80,920);
-      node.y=bounded(start.y+point.y-drag.point.y,45,555);
+      const tolerance=event.altKey?0:Math.min(30,5/scale);
+      const result=drag.type==="resize" ?
+        resize(drag.before,drag.id,drag.handle,point.x-drag.point.x,point.y-drag.point.y,event.shiftKey,tolerance) :
+        translate(drag.before,selection(),point.x-drag.point.x,point.y-drag.point.y,tolerance);
+      model=result.graph;
       paint();
+      decorations(result.guides);
     }
-  });
+  }
   const stop=event=>{
     if (drag?.pointer!==event.pointerId) return;
+    if (panFrame) {cancelAnimationFrame(panFrame);panFrame=0;}
     const last=drag;
     drag=null;
     const cancelled=event.type!=="pointerup";
     if (last.type==="pan") {
       canvas.classList.remove("draw-panning");
-      if (!cancelled && last.clear && !last.moved) return choose(null);
+    } else if (last.type==="marquee") {
+      rubber.hidden=true;
+      if (cancelled) pick(last.initial);
+      else if (!last.moved && !last.extend) return choose(null);
     } else if (last.type==="port") {
       if (!cancelled) {
         if (!last.moved) {
@@ -959,8 +1173,9 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
         redirect=null;
       }
     } else {
+      decorations();
       if (cancelled) model=last.before;
-      else if (last.moved) checkpoint(last.before);
+      else if (last.moved && JSON.stringify(last.before)!==JSON.stringify(model)) checkpoint(last.before);
     }
     draw();
   };

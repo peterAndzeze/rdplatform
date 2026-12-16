@@ -13,6 +13,8 @@ SHAPES = {
     "terminator": "开始/结束", "process": "子流程", "data": "输入/输出", "document": "文档", "database": "数据库",
     "delay": "延迟", "manual": "人工操作", "cloud": "云", "server": "服务器", "actor": "角色",
 }
+NODE_REQUIRED = {"id", "kind", "x", "y", "label", "color"}
+NODE_FIELDS_V2 = NODE_REQUIRED | {"width", "height", "group"}
 PORTS = {"left", "right", "top", "bottom"}
 EDGE_OPTIONS = {"route": {"straight", "elbow", "curve"}, "fromPort": PORTS, "toPort": PORTS}
 EDGE_REQUIRED = {"from", "to", "label"}
@@ -45,21 +47,42 @@ def _marks(text, marks):
 
 
 def _drawing(graph):
-    if (not isinstance(graph, dict) or set(graph) != {"nodes", "edges"}
-            or not isinstance(graph["nodes"], list) or not 1 <= len(graph["nodes"]) <= 40
-            or not isinstance(graph["edges"], list) or len(graph["edges"]) > 64):
-        raise PlatformError("每幅图应有 1 至 40 个节点，最多 64 条连线", 400)
+    # Only an explicit schema upgrade lifts the original canvas bounds.
+    if not isinstance(graph, dict):
+        raise PlatformError("请核对画板格式", 400)
+    expanded = "version" in graph
+    if expanded and (type(graph["version"]) is not int or graph["version"] != 2):
+        raise PlatformError("不支持此画板版本", 400)
+    node_limit, edge_limit = (160, 256) if expanded else (40, 64)
+    fields = NODE_FIELDS_V2 if expanded else NODE_REQUIRED
+    left, top, right, bottom = (-10_000_000, -10_000_000, 10_000_000, 10_000_000) if expanded else (80, 45, 920, 555)
+    if (set(graph) != ({"version", "nodes", "edges"} if expanded else {"nodes", "edges"})
+            or not isinstance(graph["nodes"], list) or not 1 <= len(graph["nodes"]) <= node_limit
+            or not isinstance(graph["edges"], list) or len(graph["edges"]) > edge_limit):
+        raise PlatformError(f"每幅图应有 1 至 {node_limit} 个节点，最多 {edge_limit} 条连线", 400)
     ids = set()
+    groups = {}
     for node in graph["nodes"]:
-        if (not isinstance(node, dict) or set(node) != {"id", "kind", "x", "y", "label", "color"}
+        if (not isinstance(node, dict) or not NODE_REQUIRED <= node.keys() <= fields
                 or not isinstance(node["id"], str) or not re.fullmatch(r"n[0-9]{1,8}", node["id"])
                 or node["id"] in ids or not isinstance(node["kind"], str) or node["kind"] not in SHAPES
                 or not isinstance(node["color"], str) or node["color"] not in COLORS
-                or type(node["x"]) is not int or not 80 <= node["x"] <= 920
-                or type(node["y"]) is not int or not 45 <= node["y"] <= 555
+                or type(node["x"]) is not int or not left <= node["x"] <= right
+                or type(node["y"]) is not int or not top <= node["y"] <= bottom
                 or not _line(node["label"], 50) or not node["label"].strip()):
             raise PlatformError("请核对图形、颜色、位置和节点编号，节点须有 1 至 50 字的单行文字", 400)
+        if "width" in node or "height" in node:
+            if (type(node.get("width")) is not int or not 48 <= node["width"] <= 1200
+                    or type(node.get("height")) is not int or not 32 <= node["height"] <= 900):
+                raise PlatformError("图形宽度须为 48 至 1200，高度须为 32 至 900，均为整数", 400)
+        if "group" in node:
+            group = node["group"]
+            if not isinstance(group, str) or not re.fullmatch(r"g[0-9]{1,8}", group):
+                raise PlatformError("请核对图形组合编号", 400)
+            groups[group] = groups.get(group, 0) + 1
         ids.add(node["id"])
+    if 1 in groups.values():
+        raise PlatformError("每组至少需要两个图形", 400)
     links = set()
     for edge in graph["edges"]:
         if (not isinstance(edge, dict) or not EDGE_REQUIRED <= edge.keys() <= EDGE_FIELDS
