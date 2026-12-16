@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from rdplatform import document_blocks, documents, maintenance
+from rdplatform import document_analysis, document_blocks, document_review, documents, maintenance
 from rdplatform.domain import Actor, PlatformError
 from rdplatform.platform import Platform
 
@@ -83,6 +83,53 @@ class DocumentBlockTests(unittest.TestCase):
         conflict["drawing"]["edges"].clear()
         with self.assertRaises(PlatformError):
             self.save([conflict, marked], base)
+
+    def test_shape_library_survives_save_and_review_as_named_nodes(self):
+        kinds = ("rect ellipse diamond note text circle triangle hexagon star arrow "
+                 "terminator process data document database delay manual cloud server actor").split()
+        labels = "矩形 椭圆 判断 便签 文字 圆形 三角形 六边形 五角星 右箭头 开始/结束 子流程 输入/输出 文档 数据库 延迟 人工操作 云 服务器 角色".split()
+        nodes = [node(i, f"步骤{i}", kind=kind) for i, kind in enumerate(kinds, 1)]
+        block = {"type": "drawing", "text": "流程", "drawing": {"nodes": nodes, "edges": []}}
+        doc = self.save([block])
+        self.assertEqual(doc["blocks"], [block])
+        source, _ = document_review._source(doc)
+        self.assertEqual(source.splitlines()[1:], [f"n{i} · {label} · 步骤{i}" for i, label in enumerate(labels, 1)])
+
+    def test_connector_options_preserve_history_without_changing_model_input(self):
+        old = self.save([diagram()])
+        styled = diagram()
+        styled["drawing"]["edges"][0].update(route="elbow", fromPort="bottom", toPort="left")
+        styled["drawing"]["edges"][1].update(route="curve", fromPort="right", toPort="top")
+        doc = self.save([styled], old)
+        self.assertEqual(doc["version"], 2)
+        self.assertEqual(old["block_ids"], doc["block_ids"])
+        self.assertEqual(document_review._source(old), document_review._source(doc))
+        self.assertEqual(document_analysis._evidence(old, []), document_analysis._evidence(doc, []))
+        another = diagram()
+        another["drawing"]["edges"] = [dict(edge(1, 2), route="straight"), dict(edge(2, 1), toPort="right"),
+                                       dict(edge(2, 3, "是"), fromPort="bottom")]
+        self.assertEqual(self.save([another], doc)["blocks"], [another])
+        for version, expected in enumerate((diagram(), styled), 1):
+            item = self.platform.apply(self.actor, "get_document", dict(document=doc["id"], version=version))
+            self.assertEqual(item["blocks"], [expected])
+
+    def test_connector_options_are_closed_and_do_not_allow_duplicate_links(self):
+        for key in ("route", "fromPort", "toPort"):
+            for value in (None, False, 1, [], {}, "", "auto", "elbow" if key != "route" else "top"):
+                with self.subTest(key=key, value=value):
+                    block = diagram()
+                    block["drawing"]["edges"][0][key] = value
+                    self.reject([block])
+        styled = dict(edge(1, 2), route="curve", fromPort="left")
+        for key in ("from", "to", "label"):
+            invalid = styled.copy()
+            del invalid[key]
+            self.reject([{**diagram(), "drawing": {"nodes": diagram()["drawing"]["nodes"], "edges": [invalid]}}])
+        for edges in ([styled, dict(edge(1, 2, "重试"), route="elbow")], [dict(styled, path="M0 0")]):
+            block = diagram()
+            block["drawing"]["edges"] = edges
+            self.reject([block])
+        self.assertEqual(self.platform.view(self.actor)["documents"], [])
 
     def test_utf16_ranges_preserve_inline_marks_without_accepting_html_or_split_emoji(self):
         block = {"type": "todo", "text": "A😀中", "checked": True, "marks": [

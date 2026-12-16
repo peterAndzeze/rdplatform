@@ -7,7 +7,16 @@ from .domain import PlatformError
 
 TEXT_TYPES = {"paragraph", "heading1", "heading2", "heading3", "bullet", "ordered", "todo", "quote", "code"}
 MARKS = {"bold", "italic", "strike", "code", "highlight", "underline"}
-SHAPES = {"rect": "矩形", "ellipse": "椭圆", "diamond": "判断", "note": "便签", "text": "文字"}
+SHAPES = {
+    "rect": "矩形", "ellipse": "椭圆", "diamond": "判断", "note": "便签", "text": "文字",
+    "circle": "圆形", "triangle": "三角形", "hexagon": "六边形", "star": "五角星", "arrow": "右箭头",
+    "terminator": "开始/结束", "process": "子流程", "data": "输入/输出", "document": "文档", "database": "数据库",
+    "delay": "延迟", "manual": "人工操作", "cloud": "云", "server": "服务器", "actor": "角色",
+}
+PORTS = {"left", "right", "top", "bottom"}
+EDGE_OPTIONS = {"route": {"straight", "elbow", "curve"}, "fromPort": PORTS, "toPort": PORTS}
+EDGE_REQUIRED = {"from", "to", "label"}
+EDGE_FIELDS = EDGE_REQUIRED | EDGE_OPTIONS.keys()
 COLORS = {"blue", "teal", "orange", "purple", "gray", "red"}
 INVALID_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]")
 INVALID_LINE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029\ud800-\udfff\ufffe\uffff]")
@@ -53,11 +62,15 @@ def _drawing(graph):
         ids.add(node["id"])
     links = set()
     for edge in graph["edges"]:
-        if (not isinstance(edge, dict) or set(edge) != {"from", "to", "label"}
+        if (not isinstance(edge, dict) or not EDGE_REQUIRED <= edge.keys() <= EDGE_FIELDS
                 or not _line(edge["label"], 20)
                 or not all(isinstance(edge[k], str) and edge[k] in ids for k in ("from", "to"))
                 or edge["from"] == edge["to"] or (edge["from"], edge["to"]) in links):
             raise PlatformError("连线须指向不同的有效节点，同向连线不可重复，条件最多 20 字", 400)
+        # Omitted routing and ports remain automatic, preserving older snapshots.
+        for key, choices in EDGE_OPTIONS.items():
+            if key in edge and (not isinstance(edge[key], str) or edge[key] not in choices):
+                raise PlatformError("请核对连线样式和起止连接点", 400)
         links.add((edge["from"], edge["to"]))
 
 

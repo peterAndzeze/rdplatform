@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {drawingTemplate, drawingSVG, deleteSelection, validateDrawing, nextPlacement} from "../web/drawing.js";
+import {drawingTemplate, drawingSVG, deleteSelection, validateDrawing, nextPlacement, editConnection} from "../web/drawing.js";
 
 test("流程图、思维导图和门店模板均可保存、重开并导出独立 SVG", () => {
   for (const type of ["flow","mind","store"]) {
@@ -105,4 +105,45 @@ test("画布边缘和密集布局仍产生可保存的整数位置",()=>{
   }
   assert.deepEqual(validateDrawing(model),model);
   assert.equal(new Set(model.nodes.map(({x,y})=>x+","+y)).size,40);
+});
+
+test("连线调整保留条件、交换端口，恢复自动后兼容旧图",()=>{
+  const graph=drawingTemplate("flow");
+  const original=structuredClone(graph);
+  const move=editConnection(graph,2,"to","n1","top");
+  const anchor=editConnection(move,2,"from","n3","right");
+  const bent=editConnection(anchor,2,"route","elbow");
+  assert.deepEqual(editConnection(bent,2,"reverse").edges[2],
+    {from:"n1",to:"n3",label:"是",route:"elbow",fromPort:"top",toPort:"right"});
+  assert.deepEqual(editConnection(bent,2,"route","auto").edges[2],{from:"n3",to:"n1",label:"是"});
+  assert.deepEqual(graph,original);
+  assert.throws(()=>editConnection(graph,2,"to","n5"));
+  assert.throws(()=>editConnection(graph,2,"to","n3"));
+});
+
+test("在判断分支中插入步骤时条件仅随第一段保留，端口归属不变",()=>{
+  const graph=drawingTemplate("flow");
+  graph.nodes.push({...graph.nodes[0],id:"n6",kind:"manual",label:"复核"});
+  Object.assign(graph.edges[2],{fromPort:"right",toPort:"left",route:"curve"});
+  const result=editConnection(graph,2,"insert","n6");
+  assert.deepEqual(result.edges.slice(2,4),[
+    {from:"n3",to:"n6",label:"是",fromPort:"right",route:"curve"},
+    {from:"n6",to:"n4",label:"",toPort:"left",route:"curve"},
+  ]);
+  assert.equal(graph.edges.length,5);
+  assert.throws(()=>editConnection(graph,2,"insert","n7"));
+});
+
+test("图形端口及走线只允许枚举字符串，同向边换样式仍算重复",()=>{
+  const graph=drawingTemplate("flow");
+  const extra=bits=>({...graph,edges:[{from:"n3",to:"n4",label:"",...bits}]});
+  for (const key of ["route","toPort","fromPort"]) {
+    for (const bad of ["auto","__proto__","x",["left"],null,false,undefined,{}])
+      assert.throws(()=>drawingSVG(extra({[key]:bad})));
+  }
+  for (const route of ["straight","elbow","curve"]) {
+    const e=extra({route,fromPort:"bottom",toPort:"left"});
+    assert.doesNotMatch(drawingSVG(e),/undefined|NaN|Infinity/);
+    assert.throws(()=>validateDrawing({...graph,edges:graph.edges.concat(e.edges)}));
+  }
 });
