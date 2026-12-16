@@ -4,7 +4,8 @@ import re
 from time import time
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from . import access, document_blocks, maintenance
+from . import access, document_blocks, document_live, maintenance
+from . import document_mentions as mentions
 from .domain import PlatformError, now, text
 
 SYNC = "sync_document"
@@ -24,6 +25,9 @@ def initialize(db):
         workspace TEXT, id TEXT, seq INTEGER, thread TEXT, version INTEGER,
         author TEXT, author_name TEXT, created_at TEXT, kind TEXT, details TEXT,
         PRIMARY KEY(workspace,id,seq))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS document_cursors (
+        workspace TEXT, id TEXT, principal TEXT, version INTEGER, block_id TEXT, point INTEGER, stop INTEGER,
+        PRIMARY KEY(workspace,id,principal))""")
     db.execute("""CREATE TABLE IF NOT EXISTS document_presence (
         workspace TEXT, id TEXT, principal TEXT, seen INTEGER, membership INTEGER, generation INTEGER,
         PRIMARY KEY(workspace,id,principal))""")
@@ -112,7 +116,12 @@ def working_copy(payload, title, base=None, latest=None):
     mine = dict(zip(ids, payload["blocks"]))
     theirs = dict(zip(latest["block_ids"], latest["blocks"]))
     # Also compare removed blocks; discarding a concurrent edit is a conflict.
-    result = {key: _choose(before.get(key), mine.get(key), theirs.get(key))
+    def resolve(original, local, saved):
+        if payload.get("coedit") is True:
+            return document_live.merge_block(original, local, saved, _choose)
+        return _choose(original, local, saved)
+
+    result = {key: resolve(before.get(key), mine.get(key), theirs.get(key))
               for key in before.keys() | mine.keys() | theirs.keys()}
     return title, [result[key] for key in order], order
 
@@ -128,6 +137,8 @@ def discussion(db, key, doc):
     for seq, thread, version, author, name, at, kind, details in events:
         info = {"author": name, "author_id": author, "at": at, "version": version}
         value = json.loads(details)
+        if value.get("mentions"):
+            info["mentions"] = value["mentions"]
         if kind == "add":
             identifier, source = value["block_id"], value["block"]
             if identifier is None:
@@ -139,6 +150,7 @@ def discussion(db, key, doc):
             threads[thread] = {**info, "id": thread, "block_id": identifier, "anchor": anchor,
                                "quote": document_blocks.description(source) if source else "", "text": value["text"],
                                "resolved": False, "replies": []}
+            mentions.locate(threads[thread], value, blocks.get(identifier))
         elif kind == "reply":
             threads[thread]["replies"].append({**info, "text": value["text"]})
         else:
@@ -147,7 +159,7 @@ def discussion(db, key, doc):
     return {"comment_revision": seq, "comments": list(threads.values())}
 
 
-def comment(db, actor, doc, action, payload):
+def comment(db, actor, doc, action, payload, state):
     version = payload.get("version")
     if type(version) is not int or version != doc["version"]:
         raise PlatformError("文档已更新，请核对最新内容后再处理评论", 409)
@@ -179,31 +191,64 @@ def comment(db, actor, doc, action, payload):
             if type(payload.get("resolved")) is not bool or payload["resolved"] == row["resolved"]:
                 raise PlatformError("请选择有效的评论处理状态", 400)
             kind = "resolve" if payload["resolved"] else "reopen"
+    mentions.prepare(db, state, actor, doc, kind, payload, details)
     db.execute("INSERT INTO document_comment_events VALUES(?,?,?,?,?,?,?,?,?,?)",
                (actor.workspace, doc["id"], doc["comment_revision"] + 1, thread, version, actor.identity,
                 actor.name, now(), kind, json.dumps(details, ensure_ascii=False)))
+    mentions.deliver(db, state, actor, doc, details)
 
 
-def _presence(db, state, actor, doc):
+def _cursor(db, key, actor, version, value):
+    principal = (*key, actor.identity)
+    db.execute("DELETE FROM document_cursors WHERE workspace=? AND id=? AND principal=?", principal)
+    if value is None:
+        return
+    if (not isinstance(value, dict) or value.keys() != {"block_id", "start", "end"}
+            or type(value["start"]) is not int or type(value["end"]) is not int
+            or not 0 <= value["start"] <= value["end"] <= 4000
+            or not isinstance(value["block_id"], str)):
+        raise PlatformError("无效的协作光标", 400)
+    ids = block_ids(db, (*key, version), 0)
+    if not ids:
+        # Before stable block records existed, the reader derived IDs from the revision.
+        row = db.execute("SELECT blocks FROM document_versions WHERE workspace=? AND id=? AND version=?",
+                         (*key, version)).fetchone()
+        ids = block_ids(db, (*key, version), len(json.loads(row[0])))
+    if value["block_id"] not in ids:
+        raise PlatformError("光标不属于当前文档版本", 400)
+    db.execute("INSERT INTO document_cursors VALUES(?,?,?,?,?,?,?)",
+               (*principal, version, value["block_id"], value["start"], value["end"]))
+
+
+def _presence(db, state, actor, doc, cursor):
     key = actor.workspace, doc["id"]
     project = doc["project"]
     repos = access.project_repositories(state["projects"][project])
     stamp = int(time())
     db.execute("DELETE FROM document_presence WHERE workspace=? AND id=? AND seen<=?",
                (*key, stamp - PRESENCE_SECONDS))
+    db.execute("""DELETE FROM document_cursors WHERE workspace=? AND id=? AND principal NOT IN
+                  (SELECT principal FROM document_presence WHERE workspace=? AND id=?)""", (*key, *key))
+    _cursor(db, key, actor, doc["version"], cursor)
     current = access.subject(db, state, actor, project)
     db.execute("INSERT OR REPLACE INTO document_presence VALUES(?,?,?,?,?,?)",
                (*key, actor.identity, stamp, current["membership_revision"], current["generation"]))
     online = [{"id": actor.identity, "name": actor.name}]
-    rows = db.execute("""SELECT principal,membership,generation FROM document_presence
-                         WHERE workspace=? AND id=? AND principal<>? ORDER BY principal""", (*key, actor.identity))
-    for principal, revision, generation in rows:
+    rows = db.execute("""SELECT p.principal,p.membership,p.generation,c.block_id,c.point,c.stop
+                         FROM document_presence p LEFT JOIN document_cursors c
+                         ON c.workspace=p.workspace AND c.id=p.id AND c.principal=p.principal AND c.version=?
+                         WHERE p.workspace=? AND p.id=? AND p.principal<>? ORDER BY p.principal""",
+                      (doc["version"], *key, actor.identity))
+    for principal, revision, generation, block, start, end in rows:
         # Do not advertise identities after revocation, even during the heartbeat window.
         member = maintenance._actor(actor.workspace, maintenance._member(db, actor.workspace, principal))
         if (member and maintenance.authorization_revision(db, actor.workspace, principal) == revision
                 and access.grant_generation(state, project, "member", principal) == generation
                 and access.allowed(state, member, project, repos=repos)):
-            online.append({"id": principal, "name": member.name})
+            entry = {"id": principal, "name": member.name}
+            if block:
+                entry["cursor"] = {"block_id": block, "start": start, "end": end}
+            online.append(entry)
     return online
 
 
@@ -215,7 +260,9 @@ def sync(db, state, actor, head, payload, read):
     if type(version) is not int or type(revision) is not int or min(version, revision) < 0:
         raise PlatformError("请提供文档与评论版本", 400)
     latest, = db.execute("SELECT coalesce(max(seq),0) FROM document_comment_events WHERE workspace=? AND id=?", key).fetchone()
-    result = {"version": head["version"], "comment_revision": latest, "online": _presence(db, state, actor, head)}
+    caret = payload.get("cursor") if version == head["version"] else None
+    result = {"version": head["version"], "comment_revision": latest, "online": _presence(db, state, actor, head, caret)}
+    result["document_unread"] = mentions.unread(db, state, actor)
     if version != head["version"] or revision != latest:
         doc = read(db, state, actor, head["id"])
         if version != doc["version"]:

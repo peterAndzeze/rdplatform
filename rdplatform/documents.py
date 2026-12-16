@@ -4,11 +4,13 @@ import re
 from uuid import uuid4
 
 from . import access, document_catalog, document_blocks, document_collaboration as collaboration, document_images, maintenance
+from . import document_library as library, document_mentions
 from .domain import PlatformError, now, seed
 
 GET = "get_document"
 SAVE = "save_document"
 ACTIONS = {GET, SAVE, document_images.GET, document_images.UPLOAD} | collaboration.ACTIONS | document_catalog.ACTIONS
+ACTIONS |= library.ACTIONS | document_mentions.ACTIONS
 
 
 def initialize(store):
@@ -16,6 +18,7 @@ def initialize(store):
     with store.transaction() as db:
         collaboration.initialize(db)
         document_images.initialize(db)
+        document_mentions.initialize(db)
         db.execute("""CREATE TABLE IF NOT EXISTS project_documents (
             workspace TEXT, id TEXT, project TEXT NOT NULL, source TEXT NOT NULL, latest INTEGER NOT NULL,
             PRIMARY KEY(workspace,id))""")
@@ -27,6 +30,7 @@ def initialize(store):
             workspace TEXT, id TEXT, version INTEGER, destination TEXT NOT NULL, requested_by TEXT NOT NULL,
             remote_id TEXT, revision INTEGER, written INTEGER DEFAULT 0, nonce TEXT, completed TEXT,
             PRIMARY KEY(workspace,id,version))""")
+        library.initialize(db, store)
 
 
 def _summary(row, actor):
@@ -36,20 +40,14 @@ def _summary(row, actor):
             "can_edit": actor.role in {"owner", "editor"}}
 
 
-SUMMARY = """SELECT d.id,d.project,d.source,v.version,v.title,v.author_name,v.updated_at
-    FROM project_documents d JOIN document_versions v USING(workspace,id)
+SUMMARY_COLUMNS = "d.id,d.project,d.source,v.version,v.title,v.author_name,v.updated_at"
+SUMMARY = f"""SELECT {SUMMARY_COLUMNS} FROM project_documents d JOIN document_versions v USING(workspace,id)
     WHERE d.workspace=?"""
 
 
 def workspace_view(db, state, actor):
-    projects = {key for key, item in state["projects"].items()
-                if access.allowed(state, actor, key, repos=access.project_repositories(item))}
-    rows = db.execute(SUMMARY + " AND v.version=d.latest ORDER BY v.updated_at DESC,v.rowid DESC",
-                      (actor.workspace,))
-    return {"documents": [{**_summary(row, actor), "catalog": document_catalog.filing(state, actor, row[0]),
-                           "parent": state.get("document_parents", {}).get(row[0])}
-                          for row in rows if row[1] in projects],
-            "document_projects": sorted(projects) if actor.role in {"owner", "editor"} else []}
+    return {**library.view(db, state, actor, workspace=True),
+            "document_unread": document_mentions.unread(db, state, actor)}
 
 
 def _require(state, actor, project):
@@ -58,7 +56,7 @@ def _require(state, actor, project):
     access.require(state, actor, project, repos=access.project_repositories(state["projects"][project]))
 
 
-def _head(db, state, actor, identifier):
+def _head(db, state, actor, identifier, *, snapshot=None):
     if not isinstance(identifier, str) or not re.fullmatch(r"DOC-[0-9A-F]{16}", identifier):
         raise PlatformError("请选择有效文档", 400)
     key = (actor.workspace, identifier)
@@ -69,14 +67,20 @@ def _head(db, state, actor, identifier):
         raise PlatformError("文档不存在或超出授权范围", 404)
     project, latest, source, author = row
     _require(state, actor, project)
-    return {"id": identifier, "project": project, "version": latest, "latest": latest,
+    trashed = library.is_trashed(db, actor.workspace, identifier)
+    if trashed and not (type(snapshot) is int and any(
+            row["document"] == identifier and row["version"] == snapshot
+            for row in state.get("document_links", {}).values())):
+        raise PlatformError("文档已移入回收站，请恢复后再打开", 404)
+    return {"id": identifier, "project": project, "version": latest, "latest": latest, "trashed": trashed,
             "source": json.loads(source), "author_id": author}
 
 
 def _read(db, state, actor, identifier, version=None):
     from . import document_review
 
-    latest = _head(db, state, actor, identifier)["latest"]
+    head = _head(db, state, actor, identifier, snapshot=version)
+    latest = head["latest"]
     key = (actor.workspace, identifier)
     number = latest if version is None else version
     if type(number) is not int or not 1 <= number <= latest:
@@ -94,6 +98,15 @@ def _read(db, state, actor, identifier, version=None):
     item["catalog"] = next(iter(item["catalog_history"]), None)
     item.update(collaboration.discussion(db, key, item))
     item["review"] = document_review.view(db, state, actor, item)
+    if head["trashed"]:
+        # The requirement explicitly links to this immutable snapshot. Do not
+        # expose a live edit token or titles of other revisions via history.
+        item.update(trashed=True, can_edit=False, parent=None,
+                    history=[entry for entry in item["history"] if entry["version"] == number])
+        item["review"].update(can_analyze=False, can_transfer=False, can_approve=False,
+                              reason="原文档在回收站中，仅可查阅关联版本。")
+    else:
+        item.update(library.details(db, actor, identifier), edit_token=library.edit_token(db, state, actor, head))
     return item
 
 
@@ -132,6 +145,7 @@ def _save(db_store, db, state, actor, payload):
         if "catalog" in payload or "parent" in payload:
             raise PlatformError("已有文档请使用单独的归类操作", 400)
         previous = _read(db, state, actor, identifier)
+        library.check_token(db, state, actor, previous, payload)
         if previous["project"] != project or previous["source"] != source:
             raise PlatformError("不可更改文档所属项目和原始需求版本", 409)
         merged = current != previous["version"]
@@ -152,8 +166,10 @@ def _save(db_store, db, state, actor, payload):
                 actor.identity, actor.name, now()))
     db.execute("INSERT INTO document_block_ids VALUES(?,?,?,?)",
                (actor.workspace, identifier, current + 1, json.dumps(ids)))
+    library.index_content(db, actor.workspace, identifier, current + 1, blocks)
     if not current:
         document_catalog.initial_filing(db, state, actor, identifier, payload)
+        library.created(db, state, actor, identifier, project)
         if "parent" in payload or identifier in state.get("document_catalog", {}).get("filings", {}):
             # The directory ledger lives in the workspace. Content remains in document_versions.
             db_store.save(db, actor.workspace, state)
@@ -234,23 +250,41 @@ def apply(store, actor, action, payload):
         raise PlatformError("未知文档操作", 400)
     if action in document_catalog.ACTIONS:
         return document_catalog.apply(store, actor, action, payload)
-    with store.transaction(write=action not in {GET, document_images.GET}) as db:
+    visiting = action == GET and payload.get("visit") is True
+    reading = action in {GET, document_images.GET, library.GET, library.SEARCH} and not visiting
+    with store.transaction(write=not reading) as db:
         state = store.load(db, actor.workspace) or seed(actor.workspace)
+        if action in library.ACTIONS:
+            return library.apply(store, db, state, actor, action, payload)
         if action in {document_images.GET, document_images.UPLOAD}:
             reading = action == document_images.GET
             check = maintenance.refresh_actor if reading else maintenance.check_actor
             current = check(db, actor, registered=True)
             _require(state, current, payload.get("project"))
             return (document_images.get if reading else document_images.upload)(db, current, payload)
+        if action in document_mentions.ACTIONS:
+            return document_mentions.apply(db, state, maintenance.refresh_actor(db, actor), action, payload, _head)
         if action == GET:
-            return _read(db, state, maintenance.refresh_actor(db, actor), payload.get("document"), payload.get("version"))
+            if type(payload.get("visit", False)) is not bool:
+                raise PlatformError("请指定是否记录访问", 400)
+            actor = maintenance.refresh_actor(db, actor, registered=visiting)
+            item = _read(db, state, actor, payload.get("document"), payload.get("version"))
+            if visiting and not item.get("trashed"):
+                item["visited_at"] = library.visit(db, actor, item["id"])
+            return item
         if action == collaboration.SYNC:
             actor = maintenance.refresh_actor(db, actor)
             head = _head(db, state, actor, payload.get("document"))
+            library.check_token(db, state, actor, head, payload)
             return collaboration.sync(db, state, actor, head, payload, _read)
         actor = maintenance.check_actor(db, actor)
         if action == SAVE:
-            return _save(store, db, state, actor, payload)
+            matched = "document_proof" in payload and payload["document_proof"] == library.proof(db, state, actor)
+            result = _save(store, db, state, actor, payload)
+            if matched:
+                result["document_proof"] = library.proof(db, state, actor)
+            return result
         item = _read(db, state, actor, payload.get("document"))
-        collaboration.comment(db, actor, item, action, payload)
+        library.check_token(db, state, actor, item, payload)
+        collaboration.comment(db, actor, item, action, payload, state)
         return _read(db, state, actor, item["id"])

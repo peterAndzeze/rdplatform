@@ -75,8 +75,11 @@ def _directory(db, state, actor):
     # Pin the actor's membership and both sides' grant generations, even after re-grant.
     revisions = {doc: entries[-1]["revision"] for doc, entries in directory["filings"].items()
                  if entries and entries[-1]["project"] in projects}
+    changes = [(key, generation) for key, generation, pid in db.execute("""
+        SELECT l.id,l.generation,d.project FROM document_layout l JOIN project_documents d USING(workspace,id)
+        WHERE l.workspace=? AND l.generation>0 ORDER BY l.id""", (actor.workspace,)) if pid in projects]
     token = [actor.workspace, actor.identity, actor.role, maintenance.authorization_revision(
-        db, actor.workspace, actor.identity), result, revisions,
+        db, actor.workspace, actor.identity), result, revisions, changes,
         [access.grant_generation(state, pid, "member", actor.identity) for pid in projects]]
     result["proof"] = sha256(json.dumps(token, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return result
@@ -166,7 +169,7 @@ def _classify(db, state, directory, actor, payload):
 
 
 def _bind_parent(db, state, actor, identifier, payload):
-    from . import documents
+    from . import document_library, documents
 
     parent = payload["parent"]
     if (not isinstance(parent, dict) or parent.keys() != {"document", "version", "filing"}
@@ -174,19 +177,21 @@ def _bind_parent(db, state, actor, identifier, payload):
             or identifier == parent["document"] or payload.get("source")):
         raise PlatformError("请选择同一项目的父文档", 400)
     head = documents._head(db, state, actor, parent["document"])
+    if "parent_token" in payload:
+        document_library.check_token(db, state, actor, head, {"edit_token": payload["parent_token"]})
     current = filing(state, actor, head["id"])
     if (head["project"] != payload["project"] or parent["version"] != head["version"]
             or parent["filing"] != (current or {}).get("revision", 0)):
         raise PlatformError("父文档的项目、版本或归类已变化，请重新打开父文档", 409)
-    # New documents can only point to an existing parent. No move or cycle is possible.
+    # New children obey the same depth limit as moves.
     parents = state.setdefault("document_parents", {})
     ancestor = head["id"]
-    for _ in range(11):
+    for _ in range(document_library.MAX_DEPTH - 1):
         if ancestor not in parents:
             parents[identifier] = head["id"]
             return current if current and not current["restricted"] else None
         ancestor = parents[ancestor]
-    raise PlatformError("文档最多支持 12 层，请从较上层新建", 400)
+    raise PlatformError(f"文档最多支持 {document_library.MAX_DEPTH} 层，请从较上层新建", 400)
 
 
 def initial_filing(db, state, actor, identifier, payload):

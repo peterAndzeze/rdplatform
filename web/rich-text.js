@@ -213,7 +213,8 @@ function readField(field,row) {
   return withMarks(row,text,marks);
 }
 
-export function bindRichText(root,{getRow,onInput,onSplit,onMerge,onChangeType,onAddDrawing,onPasteBlocks,onInsert,canEdit}) {
+export function bindRichText(root,{getRow,onInput,onSplit,onMerge,onChangeType,onAddDrawing,onPasteBlocks,onInsert,canEdit,
+                                  onComment,canComment}) {
   const document = root.ownerDocument;
   const win = document.defaultView;
   const controller = new AbortController();
@@ -255,17 +256,21 @@ export function bindRichText(root,{getRow,onInput,onSplit,onMerge,onChangeType,o
     if (!valid(field) || composing) return hide();
     const [start,end] = selectionRich(field);
     if (slash && slash.field === field && start === end && slash.end === end) return;
-    if (start === end || rowOf(field).type === "code") return hide();
+    const code = rowOf(field).type === "code";
+    const comment = onComment && canComment?.() && rowOf(field).text.slice(start,end).trim();
+    if (start === end || code && !comment) return hide();
     slash = null;
     selected = {field,start,end};
     const marks = normalized(rowOf(field));
     bubble.className = "rt-popup rt-styles";
     bubble.setAttribute("aria-label","选区格式");
-    bubble.innerHTML = Object.entries(tools).map(([kind,[tag,label,icon]]) => {
+    bubble.innerHTML = code ? "" : Object.entries(tools).map(([kind,[tag,label,icon]]) => {
       const active = marks.some(m => m.kind === kind && m.start <= start && m.end >= end);
       return '<button type="button" data-style="'+kind+'" title="'+label+'" aria-label="'+label+
         '" aria-pressed="'+active+'"><'+tag+'>'+icon+'</'+tag+'></button>';
     }).join("");
+    if (comment) bubble.insertAdjacentHTML("beforeend",
+      '<button type="button" data-comment-selection title="评论选区（Ctrl / ⌘ + Alt + M）">评论</button>');
     position(field,true);
   }
   function style({field,start,end},kind) {
@@ -313,7 +318,11 @@ export function bindRichText(root,{getRow,onInput,onSplit,onMerge,onChangeType,o
   listen(bubble,"click",event => {
     const button = event.target.closest("button");
     if (!button) return;
-    if (selected) style(selected,button.dataset.style);
+    if (selected && button.hasAttribute("data-comment-selection")) {
+      const {field,start,end} = selected;
+      hide();
+      if (valid(field) && canComment()) onComment(indexOf(field),start,end);
+    } else if (selected) style(selected,button.dataset.style);
     else if (slash && valid(slash.field)) change(slash.field,button.dataset.command,slash.start,slash.end);
   });
   listen(document,"selectionchange",showStyles);
@@ -380,6 +389,11 @@ export function bindRichText(root,{getRow,onInput,onSplit,onMerge,onChangeType,o
     const key = event.key;
     const [start,end] = selectionRich(field);
     if (key === "Escape") return hide();
+    if (mod && event.altKey && event.code === "KeyM" && start !== end && onComment && canComment?.()) {
+      event.preventDefault();
+      hide();
+      return onComment(indexOf(field),start,end);
+    }
     if (slash?.field === field && ["ArrowDown","ArrowUp","Enter","Tab"].includes(key)) {
       event.preventDefault();
       if (key === "Enter" || key === "Tab") return change(field,slash.items[cursor][0],slash.start,slash.end);

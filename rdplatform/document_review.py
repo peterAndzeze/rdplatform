@@ -103,6 +103,9 @@ def _load(platform, db, actor, payload):
     actor = maintenance.check_actor(db, actor, registered=True)
     state = platform.store.load(db, actor.workspace) or seed(actor.workspace)
     doc = documents._read(db, state, actor, payload["document"])
+    if "edit_token" in payload:
+        from .document_library import check_token
+        check_token(db, state, actor, doc, payload)
     if doc["version"] != payload["version"]:
         raise PlatformError("文档已更新，请打开最新版本重新核对")
     return actor, state, doc
@@ -261,6 +264,8 @@ def _transfer(platform, db, state, actor, doc):
 
 def apply(platform, actor, action, payload):
     fields = {"document", "version"}
+    if "edit_token" in payload:
+        fields.add("edit_token")
     if action != ANALYZE:
         fields.update(("digest", "comment_revision"))
     if (payload.keys() != fields or type(payload["version"]) is not int or

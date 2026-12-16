@@ -1,11 +1,17 @@
 // A single flat search result per document, or the visible parent tree when browsing.
 export function pageRows(rows,folded,flat=false) {
   if (flat) return rows.map(doc=>({doc,depth:0,children:false}));
-  const visible=new Set(rows.map(d=>d.id)), groups=new Map(), seen=new Set(), result=[];
+  const visible=new Map(rows.map(d=>[d.id,d.project])), groups=new Map(), seen=new Set(), result=[];
   for (const doc of rows) {
-    const parent=visible.has(doc.parent) ? doc.parent : null;
+    const parent=doc.parent && visible.get(doc.parent)===doc.project ? doc.parent : null;
     if (!groups.has(parent)) groups.set(parent,[]);
     groups.get(parent).push(doc);
+  }
+  // Workspace rows are newest first. Positions only compare within a project and parent.
+  for (const siblings of groups.values()) {
+    if (siblings.every(d=>Number.isInteger(d.position))) {
+      siblings.sort((a,b)=>a.project.localeCompare(b.project) || a.position-b.position);
+    }
   }
   function walk(id,depth) {
     for (const doc of groups.get(id) || []) {

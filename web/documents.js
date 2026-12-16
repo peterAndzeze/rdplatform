@@ -1,4 +1,7 @@
-import {ancestors,pageRows} from "./doc-pages.js";
+import {createLibrary} from "./doc-library.js";
+import {bindMentions,mentionPayload} from "./doc-mentions.js";
+import {continueWriting,createCarets,liveCursor,shiftSelection} from "./doc-live.js";
+import {ancestors} from "./doc-pages.js";
 import {createOutline} from "./doc-outline.js";
 import {openCatalog} from "./doc-catalog.js";
 import {versionDiff} from "./doc-version-diff.js";
@@ -201,7 +204,11 @@ export function refreshDocumentLibrary(data, updated, beforePoll, scopeChanged =
   if ((active && data !== active.data) || data.documents !== beforePoll ||
       updated.workspace !== data.workspace || updated.actor.id !== data.actor.id ||
       updated.actor.role !== data.actor.role || !Array.isArray(updated.documents) ||
-      JSON.stringify(beforePoll) === JSON.stringify(updated.documents)) return false;
+      (data.document_proof === updated.document_proof && data.document_unread === updated.document_unread &&
+        JSON.stringify(beforePoll) === JSON.stringify(updated.documents))) return false;
+  data.document_proof = updated.document_proof;
+  data.document_unread = updated.document_unread;
+  active?.inbox(updated.document_unread);
   data.documents = updated.documents;
   active?.refreshLibrary();
   return true;
@@ -249,7 +256,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   window.addEventListener("beforeunload", warnBeforeUnload);
   root.innerHTML = `<div class="docs">
     <aside class="docs-library" aria-label="文档列表">
-      <div class="docs-row between"><h1>文档中心</h1>${canCreate ? button("new", "＋ 新建", "primary") : ""}</div>
+      <div class="docs-row between"><h1>文档中心</h1><button type="button" class="dm-bell" aria-label="提到我的评论"></button>${canCreate ? button("new", "＋ 新建", "primary") : ""}</div>
       <div class="doc-nav-tabs">
         <button type="button" data-doc="pages-tab" aria-pressed="true">文档</button>
         <button type="button" data-doc="outline-tab" aria-pressed="false">大纲</button>
@@ -294,6 +301,19 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   const narrow = () => window.matchMedia("(max-width:990px)").matches;
   const changes = {past:[],future:[], group:"",time:0};
   const folded=new Set();
+  const carets=createCarets(work);
+  const shelf=createLibrary({root,api,esc,time,notify,expire,icon,projectName,folded,current,open,lock,
+    busy:()=>state.busy || !!state.flight,getData:()=>data,getDoc:()=>doc,refresh:library,
+    canTrash:()=>!state.dirty && !state.noteDirty && !state.drawing && !state.flight,
+    removed:()=>{setRoute("");blank();}});
+  const mentions=bindMentions({root,api,esc,time,notify,current,expire,getDoc:()=>doc,getNotes:()=>notes,
+    busy:()=>state.busy,showPanel:choosePanel,open:async(id,thread)=>{
+      if(id!==doc?.id || historical) await open(id);
+      else if(!doc.comments?.some(c=>c.id===thread)) await sync();
+      return doc?.id===id && !historical;
+    }});
+  state.inbox=mentions.count;
+  mentions.count(data.document_unread);
   let followFirstHeading = false;
   const nav=find(".doc-outline");
   const outlineController=createOutline({root,nav,work,esc,onJump:i=>{
@@ -316,6 +336,10 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   // Discard old project choices and any requirement titles cached in a dialog.
   function refreshScope(updated) {
     data = state.data = updated;
+    shelf.reset();
+    mentions.reset();
+    mentions.count(updated.document_unread);
+    carets.clear();
     directory.close();
     directory.replaceChildren();
     if (dialog.querySelector("#docs-versions")) {
@@ -329,11 +353,13 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       if (!doc.id && (doc.pendingCatalog || doc.parentRef)) {
         delete doc.pendingCatalog;
         delete doc.parentRef;
+        delete doc.parentToken;
         delete doc.parent;
         notify("权限已变更，正文已保留。请重新确认文档归属。",true);
       }
       find(".doc-filing").innerHTML = filingMarkup();
       status();
+      mentions.paint();
     }
     const selected = filter.value;
     filter.innerHTML = projectOptions();
@@ -354,29 +380,15 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     const summary = doc && data.documents.find(d=>d.id===doc.id);
     if (summary && !historical && summary.version === doc.version) {
       doc.catalog = summary.catalog;
+      doc.parent = summary.parent;
       const label = find(".doc-filing");
       if (label) label.innerHTML = filingMarkup();
     }
-    const query = search.value.trim().toLowerCase();
-    const docs = data.documents.filter(d => (!filter.value || d.project === filter.value)
-      && [d.title, d.source?.requirement, projectName(d.project), d.catalog?.domain_name, d.catalog?.system_name,
-        d.catalog?.type_name, ...d.catalog?.related_names || []].some(label => label?.toLowerCase().includes(query)));
-    const list = find(".docs-list");
-    const focused = list.contains(document.activeElement) && document.activeElement.dataset.open;
-    const {scrollTop,scrollLeft} = list;
-    list.innerHTML = pageRows(docs,folded,!!query).map(({doc:d,depth,children}) => `<div class="doc-tree-row depth-${Math.min(depth,6)}">
-      ${children ? `<button type="button" data-fold-page="${esc(d.id)}" aria-label="切换下级文档" aria-expanded="${!folded.has(d.id)}">›</button>` : "<i></i>"}
-      <button class="docs-item" data-open="${esc(d.id)}" title="${esc(d.title)}"
-      aria-current="${d.id === doc?.id}"><strong>${icon("page")}<span>${esc(d.title)}</span></strong>
-      <span class="docs-muted">${esc(projectName(d.project))} · v${esc(d.version)} · ${esc(time(d.updated_at))}</span></button></div>`).join("")
-      || `<p class="docs-muted">${data.documents.length ? "没有匹配的文档" : "还没有保存的文档"}</p>`;
-    if (focused) ([...list.querySelectorAll("[data-open]")].find(row => row.dataset.open === focused) || search).focus({preventScroll:true});
-    list.scrollTop = scrollTop;
-    list.scrollLeft = scrollLeft;
+    shelf.render();
     const empty = find("[data-empty-library]");
     if (empty && data.documents.length) {
       empty.querySelector("h2").textContent = "团队文档已更新";
-      empty.querySelector("p").textContent = "请选择一篇文档打开，或按标题、需求编号查找。";
+      empty.querySelector("p").textContent = "请选择一篇文档，或搜索标题、正文和需求编号。";
     }
   }
 
@@ -489,6 +501,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     const parent=doc;
     if (!parent?.id || historical || !parent.can_edit || !start(parent.project,"blank")) return;
     doc.parent=parent.id;
+    doc.parentToken=parent.edit_token;
     doc.parentRef={document:parent.id,version:parent.version,filing:parent.catalog?.revision || 0};
     if (!parent.catalog?.restricted) doc.catalog=parent.catalog;
     find(".doc-filing").innerHTML=filingMarkup();
@@ -504,6 +517,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     dialog.close();
     setRoute(draft.source ? `${req.id}/${version}` : "new");
     if (narrow()) find(".docs").classList.remove("is-toggled");
+    shelf.reset();
     filter.value = draft.project;
     search.value = "";
     show(draft, mode !== "blank");
@@ -521,7 +535,9 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     find(".docs-count").textContent = `${count.toLocaleString("zh-CN")} 字 · ${doc.blocks.length} 块`;
     find(".docs-version").textContent = state.busy ? "处理中…" :
       (doc.version ? "v" + doc.version : "草稿") + (!doc.can_edit ? " · 只读" : state.dirty || !doc.id ? " · 未保存" : " · 已保存");
-    if (act("save")) act("save").disabled = state.busy || !state.dirty;
+    if (state.flight) find(".docs-version").textContent="正在同步…";
+    if (state.dirty) carets.clear();
+    if (act("save")) act("save").disabled = state.busy || !!state.flight || !state.dirty;
     for (const [name,items] of [["undo",changes.past],["redo",changes.future]])
       if (act(name)) act(name).disabled = state.busy || !items.length;
     if (act("history")) act("history").disabled = state.busy;
@@ -542,6 +558,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     conflict = false;
     doc = state.draft = value;
     state.dirty = dirty;
+    state.firstInput=0;
     index = 0;
     pop.hidden = true;
     work.innerHTML = `<div class="docs-head">
@@ -552,7 +569,8 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
           <span class="docs-version docs-muted" role="status"></span>
         </div>
         <div class="docs-row doc-actions">
-          ${doc.id ? historical ? `<a href="#documents/${encodeURIComponent(doc.id)}">返回最新版 ↗</a>` :
+          ${doc.id ? historical ? (doc.trashed ? '<span class="docs-muted">回收站 · 需求原文只读</span>' :
+            `<a href="#documents/${encodeURIComponent(doc.id)}">返回最新版 ↗</a>`) :
             `<span class="dc-online docs-muted"></span>` : ""}
           ${doc.id ? button("comments","评论") + button("review","AI 分析与评审","light") : ""}
           ${doc.can_edit ? button("save","保存版本","primary") : ""}
@@ -575,7 +593,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
           ${doc.updated_by ? `<span class="doc-byline" title="最近编辑"><span aria-hidden="true">${esc(Array.from(doc.updated_by.split("·").at(-1).trim())[0] || "文")}</span>${esc(doc.updated_by)}</span>${esc(time(doc.updated_at))}` : "草稿仅在本页，保存后可在项目中查看"}
           ${doc.source ? `<a href="#requirements/${encodeURIComponent(doc.source.requirement)}/${esc(doc.source.version)}">关联需求 ${esc(doc.source.requirement)} v${esc(doc.source.version)}</a>` : ""}
           <span class="docs-count"></span>
-          ${doc.id && !historical && doc.can_edit ? `<label title="停止输入约 3 秒后同步保存"><input type="checkbox" class="dc-auto" ${automatic ? "checked" : ""}>自动保存</label>` : ""}
+          ${doc.id && !historical && doc.can_edit ? `<label title="自动保存到项目，多人在线时加快同步"><input type="checkbox" class="dc-auto" ${automatic ? "checked" : ""}>自动保存</label>` : ""}
           </div>
         <div class="doc-filing">${filingMarkup()}</div>
         <div class="docs-body"></div>
@@ -769,6 +787,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   function lock(busy) {
     state.busy = busy;
     if (!doc) return;
+    if (!busy && state.deferred) schedule();
     work.querySelectorAll("textarea").forEach(field => { field.readOnly = busy || !doc.can_edit; });
     if (busy && document.activeElement === area(index) && document.activeElement.isContentEditable)
       state.restoreCursor = getSelection(document.activeElement);
@@ -782,6 +801,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
 
   async function request(action, payload, success) {
     if (state.busy || !current()) return;
+    if (state.flight) return notify("正在同步正文，请稍候");
     state.action = action;
     lock(true);
     try {
@@ -845,7 +865,8 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
 
   function open(id, version, blockId) {
     if (!discard()) return;
-    return request("get_document", {document:id,version}, result => {
+    return request("get_document", {document:id,version,visit:!version}, result => {
+      if (!version) shelf.visited(result);
       if (narrow()) find(".docs").classList.remove("is-toggled");
       setRoute(encodeURIComponent(result.id) + (version ? "/v/"+version : blockId ? "/block/"+blockId : ""));
       resetCollaboration();
@@ -854,12 +875,19 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     });
   }
 
-  function update(result, background = false) {
-    const {id, project, title, version, updated_at, updated_by, source, can_edit, catalog, parent} = result;
-    data.documents = [{id, project, title, version, updated_at, updated_by, source, can_edit, catalog, parent},
+  function record(result) {
+    const {id, project, title, version, updated_at, updated_by, source, can_edit, catalog, parent, position, favorite, visited_at} = result;
+    data.documents = [{id, project, title, version, updated_at, updated_by, source, can_edit, catalog, parent, position, favorite, visited_at},
       ...data.documents.filter(d => d.id !== id)];
+    data.document_proof=result.document_proof || null;
+  }
+
+  function update(result, background = false, local = null) {
+    record(result);
+    const {id}=result;
     if (background || result.merged || !doc.id) clearChanges();
     if (!background) {
+      shelf.reset();
       setRoute(encodeURIComponent(id));
       filter.value = "";
       search.value = "";
@@ -876,7 +904,9 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     if (state.restoreCursor && editing && document.activeElement === area(index)) {
       selection.splice(0,2,...state.restoreCursor);
     }
-    show(result);
+    const before=titleActive ? doc.title : doc.blocks[index]?.text;
+    if (local) base=structuredClone(result);
+    show(local || result,!!local);
     index = Math.max(0,Math.min(to, doc.blocks.length - 1));
     mark();
     if (cell && to >= 0) {
@@ -886,12 +916,15 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     if (selection && (titleActive || to >= 0)) {
       const input = titleActive ? find(".docs-title") : area(index);
       input.focus({preventScroll:true});
-      setSelection(input, ...selection);
+      const after=titleActive ? doc.title : doc.blocks[index]?.text;
+      setSelection(input,...(before!=null && after!=null ? shiftSelection(before,after,selection) : selection));
     }
   }
 
   function save(autosave = false) {
     if (state.busy || state.drawing || !state.dirty || !doc?.can_edit) return;
+    if (state.flight) return;
+    if (state.stale) throw new Error("编辑授权或文档状态已改变，请先保留草稿并重新打开文档。");
     const {id, title, project, blocks, version, source} = doc;
     if (!title.trim() || chars(title) > 100 || /[\r\n]/.test(title)) {
       find(".docs-title").focus();
@@ -908,10 +941,14 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     }
     if (wordCount(blocks) > 40000)
       throw new Error("正文超过 40,000 字，请拆分成多篇文档");
-    return request("save_document", {document:id, title, project, blocks, expected_version:version, source,
+    const payload={document:id, title, project, blocks, expected_version:version, source,
+      document_proof:data.document_proof,edit_token:doc.edit_token,coedit:!!id,
       ...(!id && doc.pendingCatalog ? {catalog:doc.pendingCatalog} : {}),
-      ...(!id && doc.parentRef ? {parent:doc.parentRef} : {}),
-      ...(id && doc.block_ids ? {block_ids:doc.block_ids} : {})}, result => {
+      ...(!id && doc.parentRef ? {parent:doc.parentRef,parent_token:doc.parentToken} : {}),
+      ...(id && doc.block_ids ? {block_ids:doc.block_ids} : {})};
+    if (autosave && peers?.length>1 && doc.block_ids?.every(Boolean) &&
+        JSON.stringify(doc.block_ids)===JSON.stringify(base?.block_ids)) return publishText(payload);
+    return request("save_document", payload, result => {
       update(result);
       if (result.merged || !autosave) notify((result.merged ? "已合并并保存 v" : "已保存 v") + result.version);
     });
@@ -998,6 +1035,14 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   }
 
   function resetCollaboration() {
+    mentions.reset();
+    carets.clear();
+    state.firstInput=0;
+    state.deferred=false;
+    state.flight=null;
+    state.retry=0;
+    state.stale=false;
+    state.pause=false;
     clearChanges();
     clearTimeout(state.timer);
     state.noteDirty = conflict = historical = false;
@@ -1009,17 +1054,99 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     rail.replaceChildren();
   }
 
+  // Keep the editor writable during co-editing. Acknowledgements belong only
+  // to the page which sent them, never to a new page or a replacement session.
+  async function publishText(payload) {
+    const session=doc, sent=structuredClone(payload);
+    const valid=()=>current() && session===doc && data===state.flight?.scope;
+    state.flight={session,scope:data};
+    status();
+    try {
+      const saved=await api("save_document",sent);
+      if (!valid()) return;
+      state.retry=0;
+      const changed=doc.title!==sent.title || JSON.stringify(doc.blocks)!==JSON.stringify(sent.blocks) ||
+        JSON.stringify(doc.block_ids)!==JSON.stringify(sent.block_ids);
+      const local=changed ? continueWriting(sent,doc,saved) : null;
+      // A concurrent identical edit or a no-op can return the newer head
+      // without allocating another revision or setting the merged flag.
+      const remoteContent=saved.title!==sent.title || JSON.stringify(saved.blocks)!==JSON.stringify(sent.blocks) ||
+        JSON.stringify(saved.block_ids)!==JSON.stringify(sent.block_ids);
+      if (remoteContent && (composing || state.drawing || (changed && !local))) {
+        // The server has preserved both writers. Keep any later local typing
+        // for comparison instead of replacing or resubmitting it.
+        conflict=true;
+        pending(saved);
+        return;
+      }
+      if (remoteContent) {
+        update(saved,true,local);
+      } else {
+        // No remote changes. Preserve DOM nodes and the native composing range.
+        const {blocks,block_ids,title}=doc;
+        base=structuredClone(saved);
+        Object.assign(doc,saved,{blocks,block_ids,title});
+        state.dirty=changed;
+        record(saved);
+        remote=null;
+        find(".dc-notice").hidden=true;
+        const byline=find(".doc-byline");
+        if (byline) {
+          byline.lastChild.textContent=saved.updated_by;
+          byline.firstChild.textContent=Array.from(saved.updated_by.split("·").at(-1).trim())[0] || "文";
+          byline.nextSibling.textContent=time(saved.updated_at);
+        }
+        library();
+        annotations();
+        refreshPanel();
+      }
+    } catch (error) {
+      if (!valid() || expired(error)) return;
+      if (error.status===409) {
+        conflict=true;
+        try {
+          const latest=await api("get_document",{document:session.id});
+          if (valid() && latest.version>session.version) pending(latest);
+        } catch (readError) { if (valid()) expired(readError); }
+      }
+      if (valid()) {
+        errorMessage(error);
+        if (error.status && error.status<500) state.pause=true;
+        else state.retry=Math.min(15000,(state.retry || 750)*2);
+      }
+    } finally {
+      if (state.flight?.session===session) {
+        state.flight=null;
+        if (current() && doc) {
+          status();
+          if (!state.pause && state.dirty && !conflict) schedule();
+        }
+      }
+    }
+  }
+
+  dialog.addEventListener("close",()=>{if (state.deferred && current()) schedule();});
+
   function schedule() {
+    state.deferred=false;
     clearTimeout(state.timer);
-    if (state.drawing || !automatic || !doc?.id || !state.dirty || composing || conflict || historical) return;
+    if (state.drawing || !automatic || !doc?.id || !state.dirty || composing || conflict || historical || state.flight || state.stale) return;
+    state.pause=false;
+    state.firstInput ||= performance.now();
+    const delay=peers?.length>1 ? Math.max(0,Math.min(340,900-(performance.now()-state.firstInput))) : 2500;
     state.timer = setTimeout(() => {
-      if (!current() || state.busy || composing || conflict || dialog.open) return;
+      if (!current() || composing || conflict) return;
+      if (state.busy || dialog.open) {
+        state.deferred=true;
+        return;
+      }
+      state.firstInput=0;
       try { save(true); } catch (error) { errorMessage(error); }
-    },2500);
+    },state.retry || delay);
   }
 
   function followSelection() {
-    if (state.noteDirty || notes.reply) return;
+    if (state.noteDirty || notes.reply || notes.selection) return;
     notes.block = doc.block_ids?.[index] || null;
     const anchor = find(".dc-anchor");
     if (anchor) anchor.value = notes.block || "";
@@ -1043,6 +1170,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       tag.textContent = String(total);
       area(i).closest(".docs-block").append(tag);
     }
+    mentions.paint();
   }
 
   function panelState() {
@@ -1080,6 +1208,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     rail.hidden = !panel;
     if (!panel) {
       rail.replaceChildren();
+      mentions.paint();
       return;
     }
     const previous = find(".dc-compose");
@@ -1097,6 +1226,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       find(".dc-compose").setSelectionRange(...selection);
     }
     rail.scrollTop = scroll;
+    mentions.paint();
   }
 
   function choosePanel(name) {
@@ -1126,25 +1256,32 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     const box = find(".dc-notice");
     box.hidden = false;
     box.innerHTML = `<span>${esc(remote.updated_by)} 保存了 v${esc(remote.version)}。${conflict ?
-      "请对照合并，草稿仍在本页。" : "保存时自动合并不同段落的修改。"}</span>
+      "请对照合并，草稿仍在本页。" : "保存时将合并互不冲突的修改。"}</span>
       ${button("compare","对照合并")}`;
     panelState();
   }
 
   async function sync() {
-    if (directory.open || !current() || !doc?.id || historical || syncing || state.busy || document.hidden || composing) return;
+    if (directory.open || !current() || !doc?.id || historical || syncing || state.busy || state.flight ||
+        document.hidden || composing || state.stale) return;
     const session = doc;
     syncing = true;
     try {
-      const delta = await api("sync_document",{document:doc.id, version:doc.version,
+      const version=doc.version;
+      const delta = await api("sync_document",{document:doc.id,version,edit_token:doc.edit_token,
+        cursor:!state.dirty ? liveCursor(doc,document.activeElement,getSelection) : undefined,
         comment_revision:doc.comment_revision ?? 0});
-      if (!current() || session !== doc || state.busy || composing) return;
+      if (!current() || session !== doc || doc.version!==version || state.busy || state.flight || composing) return;
+      const joined=!(peers?.length>1) && delta.online.length>1;
       peers = delta.online;
+      mentions.count(delta.document_unread);
+      if (joined && state.dirty) schedule();
+      carets.paint(doc, state.dirty || !!delta.document ? [] : peers);
       if (find(".dc-online")) find(".dc-online").innerHTML = participants(peers,data.actor.id,esc);
       if (delta.document) {
         if (dialog.open || directory.open || state.drawing) return;
         if (state.dirty) {
-          if (remote?.version !== delta.version) pending(delta.document);
+          if ((!automatic || conflict) && remote?.version !== delta.version) pending(delta.document);
           return;
         }
         if (!state.noteDirty && notes.block && !delta.document.block_ids.includes(notes.block)) notes.block = null;
@@ -1160,7 +1297,13 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       }
     } catch (error) {
       if (!current() || session !== doc || state.busy || expired(error)) return;
-      find(".dc-online").textContent = "协作离线，正在重连…";
+      carets.clear();
+      if (error.status===409) {
+        state.stale=true;
+        clearTimeout(state.timer);
+        errorMessage(error);
+        find(".dc-online").textContent="请重新打开文档";
+      } else find(".dc-online").textContent = "协作离线，正在重连…";
     } finally {
       syncing = false;
     }
@@ -1234,7 +1377,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       find(".dc-compose").focus();
       return;
     }
-    const payload = {document:doc.id, version:doc.version};
+    const payload = {document:doc.id, version:doc.version,edit_token:doc.edit_token};
     const note = doc.comments.find(c => c.id === (action === "post" ? notes.reply : id));
     const thread = note && {comment:note.id, revision:note.revision};
     const refresh = updated => {
@@ -1249,7 +1392,9 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
           !notes.reply && notes.block && !doc.block_ids.includes(notes.block)) return;
       const posting = note ? thread : {block_id:notes.block};
       return request(note ? "reply_document_comment" : "add_document_comment",
-        {...payload,...posting,text:notes.text.trim()}, result => {
+        {...payload,...posting,...mentionPayload(notes),text:notes.text.trim()}, result => {
+          delete notes.selection;
+          delete notes.mentions;
           notes.text = notes.reply = "";
           notes.origin = null;
           state.noteDirty = false;
@@ -1292,6 +1437,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       }
     }
     if (node.matches(".dc-anchor")) {
+      delete notes.selection;
       notes.block = node.value || null;
       refreshPanel();
     }
@@ -1479,11 +1625,13 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     if (event.dataTransfer.types.includes("Files") && event.target.closest(".docs-block")) event.preventDefault();
   });
   const unbindRich = bindRichText(root,{
+    onComment:mentions.select,canComment:()=>!!doc?.id && !historical,
     canEdit:() => !!doc?.can_edit && !state.busy && !state.drawing && !dialog.open,
     getRow:i => doc.blocks[i],
     onInput(i,row) {
       if (!doc?.can_edit || state.busy) return;
       index = i;
+      if (JSON.stringify(row)===JSON.stringify(doc.blocks[i])) return;
       remember(JSON.stringify(row.marks) !== JSON.stringify(doc.blocks[i].marks) ? "" : "typing"+i);
       doc.blocks[i] = row;
       state.dirty = true;
@@ -1530,6 +1678,9 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   },{signal:events.signal});
   state.unbind = () => {
     events.abort();
+    shelf.reset();
+    mentions.destroy();
+    carets.destroy();
     outlineController.destroy();
     unbindRich();
     unbindTables();
@@ -1706,7 +1857,14 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     } catch (error) { errorMessage(error); }
   });
 
-  state.poll = window.setInterval(sync,2000);
+  // Scale down for a solitary reader. A second writer triggers a faster cadence.
+  let nextSync=0;
+  state.poll = window.setInterval(()=>{
+    if (performance.now()<nextSync) return;
+    nextSync=performance.now()+(peers?.length>1 ? 340 : 1300);
+    void sync();
+  },180);
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden) void sync();},{signal:events.signal});
   library();
   if (keep) return show(previous, true);
   try {

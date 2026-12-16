@@ -1,0 +1,74 @@
+/* Sidebar views and tree actions share the document outline's blue ink. */
+#documents .doc-pages-side { flex:1; min-height:255px }
+#documents .doc-pages-side .docs-group {
+  position:relative; display:grid; grid-template-columns:repeat(4,minmax(0,1fr));
+  margin:0; gap:2px; padding:3px; border-radius:10px; background:#f4f6fa;
+}
+.docs-group [data-library-view],.library-root {
+  display:flex; align-items:center; justify-content:center; gap:2px; min-height:46px;
+  font-size:12px; font-weight:500; color:#51617a; background:transparent; border:0; border-radius:7px;
+}
+.docs-group [data-library-view] { flex-direction:column; padding:4px 0 }
+.docs-group [data-library-view]:hover { color:#215ed8; background:#edf1fa }
+.docs-group [aria-pressed=true] { background:white; color:#1f5edb; box-shadow:0 1px 4px #2742711c; font-weight:600 }
+#documents .doc-pages-side .docs-list { flex:1; min-height:68px; overscroll-behavior:contain }
+.docs-list > .docs-muted { margin:6px; font-size:12px }
+.docs-list [data-library-retry] { color:#215ed8; background:transparent; border:0 }
+.docs-list .doc-tree-row { grid-template-columns:17px minmax(0,1fr) auto; border-radius:8px; position:relative }
+.docs-list:not([data-view=tree]) .doc-tree-row { grid-template-columns:0 minmax(0,1fr) auto }
+.docs-list[data-view=trash] .docs-item .docs-muted { white-space:normal }
+.docs-list .doc-tree-row:hover { background:#f4f7fc }
+.docs-list .doc-tree-row:has([aria-current=true]) { background:#eaf1ff; color:#1854bf }
+#documents .doc-tree-row .docs-item {
+  grid-area:1/2; padding:7px 2px 7px 5px; gap:2px; background:none; grid-template-columns:minmax(0,1fr);
+}
+.docs-item[draggable=true] { cursor:grab }
+.docs-item[draggable=true]:active { cursor:grabbing }
+.doc-tree-row .docs-item .docs-muted { margin:0 }
+.doc-tree-row .docs-item strong { line-height:24px; min-height:24px }
+.doc-tree-row :is([data-manage-page],[data-restore-page],[data-favorite-page]) {
+  display:grid; place-content:center; width:27px; min-height:30px; border:0; border-radius:7px;
+  background:none; color:#6b7f9e; padding:0; outline-offset:-2px;
+}
+.doc-tree-row :is([data-manage-page],[data-restore-page]) { grid-area:1/3 }
+.doc-tree-row [data-favorite-page] { grid-area:1/2; align-self:start; justify-self:start; margin-top:4px; z-index:1 }
+.doc-tree-row [data-favorite-page][aria-pressed=true] { color:#b77306 }
+.doc-tree-row [data-favorite-page][aria-pressed=true] svg { fill:#ffcb57 }
+.doc-tree-row [data-restore-page],.doc-tree-row :is([data-favorite-page],[data-manage-page],[data-restore-page]):hover {
+  color:#205cd1; background:#e1ebff;
+}
+.doc-tree-row:has([data-favorite-page]) strong svg { visibility:hidden }
+@media(hover:hover) and (pointer:fine) {
+  .doc-tree-row:not(:hover,:focus-within) [data-favorite-page][aria-pressed=false] { opacity:0 }
+  .doc-tree-row:not(:hover,:focus-within):has([data-favorite-page][aria-pressed=false]) strong svg { visibility:visible }
+}
+.docs-item mark { background:#ffedb2; border-radius:2px; color:#6c4409 }
+.docs-item .library-snippet {
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; color:#425878;
+  white-space:normal; overflow-wrap:anywhere; font-size:12px; line-height:1.6;
+}
+
+/* Keep targets stationary when dragging and distinguish nesting from ordering. */
+.docs-group .library-root { display:none; gap:6px; position:absolute; inset:2px; background:#f3f7ff; border:1px dashed #7299df }
+.docs-group.library-dragging .library-root { display:flex }
+.docs-group.library-dragging [data-library-view] { visibility:hidden }
+.docs-list .doc-tree-row[data-placement=inside],.docs-group .library-root[data-placement=root] {
+  color:#1559c1; background:#dce9ff; box-shadow:inset 0 0 0 2px #5689f4;
+}
+.doc-tree-row[data-placement=before] { box-shadow:inset 0 3px #3779ec }
+.doc-tree-row[data-placement=after] { box-shadow:inset 0 -3px #3779ec }
+.library-dialog { width:min(400px,calc(100% - 24px)) }
+.library-dialog p { margin:9px 0; color:#536681; overflow-wrap:anywhere }
+.library-dialog label { display:block; margin-top:14px; font-weight:550 }
+.library-dialog select {
+  display:block; margin-top:4px; width:100%; min-height:40px; padding:6px 8px;
+  background:white; border:1px solid #d6e0ec; border-radius:7px; font-weight:400; text-overflow:ellipsis;
+}
+.library-dialog select:disabled { background:#f4f6fa; color:#77859a }
+.library-dialog .btn[data-library-trash] { color:#b52921; margin-right:auto }
+.library-dialog .btn[data-confirm-trash] { color:white; background:#b52921; border-color:#b52921 }
+@media(max-width:990px) {
+  #documents .docs.is-toggled .doc-pages-side { flex:1 0 clamp(300px,50dvh,430px) }
+  .library-dialog select { font-size:16px }
+  .doc-tree-row :is([data-manage-page],[data-restore-page]) { width:36px; min-height:38px }
+}
