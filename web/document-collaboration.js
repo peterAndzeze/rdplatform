@@ -1,3 +1,6 @@
+import {drawingSVG} from "./drawing.js";
+import {mergeGrid} from "./doc-live.js";
+import {mergeDrawing} from "./drawing-live.js";
 import {mentionContent,mentionControls,validSelection} from "./doc-mentions.js";
 
 // Block IDs are scoped to a saved document. Only the server allocates identities.
@@ -25,6 +28,9 @@ function same(a,b) {
     && JSON.stringify(a?.drawing) === JSON.stringify(b?.drawing);
 }
 
+const properties={label:"文字",color:"颜色",kind:"形状",x:"横坐标",y:"纵坐标",group:"组合",width:"宽度",height:"高度",
+  fromPort:"起点",toPort:"终点",route:"线型",arrow:"箭头",style:"样式"};
+
 // For parallel text conflicts keep unilateral edits on both sides. Structural conflicts
 // require an explicit choice of layout. Never write the result until the user saves again.
 export function reconcileDraft(base, draft, remote, choices = {}) {
@@ -32,6 +38,27 @@ export function reconcileDraft(base, draft, remote, choices = {}) {
   function decide(key, label, original, local, saved) {
     if (same(local, saved) || same(local, original)) return saved;
     if (same(saved, original)) return local;
+    if ([original,local,saved].every(b=>b?.type==="table")) {
+      const rows=mergeGrid(original.rows,local.rows,saved.rows,(r,c,b,a,v)=>
+        decide(`${key}-${r}-${c}`,`${label} · 第 ${r+1} 行第 ${c+1} 列`,b,a,v));
+      if (rows) return {...saved,rows};
+    }
+    if ([original,local,saved].every(b=>b?.type==="drawing")) {
+      const start=conflicts.length;
+      const drawing=mergeDrawing(original.drawing,local.drawing,saved.drawing,(item,prop,mine,theirs)=>{
+        const id=key+"-prop-"+(conflicts.length-start);
+        const node=id=>original.drawing.nodes.find(n=>n.id===id)?.label || id;
+        const kind=item.id ? "图形「"+item.label+"」" : "连线「"+node(item.from)+" → "+node(item.to)+"」";
+        const value=v=>v===undefined ? "默认值" : String(v);
+        conflicts.push({key:id,label:label+" · "+kind+" · "+(properties[prop] || prop),
+          local:value(mine),saved:value(theirs),previews:[local.drawing,saved.drawing]});
+        return choices[id]==="local" ? mine : theirs;
+      });
+      if (drawing) return {...saved,drawing,
+        text:decide(`${key}-text`,`${label} · 图名`,original.text,local.text,saved.text)};
+      // A structural conflict replaces any partial set of property choices.
+      conflicts.length=start;
+    }
     conflicts.push({key, label, local, saved});
     return choices[key] === "local" ? local : saved;
   }
@@ -56,11 +83,13 @@ export function compareForm(conflicts, esc, markdown) {
   const text = value => Array.isArray(value)
     ? markdown({title:"正文",blocks:value}).split("\n").slice(2).join("\n")
     : typeof value === "string" ? value : markdown({title:"正文",blocks:[value]}).split("\n").slice(2).join("\n");
-  return conflicts.map(({key, label, local, saved}) =>
+  const picture=graph=>graph ? `<div class="dc-picture">${drawingSVG(graph)}</div>` : "";
+  return conflicts.map(({key, label, local, saved,previews}) =>
     `<fieldset class="dc-compare"><legend>${esc(label)}</legend>
       ${[["local","我的草稿", local],["saved","已保存内容",saved]].map(([which,name,item]) =>
         `<label><span><input type="radio" name="merge-${key}" value="${which}"> ${name}</span>
-          <pre class="docs-preview">${esc(text(item) || "（空）")}</pre></label>`).join("")}
+          <pre class="docs-preview">${esc(text(item) || "（空）")}</pre>
+          ${picture(item?.drawing || (previews && conflicts.length<=4 && previews[which==="local"?0:1]))}</label>`).join("")}
     </fieldset>`).join("");
 }
 

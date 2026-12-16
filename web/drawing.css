@@ -263,3 +263,37 @@
   .draw-view button[data-draw]{min-width:26px;padding-inline:4px}
   .draw-history button[data-draw]{min-width:29px;padding-inline:5px}
 }
+
+/* Coediting is explicit on a saved board. The same space hosts sync status. */
+.draw-dialog button.draw-live{
+  color:#1d53ba;background:#f1f6ff;border:1px solid #d7e4fc;padding:6px 11px;
+  margin-right:6px;font-weight:600;max-width:155px
+}
+.draw-live span{overflow:hidden;text-overflow:ellipsis}
+.draw-dialog button.draw-live[aria-pressed=true]{color:#0f6951;background:#edf9f4;border-color:#c6e9da}
+.draw-live[aria-pressed=true] svg{display:none}
+.draw-live[aria-pressed=true]::before{
+  content:"";flex:none;width:6px;height:6px;border-radius:50%;background:currentColor;
+  box-shadow:0 0 0 3px #0f695115;margin-right:3px
+}
+.draw-dialog button.draw-live.draw-live-wait{background:#fffaee;color:#905414;border-color:#f1dfbd}
+.draw-dialog button.draw-live.draw-live-conflict{background:#fff1ee;color:#a42e26;border-color:#f8cfc9}
+.draw-dialog button.draw-live[data-draw]:enabled:hover{color:#164ea9;background:#e8f0ff;border-color:#aac8fe}
+@media(max-width:950px){
+  .draw-name:has(+ .draw-actions .draw-live) .draw-count{display:none}
+  .draw-live svg{display:none}
+  .draw-dialog button.draw-live{margin-right:0;padding-inline:7px;max-width:100px}
+}
+@media(max-width:810px){
+  .draw-actions:has(.draw-live) button[data-draw=download]{font-size:0;gap:0}
+  .draw-name:has(+ .draw-actions .draw-live) .draw-template{max-width:130px}
+}
+@media(max-width:485px){
+  .draw-name:has(+ .draw-actions .draw-live) :is(svg,strong){display:none}
+  .draw-name:has(+ .draw-actions .draw-live) .draw-template{width:clamp(70px,25vw,100px)}
+  .draw-dialog button.draw-live{max-width:85px;font-size:12px}
+  .draw-dialog .draw-actions:has(.draw-live) button[data-draw=apply]{font-size:12px;padding-inline:6px}
+}
+@media(max-width:350px){
+  .draw-dialog .draw-actions:has(.draw-live) button[data-draw]{min-width:29px;padding-inline:4px}
+}

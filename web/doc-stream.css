@@ -1,0 +1,26 @@
+#documents .doc-stream {
+  display:inline-flex; align-items:center; gap:5px; flex:none; border:none;
+  border-radius:6px; padding:3px 7px; font-weight:500;
+  font-family:inherit; font-size:12px; line-height:18px; white-space:nowrap;
+  color:#3d5e87; background:#f1f5fb; box-shadow:none; cursor:default; opacity:1;
+}
+#documents .doc-stream::before {content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+#documents .doc-stream[data-state=online] {background:#ebf8f2;color:#137350}
+#documents .doc-stream[data-state=offline] {background:#fff4d8;color:#885200}
+#documents .doc-stream[data-state=conflict] {background:#fff0ea;color:#ac3c17}
+#documents .doc-stream:enabled {cursor:pointer}
+#documents .doc-stream:enabled:hover {box-shadow:inset 0 0 0 1px currentColor}
+#documents .doc-location:has(.doc-stream) {flex-basis:270px;min-width:0}
+#documents .lc-cell {background:transparent;box-shadow:inset 0 0 0 2px var(--writer);border-radius:4px}
+ #documents .lc-cell[hidden] {display:none}
+@media(max-width:600px){
+  #documents .doc-location:has(.doc-stream) {gap:5px;flex:1 0 100%}
+  #documents .doc-stream {margin-left:auto}
+}
+
+.dc-compare .dc-picture {
+  padding:10px; border-radius:8px; background:#f6f8fc; border:1px solid #e2e8f3;
+}
+.dc-compare .dc-picture svg {display:block;width:100%;height:auto;max-height:24vh}
+.dc-compare label:has(:checked) .dc-picture {border-color:#87a9f7;background:#eff5ff}
+.dc-compare legend {overflow-wrap:anywhere;max-width:100%}

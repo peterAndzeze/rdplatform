@@ -1,6 +1,7 @@
 """Native project documents, structured blocks and immutable revisions."""
 import json
 import re
+from hashlib import sha256
 from uuid import uuid4
 
 from . import access, document_catalog, document_blocks, document_collaboration as collaboration, document_images, maintenance
@@ -30,6 +31,10 @@ def initialize(store):
             workspace TEXT, id TEXT, version INTEGER, destination TEXT NOT NULL, requested_by TEXT NOT NULL,
             remote_id TEXT, revision INTEGER, written INTEGER DEFAULT 0, nonce TEXT, completed TEXT,
             PRIMARY KEY(workspace,id,version))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS document_save_receipts (
+            workspace TEXT, principal TEXT, operation TEXT, id TEXT NOT NULL,
+            fingerprint TEXT NOT NULL, version INTEGER NOT NULL,
+            PRIMARY KEY(workspace,principal,operation))""")
         library.initialize(db, store)
 
 
@@ -179,6 +184,39 @@ def _save(db_store, db, state, actor, payload):
     return item
 
 
+def _save_once(store, db, state, actor, payload):
+    """Bind an uncertain save to one immutable result in the same write transaction."""
+    if "mutation_id" not in payload:
+        return _save(store, db, state, actor, payload)
+    operation = payload["mutation_id"]
+    if not isinstance(operation, str) or not re.fullmatch(
+            r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", operation):
+        raise PlatformError("保存编号无效，请重新核对草稿", 400)
+    identifier = payload.get("document")
+    head = _head(db, state, actor, identifier)
+    if not payload.get("edit_token"):
+        raise PlatformError("请重新打开文档确认编辑权限", 409)
+    library.check_token(db, state, actor, head, payload)
+    key = actor.workspace, actor.identity, operation
+    # A directory refresh is unrelated to the content of the retry.
+    body = {k: v for k, v in payload.items() if k != "document_proof"}
+    digest = sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    receipt = db.execute("""SELECT id,fingerprint,version FROM document_save_receipts
+                            WHERE workspace=? AND principal=? AND operation=?""", key).fetchone()
+    if receipt:
+        if receipt[:2] != (identifier, digest):
+            raise PlatformError("同一保存编号的内容已变化，请核对本地草稿", 409)
+        # Never replay other authors' intervening changes as this user's ack.
+        # The editor fetches the newer head by version after acknowledging.
+        saved = _read(db, state, actor, identifier, receipt[2])
+        saved["replayed"] = True
+        return saved
+    saved = _save(store, db, state, actor, payload)
+    db.execute("INSERT INTO document_save_receipts VALUES(?,?,?,?,?,?)",
+               (*key, identifier, digest, saved["version"]))
+    return saved
+
+
 def _export(store, actor, payload):
     """Historical connector fixture for offline regression only. No action dispatches here."""
     from . import feishu
@@ -280,7 +318,7 @@ def apply(store, actor, action, payload):
         actor = maintenance.check_actor(db, actor)
         if action == SAVE:
             matched = "document_proof" in payload and payload["document_proof"] == library.proof(db, state, actor)
-            result = _save(store, db, state, actor, payload)
+            result = _save_once(store, db, state, actor, payload)
             if matched:
                 result["document_proof"] = library.proof(db, state, actor)
             return result

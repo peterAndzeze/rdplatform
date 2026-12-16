@@ -1,3 +1,5 @@
+import {saveDraft, recoverDraft, dropDraft} from "./doc-offline.js";
+import {watchDocument, streamBadge} from "./doc-stream.js";
 import {createLibrary} from "./doc-library.js";
 import {bindMentions,mentionPayload} from "./doc-mentions.js";
 import {continueWriting,createCarets,liveCursor,shiftSelection} from "./doc-live.js";
@@ -172,9 +174,11 @@ function warnBeforeUnload(event) {
   event.returnValue = true;
 }
 
+export function streamingDocument() { return !!active?.streamId; }
+
 export function resetDocuments() {
   if (active) {
-    clearInterval(active.poll);
+    active.stream?.close();
     clearTimeout(active.timer);
     active.unbind?.();
     active.root.replaceChildren();
@@ -216,6 +220,7 @@ export function refreshDocumentLibrary(data, updated, beforePoll, scopeChanged =
 
 export function canLeaveDocuments() {
   if ((active?.dirty || active?.noteDirty || active?.drawing) && !window.confirm("还有未保存的内容，确定放弃这些更改？")) return false;
+  if (active?.dirty && active.draft?.id) void dropDraft(active.data,active.draft.id);
   resetDocuments();
   return true;
 }
@@ -237,7 +242,7 @@ function download(doc) {
   setTimeout(() => URL.revokeObjectURL(anchor.href), 30000);
 }
 
-export function mountDocuments(root, {api, data, esc, time, notify, expire, openRequirement}) {
+export function mountDocuments(root, {api, data, esc, time, notify, expire, openRequirement, refreshWorkspace=()=>{}, offline=null}) {
   let allowed = data.document_projects || [];
   const projectName = id => data.projects[id]?.name || id;
   const identity = JSON.stringify([data.workspace, data.actor.id]);
@@ -294,7 +299,10 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   let index = 0;
   let doc, base, remote, panel = "", historical = false, syncing = false, composing = false;
   let peers, conflict = false, automatic = false;
-  let notes = {};
+  let notes = {}, board, needSync=false, lastCursor, cursorTimer, writeSequence=0;
+  const liveBoard=()=>!!board?.dialog?.liveEnabled?.();
+  const blocked=()=>state.drawing && !liveBoard();
+  const disconnected=()=>data.offline || state.connection==="offline" || !navigator.onLine;
   const rail = find(".dc-rail");
   const pop = find(".doc-pop");
   const picker = find(".docs-file");
@@ -526,7 +534,59 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     return true;
   }
 
+  function connection(mode=state.connection) {
+    state.connection=mode;
+    const offline=data.offline || mode==="offline";
+    streamBadge(find(".doc-stream"),{state:mode,dirty:state.dirty,stored:state.stored,
+      conflict:!!remote && conflict,writable:!!doc?.can_edit});
+    if (liveBoard()) board.dialog.liveStatus(conflict ? "存在不同修改 · 关闭后对照合并" :
+      offline ? (state.stored ? "离线 · 已存本机" : "离线 · 请勿关闭") :
+      state.flight || state.dirty ? "正在同步…" : "已同步",conflict);
+    const button=act("save");
+    if (button && doc?.id) button.textContent=offline ? "保存到本机" : "保存版本";
+  }
+
+  function cache() {
+    if (!current() || !doc?.id || !doc.can_edit || historical || state.stale) return;
+    const seq=++writeSequence, page=doc;
+    state.stored=undefined;
+    return saveDraft(data,{doc,base,dirty:state.dirty,pending:state.pendingWrite,automatic}).then(ok=>{
+      if (current() && page===doc && seq===writeSequence) {
+        state.stored=ok;
+        connection();
+      }
+      return ok;
+    });
+  }
+
+  function startStream() {
+    if (state.streamId===doc.id || data.offline || historical || !doc.id) return;
+    state.streamId=doc.id;
+    state.stream=watchDocument(doc.id,{
+      status:mode=>{
+        if (mode==="online") {
+          lastCursor=undefined;
+          state.resume=true;
+          state.retry=0;
+        }
+        connection(mode);
+        if (mode==="offline") {
+          carets.clear();
+          if (find(".dc-online")) find(".dc-online").replaceChildren();
+        }
+      },
+      change:()=>void sync(),
+      workspace:refreshWorkspace,
+      denied:kind=>{
+        if (!current()) return;
+        expired({status:kind==="session" ? 401 : 403,message:"文档权限或状态已变化，请重新打开。"});
+        if (kind!=="session") void refreshWorkspace();
+      },
+    });
+  }
+
   function status() {
+    connection();
     const count = wordCount(doc.blocks);
     const starts = find(".doc-starter");
     if (starts) starts.hidden = doc.blocks.length !== 1 || doc.blocks[0].type !== "paragraph" || !!doc.blocks[0].text;
@@ -567,6 +627,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
           ${smallAction("sidebar","文档目录")}
           ${!doc.id && !doc.source && allowed.length>1 ? `<select class="doc-owner" aria-label="所属项目">${ownerOptions()}</select>` : `<strong>${esc(projectName(doc.project))}</strong>`}
           <span class="docs-version docs-muted" role="status"></span>
+          ${doc.id && !historical ? '<button type="button" class="doc-stream" data-doc="connection" disabled></button>' : ""}
         </div>
         <div class="docs-row doc-actions">
           ${doc.id ? historical ? (doc.trashed ? '<span class="docs-muted">回收站 · 需求原文只读</span>' :
@@ -590,7 +651,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
         <div class="docs-message" role="alert" hidden></div>
         <textarea rows="1" class="docs-title" aria-label="文档标题" placeholder="输入文档标题" ${doc.can_edit ? "" : "readonly"}>\n${esc(doc.title)}</textarea>
         <div class="docs-row docs-meta docs-muted">
-          ${doc.updated_by ? `<span class="doc-byline" title="最近编辑"><span aria-hidden="true">${esc(Array.from(doc.updated_by.split("·").at(-1).trim())[0] || "文")}</span>${esc(doc.updated_by)}</span>${esc(time(doc.updated_at))}` : "草稿仅在本页，保存后可在项目中查看"}
+          ${doc.updated_by ? `<span class="doc-byline" title="最近编辑"><span aria-hidden="true">${esc(Array.from(doc.updated_by.split("·").at(-1).trim())[0] || "文")}</span>${esc(doc.updated_by)}</span>${esc(time(doc.updated_at))}` : data.offline ? "联网后可同步至项目" : "草稿仅在本页，保存后可在项目中查看"}
           ${doc.source ? `<a href="#requirements/${encodeURIComponent(doc.source.requirement)}/${esc(doc.source.version)}">关联需求 ${esc(doc.source.requirement)} v${esc(doc.source.version)}</a>` : ""}
           <span class="docs-count"></span>
           ${doc.id && !historical && doc.can_edit ? `<label title="自动保存到项目，多人在线时加快同步"><input type="checkbox" class="dc-auto" ${automatic ? "checked" : ""}>自动保存</label>` : ""}
@@ -616,7 +677,10 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     library();
     refreshPanel();
     status();
-    if (doc.id && !historical && peers === undefined) void sync();
+    if (!historical && doc.id) {
+      startStream();
+      if (!state.restoring) void cache();
+    }
   }
 
   function drawBlocks() {
@@ -704,6 +768,17 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     schedule();
   }
 
+  const boardGraph=value=>value?.blocks[value.block_ids?.indexOf(board?.key)]?.drawing;
+  function receiveBoard(saved,sent) {
+    const graph=boardGraph(saved);
+    if (graph && board.dialog.receive(graph,{ack:boardGraph(sent)})) return true;
+    conflict=state.dirty=true;
+    pending(saved);
+    connection();
+    void cache();
+    return false;
+  }
+
   function diagram(i, existing, template="blank") {
     if (state.busy || state.drawing || !doc || (!existing && !doc.can_edit)) return;
     if (!existing && (doc.blocks.filter(row => row.drawing).length >= 20 || doc.blocks.length >= maxBlocks))
@@ -715,7 +790,23 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     state.drawing = true;
     const original = doc;
     try {
-      openDrawing(find(".doc-graph-host"), existing ? doc.blocks[i].drawing : null, {
+      const key=existing && doc.block_ids?.[i];
+      const canShare=key && doc.id && doc.can_edit && !state.dirty && !state.flight && !historical;
+      const modal=openDrawing(find(".doc-graph-host"), existing ? doc.blocks[i].drawing : null, {
+        onLive:!canShare ? undefined : (graph,options)=>{
+          if (!current() || doc?.id!==original.id || !doc.can_edit || !liveBoard()) return;
+          const index=doc.block_ids.indexOf(key);
+          if (index<0) return;
+          drain();
+          if (options?.conflict) {
+            conflict=true;
+            pending(base);
+          } else if (JSON.stringify(doc.blocks[index].drawing)===JSON.stringify(graph)) return;
+          doc.blocks[index]={...doc.blocks[index],drawing:graph};
+          state.dirty=true;
+          status();
+          schedule();
+        },
         readonly:!doc.can_edit, template,
         onApply(value) {
           if (!current() || doc !== original || !doc.can_edit) return;
@@ -734,9 +825,19 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
         },
         onClose(){
           state.drawing = false;
-          if (current()) schedule();
+          const redraw=liveBoard();
+          board=null;
+          if (current()) {
+            if (redraw) {
+              drawBlocks();
+              if (state.dirty) state.flushBoard=true;
+            }
+            schedule();
+            drain();
+          }
         },
       });
+      if (canShare) board={key,dialog:modal};
     } catch(error) {
       state.drawing = false;
       errorMessage(error);
@@ -760,7 +861,10 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   }
 
   function discard() {
-    return !state.dirty && !state.noteDirty || window.confirm("还有未保存的内容，确定放弃这些更改？");
+    if (!state.dirty && !state.noteDirty) return true;
+    if (!window.confirm("还有未保存的内容，确定放弃这些更改？")) return false;
+    if (state.dirty && doc?.id) void dropDraft(data,doc.id);
+    return true;
   }
 
   function errorMessage(error) {
@@ -788,6 +892,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     state.busy = busy;
     if (!doc) return;
     if (!busy && state.deferred) schedule();
+    if (!busy) drain();
     work.querySelectorAll("textarea").forEach(field => { field.readOnly = busy || !doc.can_edit; });
     if (busy && document.activeElement === area(index) && document.activeElement.isContentEditable)
       state.restoreCursor = getSelection(document.activeElement);
@@ -805,8 +910,14 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     state.action = action;
     lock(true);
     try {
+      if (action==="save_document" && payload.document) {
+        state.pendingWrite=structuredClone(payload);
+        await cache();
+        if (!current() || !state.pendingWrite) return;
+      }
       const result = await api(action, payload);
       if (current()) {
+        if (action==="save_document") state.pendingWrite=null;
         const alert = work.querySelector(".docs-message");
         if (alert) alert.hidden = true;
         await success(result);
@@ -821,6 +932,12 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
         dialog.close();
         blank(error.message);
       } else {
+        if (action==="save_document" && doc.id) {
+          if (expired(error)) return;
+          if (error.status && error.status<500) state.pendingWrite=null;
+          else state.deferred=true;
+          void cache();
+        }
         if (error.status === 409 && action === "save_document" && doc.id) {
           conflict = true;
           try {
@@ -863,14 +980,34 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     window.scrollBy({top:top-18,behavior:"instant"});
   }
 
+  function restore(draft,result) {
+    const grant={edit_token:result?.edit_token};
+    const value={comments:[],history:[],review:{},...result,...draft.doc,...grant};
+    state.restoring=true;
+    show(value,draft.dirty || !!draft.pending);
+    automatic=draft.automatic;
+    if (find(".dc-auto")) find(".dc-auto").checked=automatic;
+    state.restoring=false;
+    base={...draft.base,...grant};
+    if (draft.pending) state.pendingWrite={...draft.pending,document:value.id,project:value.project,source:value.source,
+      ...grant,coedit:true,document_proof:data.document_proof};
+    if (result) {
+      notify("已恢复本机草稿，正在核对服务器版本。");
+      if (!automatic && result.version>base.version) pending(result);
+    } else connection("offline");
+  }
+
   function open(id, version, blockId) {
     if (!discard()) return;
-    return request("get_document", {document:id,version,visit:!version}, result => {
+    return request("get_document", {document:id,version,visit:!version}, async result => {
+      const restored=!version && result.can_edit && await recoverDraft(data,id,result.edit_token);
+      if (!current()) return;
       if (!version) shelf.visited(result);
       if (narrow()) find(".docs").classList.remove("is-toggled");
       setRoute(encodeURIComponent(result.id) + (version ? "/v/"+version : blockId ? "/block/"+blockId : ""));
       resetCollaboration();
-      show(result, false, !!version);
+      if (restored && (restored.dirty || restored.pending)) restore(restored,result);
+      else show(result, false, !!version);
       if (blockId) locateBlock(blockId);
     });
   }
@@ -893,9 +1030,9 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       search.value = "";
     }
     const field = document.activeElement;
-    const editing = field === area(index) || field === find(".docs-title");
+    const editing = !field.matches(".dt-cell") && (field === area(index) || field === find(".docs-title"));
     const cell = editing || !field.matches(".dt-cell") ? null :
-      {r:Number(field.dataset.row), c:Number(field.dataset.col), range:getSelection(field)};
+      {r:Number(field.dataset.row), c:Number(field.dataset.col), range:getSelection(field),left:field.closest(".dt-scroll").scrollLeft};
     const titleActive = editing && field.matches(".docs-title");
     const resume = state.restoreCursor && document.activeElement === document.body;
     const selection = editing ? getSelection(field) : resume ? state.restoreCursor : null;
@@ -911,7 +1048,11 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     mark();
     if (cell && to >= 0) {
       const field = find(`[data-index="${index}"] .dt-cell[data-row="${cell.r}"][data-col="${cell.c}"]`);
-      if (field) { field.focus({preventScroll:true}); setSelection(field,...cell.range); }
+      if (field) {
+        field.closest(".dt-scroll").scrollLeft=cell.left;
+        field.focus({preventScroll:true});
+        setSelection(field,...cell.range);
+      }
     }
     if (selection && (titleActive || to >= 0)) {
       const input = titleActive ? find(".docs-title") : area(index);
@@ -922,7 +1063,11 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   }
 
   function save(autosave = false) {
-    if (state.busy || state.drawing || !state.dirty || !doc?.can_edit) return;
+    if (state.busy || blocked() || !state.dirty || !doc?.can_edit) return;
+    if (doc.id && disconnected()) {
+      if (!autosave) void cache()?.then(ok=>notify(ok ? "草稿已保存到本机，请保持此标签页打开。" : "无法写入本机，请复制或下载文档。",!ok));
+      return;
+    }
     if (state.flight) return;
     if (state.stale) throw new Error("编辑授权或文档状态已改变，请先保留草稿并重新打开文档。");
     const {id, title, project, blocks, version, source} = doc;
@@ -946,8 +1091,9 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       ...(!id && doc.pendingCatalog ? {catalog:doc.pendingCatalog} : {}),
       ...(!id && doc.parentRef ? {parent:doc.parentRef,parent_token:doc.parentToken} : {}),
       ...(id && doc.block_ids ? {block_ids:doc.block_ids} : {})};
-    if (autosave && peers?.length>1 && doc.block_ids?.every(Boolean) &&
-        JSON.stringify(doc.block_ids)===JSON.stringify(base?.block_ids)) return publishText(payload);
+    if (state.pendingWrite) return publishText(state.pendingWrite);
+    if (id) payload.mutation_id=crypto.randomUUID();
+    if (id && autosave) return publishText(payload);
     return request("save_document", payload, result => {
       update(result);
       if (result.merged || !autosave) notify((result.merged ? "已合并并保存 v" : "已保存 v") + result.version);
@@ -1035,6 +1181,13 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   }
 
   function resetCollaboration() {
+    state.stream?.close();
+    state.streamId=state.stream=state.pendingWrite=null;
+    state.resume=state.flushBoard=false;
+    state.connection=data.offline ? "offline" : "connecting";
+    state.stored=lastCursor=undefined;
+    needSync=false;
+    clearTimeout(cursorTimer);
     mentions.reset();
     carets.clear();
     state.firstInput=0;
@@ -1059,20 +1212,30 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   async function publishText(payload) {
     const session=doc, sent=structuredClone(payload);
     const valid=()=>current() && session===doc && data===state.flight?.scope;
+    state.pendingWrite=sent;
     state.flight={session,scope:data};
     status();
     try {
+      await cache();
+      if (!valid()) return;
       const saved=await api("save_document",sent);
       if (!valid()) return;
+      state.pendingWrite=null;
+      if (saved.replayed) needSync=true;
+      lastCursor=undefined;
+      if (liveBoard() && !receiveBoard(saved,sent)) return;
       state.retry=0;
       const changed=doc.title!==sent.title || JSON.stringify(doc.blocks)!==JSON.stringify(sent.blocks) ||
         JSON.stringify(doc.block_ids)!==JSON.stringify(sent.block_ids);
-      const local=changed ? continueWriting(sent,doc,saved) : null;
+      const local=changed ? continueWriting(sent,doc,saved,base) : null;
+      if (local && liveBoard() && !board.dialog.liveBusy()) {
+        local.blocks[local.block_ids.indexOf(board.key)].drawing=board.dialog.snapshot();
+      }
       // A concurrent identical edit or a no-op can return the newer head
       // without allocating another revision or setting the merged flag.
       const remoteContent=saved.title!==sent.title || JSON.stringify(saved.blocks)!==JSON.stringify(sent.blocks) ||
         JSON.stringify(saved.block_ids)!==JSON.stringify(sent.block_ids);
-      if (remoteContent && (composing || state.drawing || (changed && !local))) {
+      if (remoteContent && (composing || blocked() || (changed && !local))) {
         // The server has preserved both writers. Keep any later local typing
         // for comparison instead of replacing or resubmitting it.
         conflict=true;
@@ -1102,6 +1265,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       }
     } catch (error) {
       if (!valid() || expired(error)) return;
+      if (error.status && error.status<500) state.pendingWrite=null;
       if (error.status===409) {
         conflict=true;
         try {
@@ -1118,22 +1282,32 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       if (state.flight?.session===session) {
         state.flight=null;
         if (current() && doc) {
+          if (!state.dirty || conflict || state.pause) state.flushBoard=false;
           status();
           if (!state.pause && state.dirty && !conflict) schedule();
+          else void cache();
+          cursorChanged();
+          drain();
         }
       }
     }
   }
 
-  dialog.addEventListener("close",()=>{if (state.deferred && current()) schedule();});
+  for (const modal of [dialog,directory]) modal.addEventListener("close",()=>{
+    if (state.deferred && current()) schedule();
+    drain();
+  });
 
   function schedule() {
     state.deferred=false;
     clearTimeout(state.timer);
-    if (state.drawing || !automatic || !doc?.id || !state.dirty || composing || conflict || historical || state.flight || state.stale) return;
+    if (state.dirty) void cache();
+    if (!state.dirty || conflict) state.flushBoard=false;
+    if (blocked() || (!automatic && !state.pendingWrite && !liveBoard() && !state.flushBoard) || !doc?.id || !state.dirty || composing ||
+        conflict || historical || state.flight || state.stale || disconnected()) return;
     state.pause=false;
     state.firstInput ||= performance.now();
-    const delay=peers?.length>1 ? Math.max(0,Math.min(340,900-(performance.now()-state.firstInput))) : 2500;
+    const delay=state.pendingWrite || state.flushBoard ? 100 : liveBoard() || peers?.length>1 ? Math.max(0,Math.min(340,900-(performance.now()-state.firstInput))) : 2500;
     state.timer = setTimeout(() => {
       if (!current() || composing || conflict) return;
       if (state.busy || dialog.open) {
@@ -1244,6 +1418,11 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       return true;
     }
     if ([403,404].includes(error.status)) {
+      if (doc?.id) void dropDraft(data,doc.id);
+      board=null;
+      state.drawing=false;
+      find(".doc-graph-host")?.replaceChildren();
+      directory.close();
       dialog.close();
       blank(error.message);
       return true;
@@ -1261,31 +1440,50 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     panelState();
   }
 
+  // Coalesce notifications during an IME session, a gesture or an outstanding
+  // save. A single versioned read catches up after the last blocker clears.
+  function drain() {
+    if (needSync) queueMicrotask(()=>{if (needSync) void sync();});
+  }
+  function deferredRead() {
+    return directory.open || dialog.open || blocked() || state.busy || state.flight || document.hidden || composing;
+  }
+  function cursor() {
+    return !state.dirty ? liveCursor(doc,document.activeElement,getSelection) : undefined;
+  }
   async function sync() {
-    if (directory.open || !current() || !doc?.id || historical || syncing || state.busy || state.flight ||
-        document.hidden || composing || state.stale) return;
+    if (!current() || !doc?.id || historical || state.stale || data.offline || !navigator.onLine) return;
+    if (syncing || deferredRead()) {needSync=true;return;}
+    needSync=false;
     const session = doc;
     syncing = true;
     try {
       const version=doc.version;
+      const point=cursor();
+      const keep=lastCursor===JSON.stringify(point);
+      lastCursor=JSON.stringify(point);
       const delta = await api("sync_document",{document:doc.id,version,edit_token:doc.edit_token,
-        cursor:!state.dirty ? liveCursor(doc,document.activeElement,getSelection) : undefined,
+        cursor:keep ? undefined : point,keep_cursor:keep,
         comment_revision:doc.comment_revision ?? 0});
-      if (!current() || session !== doc || doc.version!==version || state.busy || state.flight || composing) return;
+      if (!current()) return;
+      if (session !== doc || doc.version!==version || deferredRead()) {needSync=true;return;}
       const joined=!(peers?.length>1) && delta.online.length>1;
       peers = delta.online;
       mentions.count(delta.document_unread);
-      if (joined && state.dirty) schedule();
+      if (state.dirty && !state.pause && (joined || state.resume)) schedule();
+      state.resume=false;
       carets.paint(doc, state.dirty || !!delta.document ? [] : peers);
       if (find(".dc-online")) find(".dc-online").innerHTML = participants(peers,data.actor.id,esc);
       if (delta.document) {
-        if (dialog.open || directory.open || state.drawing) return;
+        if (liveBoard() && !state.dirty && !receiveBoard(delta.document)) return;
         if (state.dirty) {
-          if ((!automatic || conflict) && remote?.version !== delta.version) pending(delta.document);
+          if ((!automatic || conflict) && !state.pendingWrite && remote?.version !== delta.version) pending(delta.document);
           return;
         }
         if (!state.noteDirty && notes.block && !delta.document.block_ids.includes(notes.block)) notes.block = null;
         update(delta.document, true);
+        lastCursor=undefined;
+        cursorChanged();
       } else if (delta.comments || JSON.stringify(doc.review) !== JSON.stringify(delta.review)) {
         if (delta.comments) {
           doc.comments = delta.comments;
@@ -1300,12 +1498,16 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       carets.clear();
       if (error.status===409) {
         state.stale=true;
+        state.stream?.close();
+        state.streamId=null;
+        void dropDraft(data,doc.id);
         clearTimeout(state.timer);
         errorMessage(error);
         find(".dc-online").textContent="请重新打开文档";
-      } else find(".dc-online").textContent = "协作离线，正在重连…";
+      } else if (state.connection==="online") state.stream?.retry();
     } finally {
       syncing = false;
+      if (!deferredRead()) drain();
     }
   }
 
@@ -1324,8 +1526,12 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       if (!dialog.open || radios().length !== conflicts.length) return;
       const answers = Object.fromEntries(radios().map(input => [input.name.slice(6), input.value]));
       const result = reconcileDraft(base, doc, incoming, answers);
+      if (result.conflicts.some(c=>!Object.hasOwn(answers,c.key))) {
+        return errorMessage(new Error("所选属性无法组合成有效画板，请调整选项。"));
+      }
       dialog.close();
       automatic = false;
+      state.pendingWrite=null;
       clearTimeout(state.timer);
       clearChanges();
       base = structuredClone(incoming);
@@ -1422,7 +1628,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   }
 
   root.addEventListener("compositionstart",() => {composing = true; clearTimeout(state.timer);});
-  root.addEventListener("compositionend",() => {composing = false; schedule();});
+  root.addEventListener("compositionend",() => {composing = false; schedule(); drain();});
   root.addEventListener("change",event => {
     const node = event.target;
     if (node.matches(".doc-owner") && doc) {
@@ -1452,6 +1658,11 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   });
 
   const commands = {
+    connection:()=>{
+      if (remote && conflict) compare();
+      else if (data.offline) document.querySelector(".doc-offline-bar button")?.click();
+      else state.stream?.connect();
+    },
     new:() => quickStart(), "new-board":() => quickStart(true),
     templates:create, "pick-template":create, close:() => dialog.close(),
     sidebar:() => {
@@ -1678,6 +1889,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   },{signal:events.signal});
   state.unbind = () => {
     events.abort();
+    clearTimeout(cursorTimer);
     shelf.reset();
     mentions.destroy();
     carets.destroy();
@@ -1700,6 +1912,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     find(".doc-drop")?.classList.remove("doc-drop");
     if (dragging !== undefined) {
       dragging = undefined;
+      drain();
       state.drawing = false;
       schedule();
     }
@@ -1857,15 +2070,20 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     } catch (error) { errorMessage(error); }
   });
 
-  // Scale down for a solitary reader. A second writer triggers a faster cadence.
-  let nextSync=0;
-  state.poll = window.setInterval(()=>{
-    if (performance.now()<nextSync) return;
-    nextSync=performance.now()+(peers?.length>1 ? 340 : 1300);
-    void sync();
-  },180);
-  document.addEventListener("visibilitychange",()=>{if(!document.hidden) void sync();},{signal:events.signal});
+  function cursorChanged() {
+    clearTimeout(cursorTimer);
+    if (!doc?.id || state.dirty || historical || data.offline) return;
+    cursorTimer=setTimeout(()=>{
+      if (current() && doc?.id && !state.dirty && lastCursor!==JSON.stringify(cursor())) void sync();
+    },100);
+  }
+  document.addEventListener("selectionchange",cursorChanged,{signal:events.signal});
+  root.addEventListener("focusin",cursorChanged,{signal:events.signal});
+  document.addEventListener("visibilitychange",()=>{
+    if (!document.hidden && state.streamId) { void sync(); void refreshWorkspace(); }
+  },{signal:events.signal});
   library();
+  if (offline) return restore(offline,null);
   if (keep) return show(previous, true);
   try {
     const [, ref, version, snapshot] = location.hash.split("/");

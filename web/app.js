@@ -25,7 +25,8 @@ import {activeRelease, bindCanaryOption, bindContractFilters, bindReuseOption, d
   reuseOption, serviceRollout, stagedPolicy, stagedServicesOption} from "./release-evidence.js";
 
 import {documentOrigin} from "./document-origin.js";
-import {mountDocuments, resetDocuments, canLeaveDocuments, refreshDocumentLibrary} from "./documents.js";
+import {mountOfflineDocument, bindDrafts, purgeDrafts} from "./doc-offline.js";
+import {mountDocuments, streamingDocument, resetDocuments, canLeaveDocuments, refreshDocumentLibrary} from "./documents.js";
 
 const views = {
   home: ["交付工作台", "⌂", "按需求版本查看研发任务、模型接力和发布状态。"],
@@ -192,6 +193,7 @@ function notify(message, failed = false) {
 
 async function api(path, body) {
   const response = await fetch(path, body === undefined ? {} : {
+    signal:["sync_document","save_document"].includes(body.action) ? AbortSignal.timeout(25000) : undefined,
     method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
   });
   const value = await response.json();
@@ -2054,7 +2056,7 @@ function render({followCapabilityLink = false} = {}) {
     </header><div class="content">${view()}</div></main></div><dialog class="dialog" aria-labelledby="dialog-title" id="dialog"></dialog>`;
   if (page === "documents") {
     mountDocuments(document.getElementById("documents"), {
-      data, esc, time, notify, expire: () => showLogin({expired:true}), openRequirement: openDocumentRequirement,
+      data, esc, time, notify, refreshWorkspace:refreshWorkflows, expire: () => showLogin({expired:true}), openRequirement: openDocumentRequirement,
       api: async (action, payload) => (await api("/api/actions", {action, payload})).result,
     });
   }
@@ -3182,6 +3184,7 @@ async function refreshWorkflows() {
     const scopeChanged = restricted && (JSON.stringify(effectiveScope(original)) !== JSON.stringify(effectiveScope(updated))
       || inDocuments && JSON.stringify(original.document_projects) !== JSON.stringify(updated.document_projects));
     if (scopeChanged) {
+      void bindDrafts(updated);
       casePreview = null;
       if (inDocuments && !document.querySelector("#dialog[open]") &&
           refreshDocumentLibrary(original, updated, documentsBeforePoll, true)) {
@@ -3220,7 +3223,9 @@ window.addEventListener("hashchange", event => {
   if (currentPage() === "knowledge") void loadKnowledge();
   else render({followCapabilityLink: true});
 });
-window.setInterval(refreshWorkflows, 1000);
+window.setInterval(()=>{
+  if (currentPage() !== "documents" || !streamingDocument()) void refreshWorkflows();
+}, 1000);
 function clearWorkspace() {
   resetDocuments();
   data = null;
@@ -3240,6 +3245,7 @@ function clearWorkspace() {
 
 async function showLogin({expired = false} = {}) {
   clearWorkspace();
+  await purgeDrafts();
   app.setAttribute("aria-busy", "true");
   const config = await api("/api/enterprise/login").catch(() => null);
   if (data) return;
@@ -3247,13 +3253,15 @@ async function showLogin({expired = false} = {}) {
   app.setAttribute("aria-busy", "false");
 }
 
-async function boot() {
+async function boot(workspace) {
   try {
-    data = await api("/api/workspace");
+    data = workspace || await api("/api/workspace");
+    await bindDrafts(data);
     if (currentPage() === "knowledge") await loadKnowledge();
     else render({followCapabilityLink: true});
   } catch (error) {
     if (error.status === 401) return showLogin();
+    if (!error.status && !data && await mountOfflineDocument(app,{mountDocuments,resetDocuments,esc,time,notify,boot})) return;
     clearWorkspace();
     app.innerHTML = `<main class="loading">${empty(error.message)}</main>`;
     app.setAttribute("aria-busy", "false");

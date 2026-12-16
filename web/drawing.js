@@ -13,6 +13,7 @@ const colors = {
 const routes={auto:"自动",straight:"直线",elbow:"折线",curve:"曲线"};
 const glyphs = {
   ...shapeGlyphs,
+  live:"M8 13a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M1 20c1-7 13-7 14 0 M15 5a4 4 0 0 1 0 8 M17 15q5 0 6 5",
   select:"M3 8V3h5M16 3h5v5M3 16v5h5M21 16v5h-5M9 9l10 4-5 1-1 5Z",
   group:"M4 4h16v16H4zM7 7h6v6H7zM12 12h5v5h-5",
   ungroup:"M3 3h8v8H3zM13 13h8v8h-8zM16 4h4v4M4 16v4h4",
@@ -251,7 +252,7 @@ function lineTools() {
 }
 
 const templates={blank:"空白画板",flow:"流程图",mind:"思维导图",storeV2:"门店部分取消 v2 · 完整流程",store:"门店部分取消 · 简图"};
-function layout(readonly) {
+function layout(readonly,eligible) {
   const tool=name=>button(name,shapes[name]);
   return `<header>
     <div class="draw-name">${icon("drawing")}<strong>画板</strong>
@@ -261,6 +262,9 @@ function layout(readonly) {
       </select>`}
       <span class="draw-count"></span>
     </div><div class="draw-actions">
+      ${eligible?`<button class="draw-live" type="button" data-draw="live" disabled aria-pressed="false"
+        aria-label="实时协作" title="开启后，当前画板的修改会自动保存并同步给协作者">
+        ${icon("live")}<span aria-live="polite">实时协作</span></button>`:""}
       ${readonly?"":`<div class="draw-history">${button("undo","撤销",true)}${button("redo","重做",true)}</div>`}
       ${button("download","下载 SVG")}
       ${!readonly?'<button type="button" data-draw="apply" title="应用到文档 (⌘ / Ctrl + Enter)">应用到文档</button>':""}
@@ -314,13 +318,18 @@ function layout(readonly) {
     </div>`;
 }
 
-export function openDrawing(root,drawing,{readonly=false,onApply,onClose,template="blank"}={}) {
+export function openDrawing(root,drawing,{readonly=false,onApply,onClose,onLive,template="blank"}={}) {
   let model = drawing ? structuredClone(validateDrawing(drawing)) : drawingTemplate(template);
   const initial=JSON.stringify(model), undo=[], redo=[];
   const dialog=document.createElement("dialog");
   dialog.className="draw-dialog";
   dialog.setAttribute("aria-label","文档画板");
-  dialog.innerHTML=layout(readonly);
+  const eligible=!readonly && !!drawing && typeof onLive==="function";
+  let live=null, composing=false;
+  dialog.innerHTML=layout(readonly,eligible);
+  dialog.liveEnabled=()=>!!live?.active();
+  dialog.liveBusy=()=>!!live?.busy();
+  dialog.snapshot=()=>structuredClone(drag?.before || model);
   const find=selector=>dialog.querySelector(selector);
   const control=action=>find(`[data-draw="${action}"]`);
   const canvas=find(".draw-canvas"), scene=find(".draw-scene"), input=find(".draw-label");
@@ -499,11 +508,13 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     dialog.querySelectorAll("[data-color]").forEach(btn=>{
       btn.setAttribute("aria-pressed",String(item?.color===btn.dataset.color));
     });
+    if (eligible && live) control("live").disabled=!model.nodes.length;
     tell(redirect ? `选择新的${redirect==="from"?"起点":"终点"} · Esc 取消` :
       connecting ? item?.kind?"选择终点，或点空白处添加下一步":"请选择连线起点" :
       multi()?"拖动一起移动 · Ctrl / ⌘ + G 组合 · Shift 点选增减" :
       item?.kind?"点 ＋ 选下一步 · 拖边角缩放 · Alt 暂停吸附" :
         item?"拖动两端改接 · 双击连线写说明":"拖动框选 · 空格拖动平移 · 滚轮缩放 · 双击写字");
+    live?.changed();
   }
 
   function checkpoint(before=model) {
@@ -643,7 +654,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     while (nodeById("n"+id)) id++;
     const place=point && !extend ? makePoint(point.x,point.y) :
       nextPlacement(model.nodes,point || near || local(center()),point ? null : side);
-    const next="n"+id;
+    const next=live ? live.fresh("n"+id) : "n"+id;
     const node={id:next,kind,...place,label:shapes[kind],color:kind==="note"?"orange":"blue"};
     const graph=expanded({...model,nodes:[...model.nodes,node],...(model.edges.length>=64?{version:2}:{})});
     if (extend) graph.edges=[...model.edges,{from:near.id,to:next,label:""}];
@@ -690,6 +701,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     }
     checkpoint();
     model=drawingTemplate(name);
+    live?.identifyCopies({graph:model,copies:model.nodes});
     pick([]);
     menu.value=name;
     hand=connecting=false;
@@ -698,8 +710,11 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     focus();
   }
   function finish(apply) {
-    if (!apply && !readonly && initial!==JSON.stringify(model) && !window.confirm("放弃这次画板修改？")) return;
-    if (apply) onApply?.(structuredClone(validateDrawing(model)));
+    if (dialog.liveEnabled()) {
+      live.changed();
+      if (live.conflicted() && !window.confirm("画板有未同步的修改，返回文档对照处理？")) return;
+    } else if (!apply && !readonly && initial!==JSON.stringify(model) && !window.confirm("放弃这次画板修改？")) return;
+    if (apply && !dialog.liveEnabled()) onApply?.(structuredClone(validateDrawing(model)));
     observer.disconnect();
     dialog.close();
     root.replaceChildren();
@@ -708,6 +723,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
   function pasteNodes(piece) {
     try {
       const result=duplicate(model,piece);
+      live?.identifyCopies(result);
       validateDrawing(result.graph);
       checkpoint();
       model=result.graph;
@@ -740,6 +756,19 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
       return;
     }
     if (readonly) return;
+    if (name==="live") {
+      if (dialog.liveEnabled()) return tell(control("live").title,live.conflicted());
+      if (!live) return;
+      live.start();
+      if (!dialog.liveEnabled()) return;
+      control("live").setAttribute("aria-pressed","true");
+      control("apply").textContent="完成";
+      control("apply").title="返回文档 (⌘ / Ctrl + Enter)";
+      const blank=menu.querySelector('option[value="blank"]');
+      if (blank) blank.disabled=true;
+      focus();
+      return draw();
+    }
     if (name==="apply") return finish(true);
     if (name==="library" || name==="change" || name==="insert") return openPalette(name,{keyboard});
     if (name==="reverse") return adjust("reverse");
@@ -748,6 +777,11 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     if (name==="group" || name==="ungroup") {
       if (!multi()) return;
       const updated=groupNodes(model,selection(),name==="ungroup");
+      if (live && name==="group" && updated!==model) {
+        const selectedNodes=updated.nodes.filter(n=>selection().has(n.id));
+        const group=live.fresh(selectedNodes[0].group);
+        for (const node of selectedNodes) node.group=group;
+      }
       if (JSON.stringify(updated)!==JSON.stringify(model)) {
         checkpoint();
         model=updated;
@@ -762,14 +796,16 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     } else if (name==="undo" || name==="redo") {
       const [from,to]=name==="undo"?[undo,redo]:[redo,undo];
       if (!from.length) return;
+      if (dialog.liveEnabled() && !from.at(-1).nodes.length) return tell("实时协作时画板至少保留一个图形。",true);
       to.push(model);
       model=from.pop();
       pick([]);
       connecting=false;
       menu.value="";
     } else if ((name==="remove" || name==="removeMany") && chosen()) {
-      checkpoint();
       const ids=selection();
+      if (dialog.liveEnabled() && ids.size===model.nodes.length) return tell("实时协作时画板至少保留一个图形。",true);
+      checkpoint();
       if (ids.size) {
         model={...model,nodes:model.nodes.filter(n=>!ids.has(n.id)),
           edges:model.edges.filter(e=>!ids.has(e.from) && !ids.has(e.to))};
@@ -842,7 +878,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
     if (event.target===input || event.target===inline) {
       if (key==="Enter" || key==="Escape") {
         event.preventDefault();
-        if (key==="Escape" && typing) {
+        if (key==="Escape" && typing && undo.length) {
           model=undo.pop();
           typing=false;
         }
@@ -919,7 +955,8 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
         if (!event.isComposing) commitLabel();
       });
       // Chrome can send the last input with isComposing=true and no input after compositionend.
-      field.addEventListener("compositionend",commitLabel);
+      field.addEventListener("compositionstart",()=>{composing=true;});
+      field.addEventListener("compositionend",()=>{composing=false;commitLabel();live?.changed();});
       field.addEventListener("blur",()=>{
         if (field===inline) inline.hidden=true;
         if (typing && chosen()?.kind && !chosen().label.trim()) {
@@ -1199,5 +1236,62 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,templat
   draw();
   fit();
   observer.observe(canvas);
+  if (eligible) {
+    let pending;
+    dialog.receive=(graph,options)=>{pending=[graph,options];return true;};
+    dialog.liveStatus=()=>{};
+    // Standalone drawing tools and private drafts need no collaboration module.
+    import("./drawing-live.js").then(({drawingSession})=>{
+      if (!dialog.open) return;
+      live=drawingSession({
+        initial:drawing, read:()=>model,
+        busy:()=>!!drag || composing || model.nodes.some(n=>!n.label.trim()),
+        undo,redo,onLive,install:installRevision,
+        notify(message,conflict){
+          const button=control("live");
+          button.title=message;
+          button.classList.toggle("draw-live-conflict",conflict);
+          button.classList.toggle("draw-live-wait",/等待|离线|正在同步|保存中|连接|重试|待同步|草稿|未同步/.test(message));
+          button.querySelector("span").textContent=conflict?"同步冲突":message;
+          if (conflict) tell(message,true);
+        },
+      });
+      dialog.receive=live.receive;
+      dialog.liveStatus=live.status;
+      if (pending) live.receive(...pending);
+      control("live").disabled=!model.nodes.length;
+    }).catch(()=>tell("实时协作暂不可用，仍可手动应用画板。",true));
+  }
   return dialog;
+
+  function installRevision({graph,nodeId}) {
+    const edge=typeof selected==="number" && chosen();
+    closePalette(false);
+    model=graph;
+    if (edge) {
+      selected=model.edges.findIndex(e=>e.from===nodeId(edge.from) && e.to===nodeId(edge.to));
+    } else if (selected) {
+      selected=nodeId(selected);
+      const ids=new Set([...picks].map(nodeId));
+      picks=new Set(members(model.nodes,ids).map(n=>n.id));
+    }
+    if (!chosen()) {
+      pick([]);
+      typing=false;
+      inline.hidden=true;
+      if ([inline,input].includes(document.activeElement)) focus();
+    } else {
+      const label=chosen().label;
+      for (const field of [input,inline]) {
+        if (document.activeElement===field && field.value!==label) {
+          const {selectionStart,selectionEnd}=field;
+          field.value=label;
+          field.setSelectionRange(selectionStart,selectionEnd);
+        }
+      }
+    }
+    previousPress=null;
+    draw();
+    if (fitted) fit();
+  }
 }

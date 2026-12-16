@@ -220,25 +220,43 @@ def _cursor(db, key, actor, version, value):
                (*principal, version, value["block_id"], value["start"], value["end"]))
 
 
-def _presence(db, state, actor, doc, cursor):
+def keeps_cursor(payload):
+    # Explicit null still clears a selection, as on blur in older clients.
+    return payload.get("keep_cursor") is True and "cursor" not in payload
+
+
+def _presence(db, state, actor, doc, cursor, *, keep_cursor=False):
     key = actor.workspace, doc["id"]
     project = doc["project"]
-    repos = access.project_repositories(state["projects"][project])
     stamp = int(time())
     db.execute("DELETE FROM document_presence WHERE workspace=? AND id=? AND seen<=?",
                (*key, stamp - PRESENCE_SECONDS))
     db.execute("""DELETE FROM document_cursors WHERE workspace=? AND id=? AND principal NOT IN
                   (SELECT principal FROM document_presence WHERE workspace=? AND id=?)""", (*key, *key))
-    _cursor(db, key, actor, doc["version"], cursor)
     current = access.subject(db, state, actor, project)
-    db.execute("INSERT OR REPLACE INTO document_presence VALUES(?,?,?,?,?,?)",
-               (*key, actor.identity, stamp, current["membership_revision"], current["generation"]))
-    online = [{"id": actor.identity, "name": actor.name}]
+    member = (*key, actor.identity)
+    grant = current["membership_revision"], current["generation"]
+    # A passive read in another tab must not move the active writer's cursor.
+    # Never attach a cursor from an expired or revoked lease to fresh access.
+    if not keep_cursor or not db.execute("""SELECT 1 FROM document_presence
+            WHERE workspace=? AND id=? AND principal=? AND membership=? AND generation=?""",
+            (*member, *grant)).fetchone():
+        _cursor(db, key, actor, doc["version"], cursor)
+    db.execute("INSERT OR REPLACE INTO document_presence VALUES(?,?,?,?,?,?)", (*member, stamp, *grant))
+    return [{"id": actor.identity, "name": actor.name}, *peers(db, state, actor, doc, stamp)]
+
+
+def peers(db, state, actor, doc, stamp):
+    """The same authorized, unexpired peer projection for sync and event subscriptions."""
+    key = actor.workspace, doc["id"]
+    project = doc["project"]
+    repos = access.project_repositories(state["projects"][project])
+    online = []
     rows = db.execute("""SELECT p.principal,p.membership,p.generation,c.block_id,c.point,c.stop
                          FROM document_presence p LEFT JOIN document_cursors c
                          ON c.workspace=p.workspace AND c.id=p.id AND c.principal=p.principal AND c.version=?
-                         WHERE p.workspace=? AND p.id=? AND p.principal<>? ORDER BY p.principal""",
-                      (doc["version"], *key, actor.identity))
+                         WHERE p.workspace=? AND p.id=? AND p.principal<>? AND p.seen>?
+                         ORDER BY p.principal""", (doc["version"], *key, actor.identity, stamp - PRESENCE_SECONDS))
     for principal, revision, generation, block, start, end in rows:
         # Do not advertise identities after revocation, even during the heartbeat window.
         member = maintenance._actor(actor.workspace, maintenance._member(db, actor.workspace, principal))
@@ -252,16 +270,27 @@ def _presence(db, state, actor, doc, cursor):
     return online
 
 
-def sync(db, state, actor, head, payload, read):
+def current_review(db, state, actor, head, latest):
+    # No body, history, quotes or messages needed for the current review status.
     from . import document_review
 
+    key = actor.workspace, head["id"]
+    statuses = db.execute("""SELECT thread,kind FROM document_comment_events
+                                 WHERE workspace=? AND id=? AND kind<>'reply' ORDER BY seq""", key)
+    head.update(comment_revision=latest, comments=[{"resolved": value == "resolve"}
+                                                   for value in dict(statuses).values()])
+    return document_review.view(db, state, actor, head)
+
+
+def sync(db, state, actor, head, payload, read):
     key = actor.workspace, head["id"]
     version, revision = payload.get("version"), payload.get("comment_revision", 0)
     if type(version) is not int or type(revision) is not int or min(version, revision) < 0:
         raise PlatformError("请提供文档与评论版本", 400)
     latest, = db.execute("SELECT coalesce(max(seq),0) FROM document_comment_events WHERE workspace=? AND id=?", key).fetchone()
     caret = payload.get("cursor") if version == head["version"] else None
-    result = {"version": head["version"], "comment_revision": latest, "online": _presence(db, state, actor, head, caret)}
+    online = _presence(db, state, actor, head, caret, keep_cursor=keeps_cursor(payload))
+    result = {"version": head["version"], "comment_revision": latest, "online": online}
     result["document_unread"] = mentions.unread(db, state, actor)
     if version != head["version"] or revision != latest:
         doc = read(db, state, actor, head["id"])
@@ -271,10 +300,5 @@ def sync(db, state, actor, head, payload, read):
             result["comments"] = doc["comments"]
         result["review"] = doc["review"]
     else:
-        # No body, history, quotes or messages needed on an unchanged poll.
-        statuses = db.execute("""SELECT thread,kind FROM document_comment_events
-                                 WHERE workspace=? AND id=? AND kind<>'reply' ORDER BY seq""", key)
-        head.update(comment_revision=latest, comments=[{"resolved": value == "resolve"}
-                                                       for value in dict(statuses).values()])
-        result["review"] = document_review.view(db, state, actor, head)
+        result["review"] = current_review(db, state, actor, head, latest)
     return result

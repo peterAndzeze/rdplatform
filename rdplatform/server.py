@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 from . import conversation_events, conversation_outbox, dispatch_clients, dispatch_maintenance, improvement_events
+from . import document_stream
 from . import enterprise_directory, enterprise_identity, knowledge, maintenance, project_recovery, supervisor_lock, workflow
 from .domain import Actor, PlatformError
 from .git_workspace import segment
@@ -59,6 +60,13 @@ STATIC = {
     "/rich-text.css": ("rich-text.css", "text/css; charset=utf-8"),
     "/doc-library.js": ("doc-library.js", "text/javascript; charset=utf-8"),
     "/doc-library.css": ("doc-library.css", "text/css; charset=utf-8"),
+    "/doc-shell.html": ("index.html", "text/html; charset=utf-8"),
+    "/doc-stream.js": ("doc-stream.js", "text/javascript; charset=utf-8"),
+    "/doc-stream.css": ("doc-stream.css", "text/css; charset=utf-8"),
+    "/doc-offline.js": ("doc-offline.js", "text/javascript; charset=utf-8"),
+    "/doc-offline.css": ("doc-offline.css", "text/css; charset=utf-8"),
+    "/doc-worker.js": ("doc-worker.js", "text/javascript; charset=utf-8"),
+    "/drawing-live.js": ("drawing-live.js", "text/javascript; charset=utf-8"),
     "/doc-live.js": ("doc-live.js", "text/javascript; charset=utf-8"),
     "/doc-live.css": ("doc-live.css", "text/css; charset=utf-8"),
     "/doc-mentions.js": ("doc-mentions.js", "text/javascript; charset=utf-8"),
@@ -116,6 +124,7 @@ def build_server(platform, port, actors, demo_token=None):
     event_sources = improvement_events.configured_sources()
     auth = {_digest(token): actor for token, actor in actors.items()}
     maintenance.register_bootstrap(platform.store, actors)
+    streams = document_stream.Hub(platform.store)
     sessions = {}
     lock = threading.Lock()
 
@@ -193,7 +202,9 @@ def build_server(platform, port, actors, demo_token=None):
 
         def _clear_session(self):
             with lock:
-                sessions.pop(_digest(self._cookie_token()), None)
+                old = sessions.pop(_digest(self._cookie_token()), None)
+            if old:
+                streams.invalidate(old[0])
 
         def _set_cookie(self, name, token, age, mode="Strict"):
             cookie = SimpleCookie({name: token})
@@ -283,6 +294,10 @@ def build_server(platform, port, actors, demo_token=None):
                     self._json(200, {"enabled": bool(enterprise), "label": enterprise.directory.label if enterprise else ""})
                 elif enterprise and path in {"/api/enterprise/start", "/api/enterprise/callback"}:
                     self._enterprise_login(path, location.query)
+                elif path == "/api/document-events":
+                    if "Origin" in self.headers:
+                        self._same_origin()
+                    streams.serve(self, location.query)
                 elif path == "/api/workspace":
                     self._json(200, platform.view(self._session()))
                 elif path in {"/api/knowledge", "/api/knowledge/export"}:
@@ -337,7 +352,9 @@ def build_server(platform, port, actors, demo_token=None):
                 if enterprise and path == "/api/enterprise/directory":
                     if len(self.headers.get_all("Content-Length", [])) != 1 or "Transfer-Encoding" in self.headers:
                         raise PlatformError("组织请求长度无效", 400)
-                    self._json(200, enterprise.snapshot(platform.store, self.headers, self._read_body()))
+                    result = enterprise.snapshot(platform.store, self.headers, self._read_body())
+                    streams.invalidate()
+                    self._json(200, result)
                 elif path == "/api/logout":
                     self._same_origin()
                     self._read_json()
@@ -359,7 +376,9 @@ def build_server(platform, port, actors, demo_token=None):
                 elif path == "/api/actions":
                     actor = self._session()
                     body = self._read_json()
-                    result = platform.apply(actor, body.get("action"), body.get("payload", {}))
+                    action, payload = body.get("action"), body.get("payload", {})
+                    result = platform.apply(actor, action, payload)
+                    streams.committed(actor, action, payload, result)
                     self._json(200, {"result": result})
                 elif path.startswith("/api/improvement/webhooks/"):
                     scope = event_sources.get(path.removeprefix("/api/improvement/webhooks/"))
@@ -387,7 +406,12 @@ def build_server(platform, port, actors, demo_token=None):
                 LOGGER.exception("Request failed")
                 self._json(500, {"error": "操作未能完成，请查看本地服务日志"})
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    class Server(ThreadingHTTPServer):
+        def server_close(self):
+            streams.close()
+            super().server_close()
+
+    return Server(("127.0.0.1", port), Handler)
 
 
 def _configured_actors():

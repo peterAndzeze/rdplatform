@@ -1,6 +1,7 @@
-"""Conservative three-way edits within one rich text block of a shared revision."""
+"""Conservative three-way edits within one native block of a shared revision."""
 from difflib import SequenceMatcher
 
+from . import document_composite
 from .document_blocks import TEXT_TYPES
 from .domain import PlatformError
 
@@ -53,7 +54,11 @@ def _marked(chars):
 
 def merge_block(original, mine, saved, choose):
     if (not original or not mine or not saved or mine == original or saved == original or mine == saved
-            or not (original["type"] == mine["type"] == saved["type"] and original["type"] in TEXT_TYPES)):
+            or not original["type"] == mine["type"] == saved["type"]):
+        return choose(original, mine, saved)
+    if original["type"] in {"table", "drawing"}:
+        return document_composite.merge(original, mine, saved, choose)
+    if original["type"] not in TEXT_TYPES:
         return choose(original, mine, saved)
     source = list(_characters(original))
     saved_edits = list(_edits(source, list(_characters(saved))))
