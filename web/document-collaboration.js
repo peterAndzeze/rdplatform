@@ -1,0 +1,186 @@
+// Block IDs are scoped to a saved document. Only the server allocates identities.
+export function editedIds(ids, index, action, {blocks, target}) {
+  const next = ids.slice();
+  if (action === "up" || action === "down") [next[index], next[target]] = [ids[target], ids[index]];
+  else if (blocks.length > ids.length) next.splice(target, 0, null);
+  else if (blocks.length < ids.length) next.splice(index, 1);
+  else if (action === "remove") next[0] = null;
+  return next;
+}
+
+export function restoredIds(version, current) {
+  const surviving = new Set(current.block_ids);
+  return version.block_ids.map(id => surviving.has(id) ? id : null);
+}
+
+function same(a,b) {
+  if (a === b) return true;
+  return typeof a === "object" && typeof b === "object" && a?.type === b?.type
+    && a?.text === b?.text && !!a?.checked === !!b?.checked
+    && JSON.stringify(a?.marks) === JSON.stringify(b?.marks)
+    && JSON.stringify(a?.drawing) === JSON.stringify(b?.drawing);
+}
+
+// For parallel text conflicts keep unilateral edits on both sides. Structural conflicts
+// require an explicit choice of layout. Never write the result until the user saves again.
+export function reconcileDraft(base, draft, remote, choices = {}) {
+  const conflicts = [];
+  function decide(key, label, original, local, saved) {
+    if (same(local, saved) || same(local, original)) return saved;
+    if (same(saved, original)) return local;
+    conflicts.push({key, label, local, saved});
+    return choices[key] === "local" ? local : saved;
+  }
+  const title = decide("title", "文档标题", base.title, draft.title, remote.title);
+  const unchanged = doc => doc.block_ids.length === base.block_ids.length &&
+    doc.block_ids.every((id,i) => id === base.block_ids[i]);
+  let blocks, block_ids;
+  if (unchanged(draft) && unchanged(remote)) {
+    blocks = draft.blocks.map((block, i) =>
+      decide(String(i), `第 ${i+1} 块`, base.blocks[i], block, remote.blocks[i]));
+    block_ids = remote.block_ids;
+  } else {
+    conflicts.push({key:"layout", label:"内容块或顺序已变化，请核对完整正文", local:draft.blocks, saved:remote.blocks});
+    const chosen = choices.layout === "local" ? draft : remote;
+    blocks = chosen.blocks;
+    block_ids = restoredIds(chosen, remote);
+  }
+  return {conflicts, value:structuredClone({...remote, title, blocks, block_ids})};
+}
+
+export function compareForm(conflicts, esc, markdown) {
+  const text = value => Array.isArray(value)
+    ? markdown({title:"正文",blocks:value}).split("\n").slice(2).join("\n")
+    : typeof value === "string" ? value : markdown({title:"正文",blocks:[value]}).split("\n").slice(2).join("\n");
+  return conflicts.map(({key, label, local, saved}) =>
+    `<fieldset class="dc-compare"><legend>${esc(label)}</legend>
+      ${[["local","我的草稿", local],["saved","已保存内容",saved]].map(([which,name,item]) =>
+        `<label><span><input type="radio" name="merge-${key}" value="${which}"> ${name}</span>
+          <pre class="docs-preview">${esc(text(item) || "（空）")}</pre></label>`).join("")}
+    </fieldset>`).join("");
+}
+
+export function participants(people, self, esc) {
+  const members = [...new Map(people.map(p => [p.id,p.name])).entries()];
+  const names = members.map(([id,name]) => id === self ? name+"（我）" : name);
+  return `<span class="dc-peers" title="${esc(names.join("、"))}" aria-label="${esc(names.join("、"))}">
+    <i></i>${members.length} 人在线${members.length > 1 ?
+      `<span class="dc-names">${esc(members.filter(([id]) => id !== self).map(([,name]) => name).join("、"))}</span>` : ""}
+    </span>`;
+}
+
+function action(name, label, cls = "btn small", enabled = true, id = "") {
+  return `<button type="button" data-dc="${name}" data-id="${id}" class="${cls}" ${enabled ? "" : "disabled"}>${label}</button>`;
+}
+
+// Keep an unsent note bound to the revision and destination visible when typing began.
+export function noteTarget(doc, notes) {
+  const thread = notes.reply && doc.comments.find(row => row.id === notes.reply);
+  const block = thread ? thread.block_id : notes.block;
+  const selected = block ? doc.blocks[doc.block_ids.indexOf(block)] : null;
+  const text = block ? selected?.drawing ? selected.text || "画板" : selected?.text : doc.title;
+  return {version:doc.version, block, reply:notes.reply, revision:thread?.revision,
+    text:thread ? `回复 ${thread.author} · ${thread.text}` : block ? text ?? "原段已删除" : `整篇文档 · ${text}`};
+}
+
+export function changedTarget(doc, notes) {
+  const original = notes.origin;
+  if (!original) return false;
+  const current = noteTarget(doc, notes);
+  return original.version !== current.version || original.block !== current.block ||
+    original.reply !== current.reply || original.revision !== current.revision;
+}
+
+export function commentsPanel(doc, notes, {esc,time}) {
+  const list = doc.comments || [];
+  const editable = doc.can_edit;
+  const selected = notes.reply && list.find(c => c.id === notes.reply);
+  const messages = list.filter(c => !notes.unresolved || !c.resolved);
+  const changed = changedTarget(doc, notes);
+  const warning = changed ? `<div class="dc-panel-status" role="status">
+    <strong>文档版本或评论位置已更新</strong>
+    <p class="dc-text">起草时 · v${esc(notes.origin.version)}　${esc(notes.origin.text)}</p>
+    <p class="dc-text">当前 · v${esc(doc.version)}　${esc(noteTarget(doc,notes).text)}</p>
+    ${action("confirm-anchor",`确认 v${esc(doc.version)} 的评论位置`,"btn small",
+      selected ? !selected.resolved : !notes.block || doc.block_ids.includes(notes.block))}
+    </div>` : "";
+  const stamp = row => `<span class="dc-by"><b>${esc(row.author)}</b><time title="${esc(row.at)}">${esc(time(row.at))}</time></span>`;
+  const content = row => `<p class="dc-text">${esc(row.text)}</p>`;
+  const anchor = row => {
+    if (!row.block_id) return `<span class="docs-muted">整篇文档 · v${esc(row.version)}</span>`;
+    const index = doc.block_ids.indexOf(row.block_id);
+    const status = {changed:" · 已改动", deleted:" · 已移除"}[row.anchor] || "";
+    const label = `v${esc(row.version)}${status}　${esc(row.quote || "空段落")}`;
+    return index < 0 ? `<div class="dc-quote">${label}</div>` :
+      action("locate", label, "dc-quote", true, index);
+  };
+  return `<div class="dc-filter docs-row between"><strong>${list.filter(c => !c.resolved).length} 条未解决</strong>
+      <label><input type="checkbox" class="dc-unresolved" ${notes.unresolved ? "checked" : ""}> 仅看未解决</label></div>
+    ${editable ? `<div class="dc-compose-box">
+      ${selected ? `<div class="docs-row between"><strong>回复 ${esc(selected.author)}</strong>${action("cancel","取消回复","dc-link")}</div>` :
+      `<select aria-label="评论位置" class="dc-anchor">
+        ${notes.block && !doc.block_ids.includes(notes.block) ? '<option selected disabled>原段已删除，请选择评论位置</option>' : ""}
+        <option value="">整篇文档</option>
+        ${doc.block_ids.map((id,i) => id ? `<option value="${esc(id)}" ${notes.block === id ? "selected" : ""}>
+        第 ${i+1} 块 · ${esc(Array.from(doc.blocks[i].text || (doc.blocks[i].drawing ? "画板" : "")).slice(0,24).join("") || "空段落")}</option>` : "").join("")}</select>`}
+      ${warning}<textarea rows="2" class="dc-compose" aria-label="评论内容" maxlength="1000" placeholder="${selected ? "写下回复…" : "写下意见，或提出需要澄清的问题…"}">${esc(notes.text)}</textarea>
+      <div class="docs-row between"><span class="docs-muted">Ctrl / ⌘ + Enter</span>
+        ${action("post",selected ? "发送回复" : "发表评论","btn small primary",!changed && !!notes.text.trim())}</div>
+      </div>` : ""}
+    <div class="dc-threads">${messages.map(row =>
+      `<article class="dc-thread${row.resolved ? " dc-resolved" : ""}">
+        ${stamp(row)}${anchor(row)}${content(row)}
+        ${row.replies.map(reply => `<div class="dc-reply">${stamp(reply)}${content(reply)}</div>`).join("")}
+        <div class="docs-row between"><span class="${row.resolved ? "dc-success" : "docs-muted"}">${row.resolved ? "✓ 已解决" : ""}</span>
+        ${editable ? `<div class="docs-row">${row.resolved
+          ? action("reopen", "重新打开", "dc-link", true,esc(row.id))
+          : action("reply","回复","dc-link",true,esc(row.id)) + action("resolve","解决","dc-link",true,esc(row.id))}</div>` : ""}
+        </div>
+      </article>`).join("") || `<p class="dc-empty">${notes.unresolved ? "没有待处理的意见" :
+        editable ? "在正文选择段落，即可针对该段评论。" : "暂无评论"}</p>`}</div>`;
+}
+
+export function reviewPanel(doc, {esc,time}, historical = false) {
+  const review = doc.review || {};
+  const {analysis,approved_by:by,approved_at:at,target,reason} = review;
+  const unresolved = (doc.comments || []).filter(row => !row.resolved).length;
+  const canAct = doc.can_edit && !historical;
+  const status = target && (by || target.status === "confirmed") ? (target.status === "confirmed" ? "需求已确认" : "需求待确认") :
+    by ? "评审已通过" : analysis ? "待独立评审" : "待分析";
+  const drawings = new Map();
+  const rules = (analysis?.rules || []).filter(rule => {
+    const graph = doc.blocks?.[rule.block-1];
+    if (!graph?.drawing) return true;
+    if (!drawings.has(rule.block)) {
+      const {nodes,edges} = graph.drawing;
+      drawings.set(rule.block, {block:rule.block,text:(graph.text || "画板")+" · "+nodes.length+" 个图形，"+edges.length+" 条连线"});
+    }
+    return false;
+  });
+  const details = [
+    ["rules","业务规则"],["drawings","图示依据"],["scenarios","验收场景"],["questions","待澄清 · AI 建议"],["tasks","跨仓分工 · AI 建议"],
+  ].map(([key,label]) => {
+    const rows = key === "rules" ? rules : key === "drawings" ? [...drawings.values()] : analysis?.[key] || [];
+    return rows.length ? `<section class="dc-findings"><h3>${label}<span>${rows.length}</span></h3>${rows.map(row => {
+      const tags = row.id ? row.repo : row.scenarios?.join(" · ");
+      const anchor = `<span>${esc(row.id || row.repo || "")} <small>第 ${esc(row.block)} 块 ↗</small></span>`;
+      const links = tags ? `<small class="dc-links">${esc(tags)}</small>` : "";
+      return action("locate",anchor + esc(row.text) + links,"dc-finding",true,esc(row.block - 1));
+    }).join("")}</section>` : "";
+  }).join("");
+  return `<div class="dc-stage">
+      <div class="docs-row between"><strong>${status}</strong><span class="docs-muted">文档 v${esc(doc.version)}</span></div>
+      ${analysis ? `<span class="docs-muted">本机 Qwen · ${esc(analysis.model_name)}</span>` :
+        `<p>使用本机 Qwen 梳理规则、验收场景和跨仓分工。分析结果由团队核对。</p>`}
+      ${by ? `<span class="dc-success">✓ ${esc(by)} · ${esc(time(at))}</span>` : ""}
+      ${!historical && unresolved ? action("comments",`尚有 ${unresolved} 条意见未解决 →`,"dc-link") : ""}
+      ${!historical && reason && !by && !(unresolved && analysis) ? `<p class="docs-muted">${esc(reason)}</p>` : ""}
+      ${canAct && by && (!target || review.can_transfer) ? '<p class="docs-muted">正文将转入本项目的需求草稿，需另行确认。评论留在文档中。</p>' : ""}
+      <div class="docs-row">${target ? action("target",`查看需求 v${esc(target.version)} →`) : ""}
+        ${canAct ? [
+          !analysis || review.can_analyze && !by ? action("analyze", analysis ? "重新分析" : "开始分析",analysis ? "btn small" : "btn small primary",review.can_analyze === true) : "",
+          analysis && !by ? action("approve","通过评审","btn small primary",review.can_approve === true) : "",
+          by && (!target || review.can_transfer) ? action("convert", target ? "更新评审记录" : "转入需求","btn small primary",review.can_transfer === true) : "",
+        ].join("") : ""}</div>
+    </div>${details}`;
+}

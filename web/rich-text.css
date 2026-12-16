@@ -1,0 +1,39 @@
+.docs-text[contenteditable]{
+  min-height:1.8em;min-height:1lh;white-space:pre-wrap;overflow-wrap:anywhere;
+  cursor:text;caret-color:#2563eb;position:relative;outline:none
+}
+.docs-text[contenteditable]::selection,.docs-text[contenteditable] ::selection{background:#c7ddff}
+.docs-text[contenteditable]:empty::before{
+  content:attr(data-placeholder);position:absolute;color:#8a98ae;pointer-events:none
+}
+.docs-text [data-rt=code],.rt-styles code{
+  padding:.05em .28em;border-radius:4px;background:#f1f3f7;color:#ae3f59;
+  font:90% ui-monospace,"SFMono-Regular",Consolas,monospace
+}
+.docs-text mark,.rt-styles mark{background:#fff0a6;color:inherit;border-radius:2px}
+.docs-text u{ text-underline-offset:.2em }
+.docs-block[data-kind=heading1] .docs-text{font-size:25px;font-weight:710;line-height:1.45}
+.docs-block[data-kind=heading2] .docs-text{font-size:21px;font-weight:700;line-height:1.5}
+.docs-block[data-kind=heading3] .docs-text{font-size:18px;font-weight:670;line-height:1.55}
+.docs-block[data-kind=quote] .docs-text{padding:3px 12px;border-left:3px solid #aac0f8;color:#485d76}
+.docs-block[data-kind=code] .docs-text{
+  padding:12px 16px;border-radius:8px;background:#f5f7fa;color:#213f72;
+  font:14px/1.7 ui-monospace,"SFMono-Regular",Consolas,monospace;tab-size:4
+}
+.docs-check:checked+.docs-text{color:var(--muted);text-decoration:line-through}
+.rt-popup{
+  position:fixed;z-index:100;max-width:calc(100vw - 16px);background:#fff;
+  color:#24344a;border:1px solid #dce3ed;border-radius:10px;
+  box-shadow:0 8px 30px #1224451c,0 2px 6px #1224450a;padding:4px
+}
+.rt-popup button{border:0;background:none;display:flex;gap:10px;align-items:center;border-radius:6px}
+.rt-popup button[aria-pressed=true]{background:#e9f0ff;color:#2452cd}
+.rt-popup button:hover{background:#eef3fa;color:#243f85}
+.rt-styles{display:flex;align-items:center;gap:2px;overflow-x:auto}
+.rt-styles button{width:32px;height:32px;justify-content:center;line-height:1;font-size:15px}
+.rt-styles code{font-weight:700}
+.rt-styles mark{padding:0 3px}
+.rt-commands{width:200px;max-height:min(365px,52vh);overflow-y:auto;overscroll-behavior:contain}
+.rt-commands button{padding:5px 8px;width:100%;font-size:14px;min-height:35px;text-align:left}
+.rt-commands button span{font-size:13px;width:24px;text-align:center;font-weight:650;color:#587094}
+.rt-commands button[aria-pressed=true] span{color:#2452cd}

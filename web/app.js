@@ -22,7 +22,8 @@ import {completionCard, completionDialog, completionLabel, rehearsalOptions, reh
 import {activeRelease, bindCanaryOption, bindReuseOption, deploymentState, liveGroup, releaseEvidenceCard, releaseVerdict,
   reuseOption, serviceRollout, stagedPolicy, stagedServicesOption} from "./release-evidence.js";
 
-import {mountDocuments, resetDocuments, canLeaveDocuments} from "./documents.js";
+import {documentOrigin} from "./document-origin.js";
+import {mountDocuments, resetDocuments, canLeaveDocuments, refreshDocumentLibrary} from "./documents.js";
 
 const views = {
   home: ["交付工作台", "⌂", "按需求版本查看研发任务、模型接力和发布状态。"],
@@ -319,7 +320,8 @@ function caseDashboard() {
 
 function caseUI() {
   return {esc, card, table, pre, badge, empty, btn, link, heading, time, canEdit, isOwner,
-    next, modelStatus, testTable, releaseInfo, timeline, repoTable, flow};
+    next, modelStatus, testTable, releaseInfo, timeline, repoTable, flow,
+    documentOrigin: (run, repo, scenario) => documentOrigin(data, run.requirement, run.version, run, {esc, time}, repo, scenario)};
 }
 
 function requirementVersion(req, number) {
@@ -349,12 +351,13 @@ function requirements() {
   const project = data.projects[req.project];
   const run = Object.values(data.runs).find((item) => item.requirement === req.id && item.version === rev.number);
   const setup = projectDeliverySetup(project, data.tracked_repositories);
+  const fromDoc = data.document_links?.[req.id + "/" + rev.number];
   const canTrack = !req.sample && setup.ready;
   const canStartCase = isCase && repositoryWritePermission(data, req.project, ["store-order", "stock-service"]);
   const canStart = canEdit() && req.active === rev.number && (canStartCase || canTrack);
   const start = run ? link(run.kind === "tracked" ? "打开真实交付" : "查看交付详情",
     `delivery/${encodeURIComponent(run.key)}${isCase && rev.number === 2 ? "/AC-03" : ""}`, "primary") :
-    btn(isCase ? `启动 v${rev.number} 交付` : "启动真实交付", "start_delivery",
+    !req.sample && fromDoc ? "" : btn(isCase ? `启动 v${rev.number} 交付` : "启动真实交付", "start_delivery",
       {requirement: req.id, version: rev.number}, "primary", canStart);
   const revision = latest.status !== "draft" && canEdit() ?
     btn("创建修订", "ui:revise", {requirement: req.id}) +
@@ -366,7 +369,7 @@ function requirements() {
       ${Object.entries(workTypes).map(([key, text]) => `<option value="${key}">${text}</option>`).join("")}</select></label>` : "";
   const confirm = latest.status === "draft" && rev.number === latest.number ?
     btn(`确认 v${rev.number}`, "confirm", {requirement: req.id, version: rev.number}, "primary",
-      canEdit() && project?.delivery_repositories_accessible !== false) : "";
+      canEdit() && !fromDoc?.requires_review && project?.delivery_repositories_accessible !== false) : "";
   const design = btn("需求核对与设计", "preview_requirement_design", {requirement: req.id, version: rev.number, impact: true}, "",
     !req.sample && project?.delivery_repositories_accessible !== false);
   const writeDoc = data.document_projects?.includes(req.project)
@@ -396,6 +399,7 @@ function requirements() {
           link(doc.title + " · v" + doc.version, "documents/" + encodeURIComponent(doc.id), "small")).join("") + "</div>" : ""}`,
         badge(rev.status), (req.active ? `当前已确认版本 v${req.active}` : "等待产品确认") +
           (rev.work_type ? ` · ${workTypes[rev.work_type]}` : ""))}
+      ${documentOrigin(data, req.id, rev.number, run, {esc,time})}
       ${completionCard(run, caseUI())}
       ${githubIssueEvidence(data, req.id, caseUI(), rev.number)}
       <div class="requirement-summary"><div>${isCase ? caseRequirement(data, req, rev, run, route, casePreview, caseControls) : generic}</div>${list}</div>
@@ -1192,6 +1196,7 @@ function trackedDetails(run) {
     btn("回到交付列表", "ui:close_tracked")) +
     deliverySections(run.key, [
       ["overview", "提交与需求", `${completionCard(run, caseUI())}
+      ${documentOrigin(data, req.id, run.version, run, {esc,time})}
       ${card(`${run.id} · 需求 v${run.version}`, `<div class="re-commits">${table(["仓库", "开发基线", "关联提交", "状态", "操作"], rows)}</div>`, badge(run.status),
         `${source} · 测试在固定提交的独立快照上执行`)}
       ${githubIssueEvidence(data, req.id, caseUI(), run.version)}
@@ -1978,6 +1983,26 @@ function settings() {
   </div></div></div>`;
 }
 
+async function openDocumentRequirement({requirement, version}) {
+  const current = data;
+  const route = location.hash;
+  try {
+    const refreshed = await api("/api/workspace");
+    if (current !== data || route !== location.hash) return;
+    if (refreshed.workspace !== data.workspace || refreshed.actor.id !== data.actor.id) {
+      clearWorkspace();
+      return boot();
+    }
+    data = refreshed;
+    selectedRequirement = requirement;
+    selectedVersion = version;
+    location.hash = "requirements/" + encodeURIComponent(requirement) + "/" + version + "/overview";
+  } catch (error) {
+    if (error.status === 401) return showLogin({expired:true});
+    notify("请重新打开需求中心核对转入结果。", true);
+  }
+}
+
 function render({followCapabilityLink = false} = {}) {
   if (!data) return;
   const activeElement = document.activeElement;
@@ -2019,7 +2044,7 @@ function render({followCapabilityLink = false} = {}) {
     </header><div class="content">${view()}</div></main></div><dialog class="dialog" aria-labelledby="dialog-title" id="dialog"></dialog>`;
   if (page === "documents") {
     mountDocuments(document.getElementById("documents"), {
-      data, esc, time, notify, expire: () => showLogin({expired:true}),
+      data, esc, time, notify, expire: () => showLogin({expired:true}), openRequirement: openDocumentRequirement,
       api: async (action, payload) => (await api("/api/actions", {action, payload})).result,
     });
   }
@@ -2275,6 +2300,10 @@ async function action(name, payload, button) {
   if (button) button.disabled = true;
   let result;
   try {
+    if (name === "confirm") {
+      const origin = data.document_links?.[payload.requirement + "/" + payload.version];
+      if (origin) payload = {...payload, document_digest:origin.confirmation};
+    }
     ({result} = await api("/api/actions", {action: name, payload}));
     if (name === "preview_case_context") {
       evidenceDialog(`模型 ${result.model} · 续跑上下文`,
@@ -3025,6 +3054,7 @@ async function refreshWorkflows() {
   const original = data;
   const route = location.hash;
   const visible = visibleWorkflowRuns(original);
+  const documentsBeforePoll = original.documents;
   if (!restricted && currentPage() !== "employees" && !visible.length) return;
   refreshingWorkflow = true;
   try {
@@ -3034,13 +3064,22 @@ async function refreshWorkflows() {
       clearWorkspace();
       return boot();
     }
-    const scopeChanged = restricted && JSON.stringify(effectiveScope(original)) !== JSON.stringify(effectiveScope(updated));
+    const inDocuments = currentPage() === "documents";
+    const scopeChanged = restricted && (JSON.stringify(effectiveScope(original)) !== JSON.stringify(effectiveScope(updated))
+      || inDocuments && JSON.stringify(original.document_projects) !== JSON.stringify(updated.document_projects));
     if (scopeChanged) {
+      casePreview = null;
+      if (inDocuments && !document.querySelector("#dialog[open]") &&
+          refreshDocumentLibrary(original, updated, documentsBeforePoll, true)) {
+        data = updated;
+        return;
+      }
       resetDocuments();
       data = updated;
-      casePreview = null;
       if (currentPage() === "knowledge") await loadKnowledge();
       else render();
+    } else if (inDocuments) {
+      refreshDocumentLibrary(original, updated, documentsBeforePoll);
     } else if (!document.querySelector("dialog[open]") &&
         JSON.stringify(visible) !== JSON.stringify(visibleWorkflowRuns(updated))) {
       data = updated;

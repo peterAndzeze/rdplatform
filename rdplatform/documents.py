@@ -1,20 +1,20 @@
-"""Project documents, immutable revisions and recoverable, confirmed Feishu copies."""
+"""Native project documents, structured blocks and immutable revisions."""
 import json
 import re
 from uuid import uuid4
 
-from . import access, feishu, maintenance
+from . import access, document_blocks, document_collaboration as collaboration, maintenance
 from .domain import PlatformError, now, seed
 
 GET = "get_document"
 SAVE = "save_document"
-EXPORT = "export_feishu_document"
-ACTIONS = {GET, SAVE, EXPORT}
+ACTIONS = {GET, SAVE} | collaboration.ACTIONS
 
 
 def initialize(store):
     # Bodies stay out of the workflow state blob and workspace polling responses.
     with store.transaction() as db:
+        collaboration.initialize(db)
         db.execute("""CREATE TABLE IF NOT EXISTS project_documents (
             workspace TEXT, id TEXT, project TEXT NOT NULL, source TEXT NOT NULL, latest INTEGER NOT NULL,
             PRIMARY KEY(workspace,id))""")
@@ -29,18 +29,14 @@ def initialize(store):
 
 
 def _summary(row, actor):
-    identifier, project, source, number, title, name, stamp, remote, exported = row
+    identifier, project, source, number, title, name, stamp = row
     return {"id": identifier, "project": project, "source": json.loads(source), "version": number,
             "title": title, "updated_by": name, "updated_at": stamp,
-            "can_edit": actor.role in {"owner", "editor"},
-            "feishu": {"url": f"https://www.feishu.cn/docx/{remote}", "version": exported} if remote else None}
+            "can_edit": actor.role in {"owner", "editor"}}
 
 
-SUMMARY = """SELECT d.id,d.project,d.source,v.version,v.title,v.author_name,v.updated_at,f.remote_id,f.version
+SUMMARY = """SELECT d.id,d.project,d.source,v.version,v.title,v.author_name,v.updated_at
     FROM project_documents d JOIN document_versions v USING(workspace,id)
-    LEFT JOIN feishu_copies f ON f.workspace=d.workspace AND f.id=d.id AND f.version=(
-        SELECT max(version) FROM feishu_copies WHERE workspace=d.workspace AND id=d.id
-        AND version<=v.version AND completed IS NOT NULL)
     WHERE d.workspace=?"""
 
 
@@ -49,10 +45,8 @@ def workspace_view(db, state, actor):
                 if access.allowed(state, actor, key, repos=access.project_repositories(item))}
     rows = db.execute(SUMMARY + " AND v.version=d.latest ORDER BY v.updated_at DESC,v.rowid DESC",
                       (actor.workspace,))
-    targets = feishu.targets(actor.workspace) if actor.role == "owner" else {}
     return {"documents": [_summary(row, actor) for row in rows if row[1] in projects],
-            "document_projects": sorted(projects) if actor.role in {"owner", "editor"} else [],
-            "feishu_projects": {p: t.destination for p, t in targets.items() if p in projects}}
+            "document_projects": sorted(projects) if actor.role in {"owner", "editor"} else []}
 
 
 def _require(state, actor, project):
@@ -61,25 +55,39 @@ def _require(state, actor, project):
     access.require(state, actor, project, repos=access.project_repositories(state["projects"][project]))
 
 
-def _read(db, state, actor, identifier, version=None):
+def _head(db, state, actor, identifier):
     if not isinstance(identifier, str) or not re.fullmatch(r"DOC-[0-9A-F]{16}", identifier):
         raise PlatformError("请选择有效文档", 400)
     key = (actor.workspace, identifier)
-    metadata = db.execute("SELECT project,latest FROM project_documents WHERE workspace=? AND id=?", key).fetchone()
-    if not metadata:
+    row = db.execute("""SELECT d.project,d.latest,d.source,v.author FROM project_documents d
+                        JOIN document_versions v USING(workspace,id)
+                        WHERE d.workspace=? AND d.id=? AND v.version=d.latest""", key).fetchone()
+    if not row:
         raise PlatformError("文档不存在或超出授权范围", 404)
-    project, latest = metadata
+    project, latest, source, author = row
     _require(state, actor, project)
+    return {"id": identifier, "project": project, "version": latest, "latest": latest,
+            "source": json.loads(source), "author_id": author}
+
+
+def _read(db, state, actor, identifier, version=None):
+    from . import document_review
+
+    latest = _head(db, state, actor, identifier)["latest"]
+    key = (actor.workspace, identifier)
     number = latest if version is None else version
     if type(number) is not int or not 1 <= number <= latest:
         raise PlatformError("找不到指定的文档版本", 404)
     args = (*key, number)
     item = _summary(db.execute(SUMMARY + " AND d.id=? AND v.version=?", args).fetchone(), actor)
-    blocks, = db.execute("SELECT blocks FROM document_versions WHERE workspace=? AND id=? AND version=?", args).fetchone()
+    blocks, author = db.execute("SELECT blocks,author FROM document_versions WHERE workspace=? AND id=? AND version=?", args).fetchone()
     history = db.execute("""SELECT version,title,author_name,updated_at FROM document_versions
                             WHERE workspace=? AND id=? ORDER BY version DESC""", key)
-    item.update(blocks=json.loads(blocks), latest=latest, history=[
+    item.update(blocks=json.loads(blocks), author_id=author, latest=latest, history=[
         {"version": v, "title": title, "updated_by": name, "updated_at": stamp} for v, title, name, stamp in history])
+    item["block_ids"] = collaboration.block_ids(db, args, len(item["blocks"]))
+    item.update(collaboration.discussion(db, key, item))
+    item["review"] = document_review.view(db, state, actor, item)
     return item
 
 
@@ -88,17 +96,7 @@ def _content(payload):
     if (not isinstance(title, str) or not 1 <= len(title.strip()) <= 100 or
             re.search(r"[\x00-\x1f\ud800-\udfff]", title)):
         raise PlatformError("请输入 1 至 100 字的单行标题", 400)
-    if not isinstance(blocks, list) or not 1 <= len(blocks) <= 200:
-        raise PlatformError("文档应包含 1 至 200 个内容块", 400)
-    for block in blocks:
-        kind = block.get("type") if isinstance(block, dict) else None
-        if (not isinstance(kind, str) or kind not in feishu.TYPES or set(block) - {"text", "type", "checked"}
-                or ("checked" in block and (kind != "todo" or type(block["checked"]) is not bool))
-                or not isinstance(block.get("text"), str) or len(block["text"]) > 2000
-                or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]", block["text"])):
-            raise PlatformError("请核对内容块类型和正文，每块最多 2,000 字", 400)
-    if not any(b["text"].strip() for b in blocks) or sum(len(b["text"]) for b in blocks) > 40000:
-        raise PlatformError("请输入正文，全文最多 40,000 字", 400)
+    document_blocks.validate(blocks)
     return title.strip(), blocks
 
 
@@ -116,9 +114,11 @@ def _save(db, state, actor, payload):
             raise PlatformError("当前项目中找不到关联的需求版本", 404)
     title, blocks = _content(payload)
     identifier = payload.get("document")
+    merged = False
     if identifier is None:
         if current != 0:
             raise PlatformError("新文档的起始版本应为 0", 409)
+        title, blocks, ids = collaboration.working_copy(payload, title)
         identifier = "DOC-" + uuid4().hex[:16].upper()
         db.execute("INSERT INTO project_documents VALUES(?,?,?,?,1)",
                    (actor.workspace, identifier, project, json.dumps(source)))
@@ -126,19 +126,33 @@ def _save(db, state, actor, payload):
         previous = _read(db, state, actor, identifier)
         if previous["project"] != project or previous["source"] != source:
             raise PlatformError("不可更改文档所属项目和原始需求版本", 409)
-        if current != previous["version"]:
+        merged = current != previous["version"]
+        if merged and ("block_ids" not in payload or not 1 <= current < previous["version"]):
             raise PlatformError("文档已更新，请保留本地草稿并核对最新版本", 409)
-        if (title, blocks) == (previous["title"], previous["blocks"]):
+        base = _read(db, state, actor, identifier, current) if merged else previous
+        title, blocks, ids = collaboration.working_copy(payload, title, base, previous)
+        if merged:
+            current = previous["version"]
+            _content({"title": title, "blocks": blocks})
+        if (title, blocks, ids) == (previous["title"], previous["blocks"], previous["block_ids"]):
             return previous
         db.execute("UPDATE project_documents SET latest=latest+1 WHERE workspace=? AND id=?",
                    (actor.workspace, identifier))
     db.execute("INSERT INTO document_versions VALUES(?,?,?,?,?,?,?,?)",
                (actor.workspace, identifier, current + 1, title, json.dumps(blocks, ensure_ascii=False),
                 actor.identity, actor.name, now()))
-    return _read(db, state, actor, identifier)
+    db.execute("INSERT INTO document_block_ids VALUES(?,?,?,?)",
+               (actor.workspace, identifier, current + 1, json.dumps(ids)))
+    item = _read(db, state, actor, identifier)
+    if merged:
+        item["merged"] = True
+    return item
 
 
 def _export(store, actor, payload):
+    """Historical connector fixture for offline regression only. No action dispatches here."""
+    from . import feishu
+
     if payload.get("confirmed") is not True or type(payload.get("version")) is not int:
         raise PlatformError("请确认本版标题、正文及目标目录", 400)
     key = (actor.workspace, payload.get("document"), payload["version"])
@@ -152,6 +166,10 @@ def _export(store, actor, payload):
             raise PlatformError("当前项目未配置飞书目录，请联系管理员", 409)
         if item["version"] != key[2] or payload.get("destination") != target.destination:
             raise PlatformError("文档版本或目标目录已变化，请重新确认", 409)
+        copy = db.execute("""SELECT remote_id FROM feishu_copies
+                             WHERE workspace=? AND id=? AND version=? AND completed IS NOT NULL""",
+                          key).fetchone()
+        item["feishu"] = {"url": f"https://www.feishu.cn/docx/{copy[0]}", "version": key[2]} if copy else None
         return item, target
 
     with store.transaction(write=False) as db:
@@ -198,10 +216,19 @@ def _export(store, actor, payload):
 
 
 def apply(store, actor, action, payload):
-    if action == EXPORT:
-        return _export(store, actor, payload)
-    with store.transaction(write=action == SAVE) as db:
+    if action not in ACTIONS:
+        raise PlatformError("未知文档操作", 400)
+    with store.transaction(write=action != GET) as db:
         state = store.load(db, actor.workspace) or seed(actor.workspace)
         if action == GET:
             return _read(db, state, maintenance.refresh_actor(db, actor), payload.get("document"), payload.get("version"))
-        return _save(db, state, maintenance.check_actor(db, actor), payload)
+        if action == collaboration.SYNC:
+            actor = maintenance.refresh_actor(db, actor)
+            head = _head(db, state, actor, payload.get("document"))
+            return collaboration.sync(db, state, actor, head, payload, _read)
+        actor = maintenance.check_actor(db, actor)
+        if action == SAVE:
+            return _save(db, state, actor, payload)
+        item = _read(db, state, actor, payload.get("document"))
+        collaboration.comment(db, actor, item, action, payload)
+        return _read(db, state, actor, item["id"])

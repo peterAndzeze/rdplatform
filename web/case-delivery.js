@@ -174,6 +174,7 @@ export function caseDelivery(data, run, ui, focusedCase) {
     `<div class="stack case-delivery-page">
       ${ui.card(`${run.id} · 需求 v${run.version}`, `<div class="segmented">${versions}</div>${ui.flow(run)}`, ui.badge(run.status),
         run.status === 'superseded' ? '历史交付版本' : state.detail)}
+      ${ui.documentOrigin?.(run, null, focusedCase) ?? ""}
       ${focusCard(data, run, focusedCase, ui)}
       ${ui.card('跨仓依赖图', dependencyMap(data, run, focusedCase, ui), '', '按仓库追踪任务与依赖原因')}
       ${ui.card('跨仓库任务与 Git 证据', taskTable(data, run, focusedCase, ui) + run.tasks.filter((task) => task.change)
@@ -251,6 +252,7 @@ function integrationTask(data, run, plan, focusedCase, ui, back) {
     runPermission(data, run, 'test', 'test') && run.status === 'ready_for_tests');
   return ui.heading(`${plan.id} · ${plan.title}`, `${run.id} · 需求 v${run.version}`, back + validate) +
     `<div class="stack case-delivery-page">
+      ${ui.documentOrigin?.(run, null, focusedCase) ?? ""}
       ${ui.card('联调提交组合', ui.table(['仓库', '任务', '联调提交'], run.tasks.map((task) => [
         code(task.repo, ui), ui.link(task.id, path.task(task.id), 'small'), code(run.test_commits?.[task.repo], ui),
       ])), ui.badge(integrationState(run)), plan.reason)}
@@ -275,6 +277,7 @@ export function caseTask(data, run, taskId, focusedCase, ui) {
   return ui.heading(`${task.id} · ${taskName(task, catalog)}`, `${run.id} · 需求 v${run.version} · ${task.repo}`,
     back + (modelTask ? modelActions(data, run, ui) : '')) +
     `<div class="stack case-delivery-page">
+      ${ui.documentOrigin?.(run, task.repo, focusedCase) ?? ""}
       ${ui.card('任务与证据', fields([
         ['仓库', code(task.repo, ui)],
         ['依赖任务', dependencies || '无登记依赖'],

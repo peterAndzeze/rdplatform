@@ -38,9 +38,21 @@ def _delivery_started(state, req, version):
 
 def _view(state, actor, req, version, project, sheet, *, include_impact=False, delivery_started=False):
     reviewed = requirement_review.public(req, version, project, sheet)
+    link = state.get("document_links", {}).get(f"{req['id']}/{version['number']}")
+    if link and link["source_sha256"] == sha256(version["source"].encode()).hexdigest():
+        # Suggest only overlapping source lines. Saved decisions and design approval stay explicit.
+        repos = access.project_repositories(project)
+        for row in reviewed["items"]:
+            if row["decision"] != "pending":
+                continue
+            candidates = [t["repo"] for t in link["tasks"] + link["scenarios"] if t.get("repo") in repos
+                          and not t.get("attachment") and t["start_line"] <= row["end_line"] and t["end_line"] >= row["start_line"]]
+            row["proposed_repos"] = list(dict.fromkeys(row["proposed_repos"] + candidates))
     plan = (sheet or {}).get("plan")
     latest = req["revisions"][-1]["number"] == version["number"]
-    editable = actor.role in {"editor", "owner"} and latest and not delivery_started and not (plan and plan["status"] == "approved")
+    editable = (actor.role in {"editor", "owner"} and latest and not delivery_started
+                and (not link or version["status"] == "confirmed")
+                and not (plan and plan["status"] == "approved"))
     result = {**reviewed, "requirement": req["id"], "version": version["number"],
               "repo_options": list(access.project_repositories(project)), "editable": editable,
               "can_approve": editable and actor.role == "owner" and req.get("active") == version["number"]
@@ -111,6 +123,8 @@ def change(db, state, actor, action, payload):
     req, version, project = _context(state, actor, payload)
     if req["revisions"][-1]["number"] != version["number"]:
         raise PlatformError("请在最新需求版本核对或审查设计", 409)
+    if f"{req['id']}/{version['number']}" in state.get("document_links", {}) and version.get("status") != "confirmed":
+        raise PlatformError("请先确认文档转入的需求，再核对条款和设计", 409)
     if _delivery_started(state, req, version):
         raise PlatformError("本版本已启动交付，请在新需求版本调整设计", 409)
     sheet = _sheet(state, req["id"], version["number"])
@@ -165,6 +179,8 @@ def for_delivery(state, req, payload):
     plan = (sheet or {}).get("plan")
     requested = payload.get("design_sha256")
     if sheet is None and requested is None:
+        if f"{req['id']}/{req['active']}" in state.get("document_links", {}):
+            raise PlatformError("请先核对文档中的建议仓库并审批需求设计，再启动交付", 409)
         return None
     if not plan or plan["status"] != "approved" or (requested is not None and requested != plan["sha256"]):
         raise PlatformError("请先审批当前需求版本的设计，再启动交付", 409)

@@ -7,7 +7,7 @@ from html import escape
 from subprocess import SubprocessError
 from urllib.parse import quote
 
-from . import access, maintenance, tracked_knowledge
+from . import access, document_review, maintenance, tracked_knowledge
 from .domain import CASE_V2, REPOS, PlatformError, entity, seed
 from .git_workspace import SLUG
 
@@ -242,7 +242,8 @@ def _query_snapshot(platform, actor, state, params):
         access.require(state, actor, project_id, repos=access.project_repositories(project), environment="test")
     if verified := tracked_knowledge.VERIFIED.get(scope["environment"]):
         access.require(state, actor, project_id, repos=access.project_repositories(project), environment=verified[0])
-    requirements = {req["id"]: req for req in state["requirements"].values() if req["project"] == project["id"]}
+    requirements = {req["id"]: req for req in state["requirements"].values()
+                    if req["project"] == project_id and document_review.visible_requirement(state, actor, req)}
     if scope["requirement"]:
         req = entity(requirements, scope["requirement"], "需求")
         requirements = {req["id"]: req}

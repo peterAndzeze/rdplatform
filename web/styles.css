@@ -245,3 +245,19 @@ p + p{margin-top:6px}
   .recovery-card .recovery-origin{grid-template-columns:repeat(2,minmax(0,1fr))}
   .recovery-card .btn,.recovery-settings .btn{min-height:38px}
 }
+
+.doc-origin { border:1px solid #cfdef3; border-radius:14px; background:linear-gradient(100deg,#f5f9ff,#fff);
+  padding:16px 20px; font-size:13px; line-height:1.6; color:#425571; overflow-wrap:anywhere }
+.do-head,.do-head>div,.doc-origin li>div,.doc-origin footer { display:flex; align-items:center; gap:8px 14px; flex-wrap:wrap }
+.do-head,.doc-origin li>div { justify-content:space-between }
+.do-head b,.doc-origin strong { color:#193451; font-size:14px }
+.doc-origin details { margin-top:10px; border-top:1px solid #dee7f4; padding-top:10px }
+.doc-origin summary { cursor:pointer; color:#2151ad; font-weight:600 }
+.doc-origin p { margin:6px 0 }
+.doc-origin ul { padding:0; margin:10px 0 0; display:grid; gap:10px; list-style:none;
+  grid-template-columns:repeat(auto-fit,minmax(min(222px,100%),1fr)) }
+.doc-origin li { margin:0; background:white; border:1px solid #e0e8f4; border-radius:10px; padding:12px 14px }
+.doc-origin li>div>span,.doc-origin footer { color:#647792; font-size:12px }
+.doc-origin li a { color:#2252bb; font-weight:600; text-decoration:underline; text-underline-offset:3px }
+.doc-origin li p { white-space:pre-line; max-height:10em; overflow:auto }
+@media(max-width:600px) { .doc-origin {padding:14px} .do-head>div {flex-direction:column;align-items:flex-start;gap:2px} }

@@ -21,7 +21,7 @@ from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
-from . import alert_delivery, subscription_monitor, documents, manual_completion
+from . import alert_delivery, subscription_monitor, documents, manual_completion, document_review
 from . import delivery_metrics, iteration, release_evidence, service_catalog, service_rollout, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
@@ -108,6 +108,8 @@ def authorize_action(state, actor, action, payload):
     if action in RUN_ACTIONS:
         run = entity(state["runs"], payload.get("run"), "交付")
         project = access.project_for_run(state, run)
+        if not document_review.visible_requirement(state, actor, state["requirements"][run["requirement"]]):
+            raise PlatformError("未授权查看关联文档的交付", 403)
         repos = access.repositories(run)
         environment, permission = ENVIRONMENT_OPERATIONS.get(action, (None, "read"))
         if action == "replay_release_skill":
@@ -135,6 +137,8 @@ def authorize_action(state, actor, action, payload):
     elif action in {"start_delivery", "revise", "confirm", "demo_revision"}:
         req = entity(state["requirements"], "REQ-042" if action == "demo_revision" else payload.get("requirement"), "需求")
         project = entity(state["projects"], req["project"], "项目")
+        if not document_review.visible_requirement(state, actor, req):
+            raise PlatformError("未授权查看关联文档的需求", 403)
         repos = access.project_repositories(project) if action in {"start_delivery", "confirm"} else ()
         access.require(state, actor, project["id"], repos=repos)
         if action == "start_delivery" and req["sample"]:
@@ -191,6 +195,7 @@ class Platform:
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.store = Store(base / "platform.sqlite3")
         documents.initialize(self.store)
+        document_review.initialize(self.store)
         maintenance.initialize(self.store)
         self.git = GitWorkspace(base)
         self.delivery = Delivery(self.git)
@@ -244,13 +249,16 @@ class Platform:
                     if (view := access.project_view(state, actor, row)) is not None}
         for project in projects:
             conversation_events.reconcile_project(state, project, self.conversation_sources, stamp=False)
-        requirements = {key: row for key, row in state["requirements"].items() if row["project"] in projects}
+        linked = {row["requirement"] for row in state.get("document_links", {}).values()}
+        requirements = {key: row for key, row in state["requirements"].items()
+                        if row["project"] in projects and (key not in linked or document_review.accessible(state, actor, row))}
         owner = actor.role == "owner"
         workspace = {"workspace": actor.workspace, "actor": {"id": actor.identity, "name": actor.name, "role": actor.role,
                      "model_approval_eligible": maintenance.independently_configured(db, actor.workspace, actor.identity)},
                      "maintenance": membership, "access": access.public(state, actor), "projects": projects,
                      "requirements": requirements, "runs": {}, "auto_promote": state["auto_promote"] if owner else False}
         workspace.update(documents.workspace_view(db, state, actor))
+        workspace["document_links"] = document_review.attachments(db, state, actor)
         if owner and "recovery" in state:
             workspace["recovery"] = state["recovery"]
         paused_clients = dispatch_maintenance.paused_clients(db) if self.dispatch.clients else ()
@@ -329,7 +337,7 @@ class Platform:
         visible_workflows = []
         for key, stored in state["runs"].items():
             projected = access.visible_run(state, actor, stored)
-            if projected is None:
+            if projected is None or stored["requirement"] not in requirements:
                 continue
             run = {key: value for key, value in projected.items()
                    if key not in {manual_completion.RECORDS, quality_gates.RECEIPTS, "quality_policy", "release_policy", "release_history", "iteration_plan"}}
@@ -505,11 +513,13 @@ class Platform:
             return result
 
     def apply(self, actor, action, payload):
-        if not isinstance(action, str) or action not in EDITOR | OWNER | maintenance.ACTIONS | access.ACTIONS | documents.ACTIONS:
+        if not isinstance(action, str) or action not in EDITOR | OWNER | maintenance.ACTIONS | access.ACTIONS | documents.ACTIONS | document_review.ACTIONS:
             raise PlatformError("未知操作", 400)
         if not isinstance(payload, dict):
             raise PlatformError("操作参数须为对象", 400)
         segment(actor.workspace)
+        if action in document_review.ACTIONS:
+            return document_review.apply(self, actor, action, payload)
         if action in documents.ACTIONS:
             return documents.apply(self.store, actor, action, payload)
         if action == "sync_git_repository":
@@ -655,10 +665,16 @@ class Platform:
                     result = delivery_knowledge.apply(state, run, actor, action, payload, self.tracked)
                     if action in {delivery_knowledge.PROPOSE, delivery_knowledge.APPROVE}:
                         improvement_events.note_knowledge(state, run, result)
+                elif action == "confirm":
+                    document_review.guard_confirmation(db, state, actor, payload)
+                    result = self.confirm(state, payload)
                 elif action == "start_delivery":
                     req = entity(state["requirements"], payload.get("requirement"), "需求")
                     result = (self.delivery.start_delivery(state, payload) if req["sample"]
                               else self._start_tracked_delivery(state, req, payload))
+                    link = state.get("document_links", {}).get(f"{req['id']}/{result['version']}")
+                    if link:
+                        result["document_origin"] = {k: link[k] for k in ("document", "version", "digest")}
                 elif action in requirement_design.CHANGE_ACTIONS:
                     result = requirement_design.change(db, state, actor, action, payload)
                 elif action in {"prepare_handoff", "accept_handoff"}:

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {draftDocument, editBlocks, renderBlocks, documentMarkdown, feishuLink} from "../web/documents.js";
+import {draftDocument, editBlocks, renderBlocks, documentMarkdown} from "../web/documents.js";
 
 const esc = text => String(text).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
 const req = {id:"REQ-042", project:"P1", title:"门店订单部分取消", revisions:[
@@ -83,13 +83,18 @@ test("正文作为纯文本，查看模式禁用勾选和编辑", () => {
   assert.doesNotMatch(html,/<img/);
   assert.match(html,/&lt;img/);
   assert.match(html,/checked disabled/);
-  assert.match(html,/readonly/);
-  assert.doesNotMatch(renderBlocks(blocks,true,esc),/readonly|disabled/);
+  assert.match(html,/contenteditable="false"|aria-readonly="true"/);
+  assert.doesNotMatch(renderBlocks(blocks,true,esc),/readonly="true"|disabled/);
 });
 
-test("仅呈现已返回的 HTTPS 飞书回链，隔离新窗口", () => {
-  const link = url => feishuLink({url,version:2}, esc);
-  assert.match(link("https://docs.feishu.cn/docx/a"),/noopener noreferrer.*飞书副本 v2/);
-  for (const url of ["javascript:alert(1)", "https://feishu.cn.evil.invalid/docx/a", "https://evilfeishu.cn/docx/a", "http://docs.feishu.cn/docx/a", "data:text/html,test"])
-    assert.equal(link(url),"");
+test("段落切分与合并保留格式，图注不能被转换成普通段落", () => {
+  const row = {type:"paragraph", text:"最后一件", marks:[{start:1,end:4,kind:"bold"}]};
+  const split = editBlocks([row],0,"split",2);
+  assert.deepEqual(split.blocks[1].marks,[{start:0,end:2,kind:"bold"}]);
+  const joined = editBlocks(split.blocks,1,"merge",0);
+  assert.equal(joined.blocks[0].text,row.text);
+  assert.equal(joined.blocks[0].marks.at(-1).end,4);
+  const image = {type:"drawing",text:"",drawing:{nodes:[],edges:[]}};
+  assert.deepEqual(editBlocks([image],0,"heading1",0).blocks,[image]);
+  assert.deepEqual(editBlocks([image,row],1,"merge",0).blocks,[image,row]);
 });

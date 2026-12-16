@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from rdplatform import feishu, maintenance
+from rdplatform import documents, feishu, maintenance
 from rdplatform.domain import Actor, PlatformError
 from rdplatform.platform import Platform
 
@@ -42,7 +42,18 @@ class DocumentTests(unittest.TestCase):
 
     def export_args(self, doc):
         return dict(document=doc["id"], version=doc["version"], confirmed=True,
-                    destination=self.platform.view(self.owner)["feishu_projects"]["P-01"])
+                    destination=feishu.targets(self.owner.workspace)["P-01"].destination)
+
+    def legacy_export(self, actor=None, **kw):
+        # Keep offline coverage of the retired connector, outside platform actions.
+        return documents._export(self.platform.store, actor or self.owner, kw)
+
+    def test_external_document_action_retired_even_for_configured_owner(self):
+        doc = self.create()
+        with self.assertRaises(PlatformError):
+            self.op("export_feishu_document", **self.export_args(doc))
+        self.assertNotIn("feishu_projects", self.platform.view(self.owner))
+        self.http.assert_not_called()
 
     def grant(self, actor, repos=("stock-service", "store-order", "promotion-service")):
         self.op("set_access_grant", project="P-01", kind="member", subject=actor.identity, repos=list(repos),
@@ -112,18 +123,18 @@ class DocumentTests(unittest.TestCase):
         doc = self.create()
         self.grant(self.editor)
         args = self.export_args(doc)
-        self.assertFalse(self.platform.view(self.editor)["feishu_projects"])
+        self.assertNotIn("feishu_projects", self.platform.view(self.editor))
         with self.assertRaises(PlatformError):
-            self.op("export_feishu_document", self.editor, **args)
+            self.legacy_export(self.editor, **args)
         for bad in ({"confirmed": 1}, {"version": True}, {"version": 2}, {"destination": "自选目录"}):
             with self.assertRaises(PlatformError):
-                self.op("export_feishu_document", **{**args, **bad})
+                self.legacy_export(**{**args, **bad})
         os.environ["AI_RD_FEISHU_DOCUMENTS_JSON"] = json.dumps([{**self.config, "folder_token": "another"}])
         with self.assertRaisesRegex(PlatformError, "变化"):
-            self.op("export_feishu_document", **args)
+            self.legacy_export(**args)
         os.environ["AI_RD_FEISHU_DOCUMENTS_JSON"] = "[]"
         with self.assertRaisesRegex(PlatformError, "未配置"):
-            self.op("export_feishu_document", **args)
+            self.legacy_export(**args)
         self.http.assert_not_called()
 
     def test_https_protocol_only_saved_title_body_and_once_per_version(self):
@@ -135,9 +146,9 @@ class DocumentTests(unittest.TestCase):
             {"code": 0, "tenant_access_token": "fixture"},
             {"code": 0, "data": {"document": {"document_id": "FakeDoc", "revision_id": 1}}},
             {"code": 0, "data": {"children": [{}] * 10, "document_revision_id": 2}})]
-        copied = self.op("export_feishu_document", **args, title="替换", blocks=[])
+        copied = self.legacy_export(**args, title="替换", blocks=[])
         self.assertEqual(copied["feishu"], {"url": "https://www.feishu.cn/docx/FakeDoc", "version": 1})
-        self.assertEqual(self.op("export_feishu_document", **args), copied)
+        self.assertEqual(self.legacy_export(**args), copied)
         self.assertEqual(self.http.call_count, 3)
         self.assertTrue(all(c.args == ("open.feishu.cn",) for c in self.http.call_args_list))
         auth, create, append = [c.args for c in self.http.return_value.request.call_args_list]
@@ -150,7 +161,7 @@ class DocumentTests(unittest.TestCase):
         self.assertIn("/FakeDoc/blocks/FakeDoc/children?", append[1])
         self.create(document=doc["id"], expected_version=1, title="新版本")
         with self.assertRaisesRegex(PlatformError, "变化"):
-            self.op("export_feishu_document", **args)
+            self.legacy_export(**args)
 
     def test_partial_write_resumes_same_revision_and_nonce_without_duplicate_create(self):
         args = self.export_args(self.create(blocks=self.base["blocks"] * 41))
@@ -166,9 +177,9 @@ class DocumentTests(unittest.TestCase):
             return {"data": {"children": [{}] * len(body["children"]), "document_revision_id": len(calls)}}
         with patch("rdplatform.feishu._post", side_effect=post):
             with self.assertRaises(PlatformError):
-                self.op("export_feishu_document", **args)
-            self.assertIsNone(self.platform.view(self.owner)["documents"][0]["feishu"])
-            self.assertTrue(self.op("export_feishu_document", **args)["feishu"])
+                self.legacy_export(**args)
+            self.assertNotIn("feishu", self.platform.view(self.owner)["documents"][0])
+            self.assertTrue(self.legacy_export(**args)["feishu"])
         self.assertEqual(len(calls), 4)
         self.assertEqual(calls[2], calls[3])
         self.assertEqual(parse_qs(urlsplit(calls[2]).query)["document_revision_id"], ["2"])
@@ -178,9 +189,9 @@ class DocumentTests(unittest.TestCase):
         with patch("rdplatform.feishu.authenticate", return_value="fixture"), patch(
                 "rdplatform.feishu.create", side_effect=PlatformError("内部消息", 502)) as create:
             with self.assertRaisesRegex(PlatformError, "结果未知"):
-                self.op("export_feishu_document", **args)
+                self.legacy_export(**args)
             with self.assertRaisesRegex(PlatformError, "待核对"):
-                self.op("export_feishu_document", **args)
+                self.legacy_export(**args)
             create.assert_called_once()
 
     def test_revoked_during_create_stops_before_body(self):
@@ -193,6 +204,6 @@ class DocumentTests(unittest.TestCase):
         with patch("rdplatform.feishu.authenticate", return_value="fixture"), patch(
                 "rdplatform.feishu.create", side_effect=transfer), patch("rdplatform.feishu.append") as append:
             with self.assertRaises(PlatformError):
-                self.op("export_feishu_document", session, **args)
+                self.legacy_export(session, **args)
             append.assert_not_called()
-        self.assertIsNone(self.platform.view(self.admin)["documents"][0]["feishu"])
+        self.assertNotIn("feishu", self.platform.view(self.admin)["documents"][0])

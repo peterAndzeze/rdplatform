@@ -5,7 +5,7 @@ import json
 import unicodedata
 from hashlib import sha256
 
-from . import access
+from . import access, document_review
 from .domain import PlatformError, revision, text
 
 
@@ -90,22 +90,25 @@ def _matches(requirements, title, source):
     return sorted(matches, key=lambda match: (match["kind"], match["requirement"]))
 
 
-def _proof(workspace, actor, project, title, source, filename, requirements):
+def _proof(state, actor, project, title, source, filename, requirements):
     inputs = [(item["id"], item["title"], item.get("active"),
                [(row["number"], row["status"], row.get("filename", ""), row["source"]) for row in item["revisions"]])
               for item in requirements]
-    frozen = ("requirement-intake/v1", workspace, actor.identity, project, title, source, filename, inputs)
+    generation = access.grant_generation(state, project, "member", actor.identity)
+    frozen = ("requirement-intake/v2", state["workspace"], actor.identity, actor.role, generation,
+              project, title, source, filename, inputs)
     return sha256(json.dumps(frozen, separators=(",", ":")).encode()).hexdigest()
 
 
 def preview(state, actor, project, title, source, filename):
     """Expose the reviewable source and only same-project candidates."""
     title = _intake_inputs(state, actor, project, title, source, filename)
-    requirements = sorted((item for item in state["requirements"].values() if item["project"] == project),
+    requirements = sorted((item for item in state["requirements"].values()
+                           if item["project"] == project and document_review.visible_requirement(state, actor, item)),
                           key=lambda item: item["id"])
     return {"project": project, "title": title, "source": source, "filename": filename,
             "sections": _sections(source, filename),
-            "proof": _proof(state["workspace"], actor, project, title, source, filename, requirements),
+            "proof": _proof(state, actor, project, title, source, filename, requirements),
             "matches": _matches(requirements, title, source)}
 
 
