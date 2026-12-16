@@ -3,18 +3,19 @@ import json
 import re
 from uuid import uuid4
 
-from . import access, document_blocks, document_collaboration as collaboration, maintenance
+from . import access, document_blocks, document_collaboration as collaboration, document_images, maintenance
 from .domain import PlatformError, now, seed
 
 GET = "get_document"
 SAVE = "save_document"
-ACTIONS = {GET, SAVE} | collaboration.ACTIONS
+ACTIONS = {GET, SAVE, document_images.GET, document_images.UPLOAD} | collaboration.ACTIONS
 
 
 def initialize(store):
     # Bodies stay out of the workflow state blob and workspace polling responses.
     with store.transaction() as db:
         collaboration.initialize(db)
+        document_images.initialize(db)
         db.execute("""CREATE TABLE IF NOT EXISTS project_documents (
             workspace TEXT, id TEXT, project TEXT NOT NULL, source TEXT NOT NULL, latest INTEGER NOT NULL,
             PRIMARY KEY(workspace,id))""")
@@ -138,6 +139,7 @@ def _save(db, state, actor, payload):
             return previous
         db.execute("UPDATE project_documents SET latest=latest+1 WHERE workspace=? AND id=?",
                    (actor.workspace, identifier))
+    document_images.attach(db, actor, project, blocks)
     db.execute("INSERT INTO document_versions VALUES(?,?,?,?,?,?,?,?)",
                (actor.workspace, identifier, current + 1, title, json.dumps(blocks, ensure_ascii=False),
                 actor.identity, actor.name, now()))
@@ -218,8 +220,14 @@ def _export(store, actor, payload):
 def apply(store, actor, action, payload):
     if action not in ACTIONS:
         raise PlatformError("未知文档操作", 400)
-    with store.transaction(write=action != GET) as db:
+    with store.transaction(write=action not in {GET, document_images.GET}) as db:
         state = store.load(db, actor.workspace) or seed(actor.workspace)
+        if action in {document_images.GET, document_images.UPLOAD}:
+            reading = action == document_images.GET
+            check = maintenance.refresh_actor if reading else maintenance.check_actor
+            current = check(db, actor, registered=True)
+            _require(state, current, payload.get("project"))
+            return (document_images.get if reading else document_images.upload)(db, current, payload)
         if action == GET:
             return _read(db, state, maintenance.refresh_actor(db, actor), payload.get("document"), payload.get("version"))
         if action == collaboration.SYNC:

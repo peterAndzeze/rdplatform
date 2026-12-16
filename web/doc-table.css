@@ -1,0 +1,44 @@
+.doc-table {
+  --dt-line:#dce3ed;
+  min-width:0;width:100%;padding:5px 0;
+  font-size:15px;line-height:1.6;
+}
+.dt-scroll {
+  overflow:auto;border:1px solid var(--dt-line);border-radius:7px;
+  overscroll-behavior-x:contain;scrollbar-width:thin;
+}
+.dt-scroll table {
+  border-spacing:0;table-layout:fixed;width:100%;
+  color:var(--ink,#17263b);text-align:left;
+}
+.dt-scroll :is(td,th) {vertical-align:top;padding:0;border:0;position:relative}
+.dt-scroll th {background:#f6f8fc;color:#273751;font-weight:600}
+.dt-scroll td {border-top:1px solid var(--dt-line)}
+.dt-scroll :is(td,th)+:is(td,th) {border-left:1px solid var(--dt-line)}
+.dt-scroll .dt-cell {
+  width:100%;min-width:0;display:block;resize:none;color:inherit;
+  font:inherit;background:transparent;padding:9px 12px;
+  border:0;border-radius:0;field-sizing:content;min-height:43px;
+  box-sizing:border-box;overflow-wrap:anywhere;scroll-margin-block:110px 44px;
+}
+.dt-scroll th .dt-cell::placeholder {font-weight:400;color:#8895aa}
+.dt-scroll :is(td,th):hover {background:#f3f7ff}
+.dt-scroll :is(td,th):focus-within {
+  box-shadow:inset 0 0 0 2px #3976f7;background:#f4f8ff;border-radius:2px;
+}
+.dt-scroll .dt-cell:focus-visible {outline:none}
+.dt-scroll .dt-cell:read-only {cursor:text}
+.dt-tools {display:flex;align-items:center;gap:2px;flex-wrap:wrap;padding-top:5px}
+.dt-tools button,.dt-size {font-size:12px;line-height:20px;color:var(--muted,#53647e)}
+.dt-size {margin-right:auto;padding:1px 5px 1px 0;font-variant-numeric:tabular-nums}
+.dt-tools button {padding:3px 8px;border-radius:6px;border:0;background:transparent}
+.dt-tools button:hover:not(:disabled) {background:#eef4ff;color:var(--blue,#2351cd)}
+.dt-tools [data-table-action^="remove"]:hover:not(:disabled) {background:#fff0ed;color:#b23622}
+.dt-tools button:disabled {opacity:.5}
+@media (max-width:580px) {
+  .dt-scroll .dt-cell {font-size:16px;padding-inline:9px;min-height:44px}
+  .dt-tools button {min-height:34px;padding-inline:7px;font-size:13px}
+}
+@supports not (field-sizing:content) {
+  .dt-scroll textarea.dt-cell {resize:vertical}
+}

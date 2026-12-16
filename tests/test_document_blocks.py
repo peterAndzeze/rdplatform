@@ -43,6 +43,17 @@ class DocumentBlockTests(unittest.TestCase):
             self.save(blocks)
         self.assertEqual(raised.exception.status, 400)
 
+    def test_tables_count_toward_document_budget_and_keep_original_cell_on_comment(self):
+        table = {"type": "table", "text": "", "rows": [["验收项", "预期"], ["AC-03", "过期券"]]}
+        version = self.save([table])
+        self.platform.apply(self.actor, "add_document_comment", dict(document=version["id"], version=1,
+                            block_id=version["block_ids"][0], text="需确认规则"))
+        table["rows"][1][1] = "过期券只关闭绑定"
+        changed = self.save([table], version)
+        self.assertEqual(changed["comments"][0]["anchor"], "changed")
+        self.assertTrue(changed["comments"][0]["quote"].endswith("AC-03\t过期券"))
+        self.reject([table, *[{"type": "paragraph", "text": "字"*2000} for _ in range(20)]])
+
     def test_pure_drawing_immutable_revisions_and_native_description(self):
         first = self.save([diagram()])
         changed = diagram()

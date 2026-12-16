@@ -243,6 +243,18 @@ class DocumentReviewTests(unittest.TestCase):
         self.assertIn("n2 → n3（是）", source)
         self.assertEqual(world["document_links"][draft["requirement"]+"/1"]["document"], doc["id"])
 
+    def test_table_body_and_review_capture_exact_cell_text_without_exposing_the_other_project(self):
+        table = {"type": "table", "text": "", "rows": [["场景", "预期结果"], ["AC-03", "只关闭绑定"]]}
+        doc = self.draft(source=None, blocks=[table])
+        target = self.transfer(self.approve(self.analyze(doc)))["review"]["target"]
+        view = self.platform.view(self.owner)
+        source = view["requirements"][target["requirement"]]["revisions"][0]["source"]
+        self.assertEqual(source, "场景\t预期结果\nAC-03\t只关闭绑定")
+        self.grant(self.reviewer, REPOS[:1])
+        self.assertNotIn(target["requirement"], self.platform.view(self.reviewer)["requirements"])
+        with self.assertRaises(PlatformError):
+            self.act("get_document", self.reviewer, document=doc["id"])
+
     def test_existing_pending_sample_v2_is_linked_once_not_rewritten(self):
         self.act("demo_revision")
         doc = self.draft(**{"source": {"requirement": "REQ-042", "version": 2}})

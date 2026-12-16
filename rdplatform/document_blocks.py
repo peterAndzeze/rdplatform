@@ -1,6 +1,7 @@
 """Closed native block schema shared by versioning, review and analysis."""
 import re
 
+from . import document_table, document_images
 from .domain import PlatformError
 
 
@@ -63,11 +64,22 @@ def _drawing(graph):
 def validate(blocks):
     if not isinstance(blocks, list) or not 1 <= len(blocks) <= 200:
         raise PlatformError("文档应包含 1 至 200 个内容块", 400)
-    drawings = 0
+    drawings = images = tables = cells = 0
     for block in blocks:
         kind = block.get("type") if isinstance(block, dict) else None
         if not isinstance(kind, str):
             raise PlatformError("请核对内容块类型", 400)
+        if kind == "table":
+            document_table.validate(block)
+            tables += 1
+            cells += sum(len(cell) for row in block["rows"] for cell in row)
+            continue
+        if kind == "image":
+            document_images.validate(block)
+            images += 1
+            if images > 20:
+                raise PlatformError("每篇文档最多插入 20 张图片", 400)
+            continue
         if kind == "drawing":
             drawings += 1
             if drawings > 20:
@@ -84,12 +96,17 @@ def validate(blocks):
             raise PlatformError("请核对内容块类型和正文，每块最多 2,000 字", 400)
         if "marks" in block:
             _marks(block["text"], block["marks"])
-    if (not drawings and not any(b["text"].strip() for b in blocks)) or sum(len(b["text"]) for b in blocks) > 40000:
-        raise PlatformError("请输入正文或插入绘图，全文最多 40,000 字", 400)
+    if (not (drawings or images or tables) and not any(b["text"].strip() for b in blocks)) or (
+            cells + sum(len(b["text"]) for b in blocks) > 40_000):
+        raise PlatformError("请输入正文或插入内容，全文含表格最多 40,000 字", 400)
 
 
 def description(block):
     """Emit every node once, including disconnected ones. Use IDs to disambiguate repeated labels."""
+    if block["type"] == "table":
+        return document_table.description(block)
+    if block["type"] == "image":
+        return document_images.description(block)
     if block["type"] != "drawing":
         return block["text"]
     graph = block["drawing"]

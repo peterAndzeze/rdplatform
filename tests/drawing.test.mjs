@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {drawingTemplate, drawingSVG, deleteSelection, validateDrawing} from "../web/drawing.js";
+import {drawingTemplate, drawingSVG, deleteSelection, validateDrawing, nextPlacement} from "../web/drawing.js";
 
 test("流程图、思维导图和门店模板均可保存、重开并导出独立 SVG", () => {
   for (const type of ["flow","mind","store"]) {
@@ -83,4 +83,26 @@ test("删除节点清理相关连线，单删连线保留节点，原图不变",
   assert.deepEqual(unlinked.nodes,original.nodes);
   assert.deepEqual(unlinked.edges,original.edges.slice(1));
   assert.equal(JSON.stringify(original),saved);
+});
+
+test("按指定方向扩展并优先避免遮挡现有节点",()=>{
+  const origin={x:500,y:300};
+  const nodes=[origin];
+  for (const [side,dx,dy] of [["right",214,0],["left",-214,0],["top",0,-136],["bottom",0,136]]) {
+    const point=nextPlacement(nodes,origin,side);
+    assert.deepEqual(point,{x:origin.x+dx,y:origin.y+dy});
+    nodes.push(point);
+  }
+  const alternative=nextPlacement(nodes,origin,"right");
+  assert.ok(nodes.every(({x,y})=>Math.abs(x-alternative.x)>=160 || Math.abs(y-alternative.y)>=90));
+});
+
+test("画布边缘和密集布局仍产生可保存的整数位置",()=>{
+  const model=drawingTemplate("store");
+  for (let i=0;i<32;i++) {
+    const parent=model.nodes.at(-1);
+    model.nodes.push({...parent,id:"n"+(i+9),...nextPlacement(model.nodes,parent,"left")});
+  }
+  assert.deepEqual(validateDrawing(model),model);
+  assert.equal(new Set(model.nodes.map(({x,y})=>x+","+y)).size,40);
 });

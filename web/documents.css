@@ -173,41 +173,165 @@
   .dc-compose{font-size:16px}
 }
 
-/* Keep the page in the foreground and expose editing handles only on demand. */
-.docs-library{background:#f8faff;border-radius:12px 0 0 12px}
-.docs-library .docs-list{max-height:44dvh}
-.docs .doc-outline{border-top:1px solid #e3e9f3;padding-top:16px;overflow:auto;max-height:29dvh}
-.doc-outline b{display:block;color:#7486a0;letter-spacing:.08em;font-size:12px;margin:0 8px 6px}
-.doc-outline button{width:100%;display:block;text-align:left;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
-.doc-outline .heading2{padding-left:19px}
-.doc-outline .heading3{padding-left:29px}
-.doc-outline .drawing{color:#207968}
-.docs.doc-focus .docs-library{display:none}
-.docs.doc-focus .docs-work{border-left:0}
-.docs.doc-focus{grid-template-columns:minmax(0,1fr)}
-.docs.doc-focus:has(.dc-rail:not([hidden])){grid-template-columns:minmax(0,1fr) clamp(306px,23vw,360px)}
-.docs-toolbar .doc-insert{font-weight:620;color:#245cd1;white-space:nowrap}
-.doc-grip{opacity:0;position:absolute;left:-32px;top:4px;cursor:grab;background:transparent;padding:3px;color:#8093ae;font-size:17px;border:0;line-height:23px}
-.doc-grip:active{cursor:grabbing}
-.docs-block:hover .doc-grip,.docs-block:focus-within .doc-grip{opacity:1}
-.docs .doc-drop{box-shadow:inset 0 -2px #6895ed;background:#f4f8ff}
-.docs-block[data-kind=drawing]{display:block;margin:16px 0}
 .doc-graph{position:relative;width:100%;display:block;background:#fff;border-radius:12px;border:1px solid #e0e6ef;padding:0;overflow:hidden;cursor:zoom-in}
 .doc-graph svg{width:100%;height:auto;display:block}
 .doc-graph span{position:absolute;top:9px;right:10px;color:#2157cc;background:#f1f5ff;padding:5px 9px;border-radius:6px;font-weight:600;font-size:12px}
 .doc-graph:hover{border-color:#8eacee;box-shadow:0 3px 15px #3153a211}
 .docs-block[data-kind=drawing] .docs-text{text-align:center;font-size:13px;color:#50647f;margin-top:6px}
 .docs .docs-text[contenteditable]:focus-visible{outline:0}
-.docs .docs-tools [data-doc=undo],.docs .docs-tools [data-doc=redo]{font-size:18px}
-.docs .docs-toolbar{flex-wrap:nowrap}
-.docs .docs-toolbar>.docs-tools{display:flex;flex-shrink:0;flex-wrap:nowrap}
-.docs .docs-toolbar{overflow-x:auto;scrollbar-width:thin}
-.docs .docs-toolbar [data-doc=save]{position:sticky;right:0;flex-shrink:0;box-shadow:-6px 0 10px #fff}
-@media(max-width:1030px){
-  .docs .doc-outline{display:none}
-  .docs-library .docs-list{max-height:110px}
+/* Let the document occupy the workspace, keeping project navigation available. */
+::highlight(doc-selection){background:#cfe0ff;color:inherit}
+.shell:has(#documents){background:#fff}
+.shell:has(#documents) .content{margin:0;padding:0;max-width:none}
+.shell:has(#documents) .top{display:none}
+.shell:has(#documents) .doc-sign-out{font-size:12px;padding:6px 0}
+@media(min-width:761px){
+  .shell:has(#documents){grid-template-columns:68px minmax(0,1fr)}
+  .shell:has(#documents) .sidebar{padding:12px 10px 8px;align-items:center}
+  .shell:has(#documents) .sidebar .scope,.shell:has(#documents) .identity>div,.shell:has(#documents) .nav-group{display:none}
+  .shell:has(#documents) .brand{font-size:0;gap:0;padding:2px 0 16px}
+  .shell:has(#documents) .nav a{width:42px;justify-content:center;font-size:0;gap:0;box-shadow:none}
+  .shell:has(#documents) .nav a.active{background:#e6efff;color:#1565ef}
+  .shell:has(#documents) .identity{margin-top:auto;display:flex}
+}
+.shell:has(.doc-focus){grid-template-columns:minmax(0,1fr)}
+.shell:has(.doc-focus) .sidebar{display:none}
+#documents{--accent:#336df3;--quiet-bg:#f5f7fb;--soft-ink:#69798f}
+#documents .docs{grid-template-columns:238px minmax(0,1fr);border:0;border-radius:0;box-shadow:none;min-height:100dvh}
+#documents .docs:has(.dc-rail:not([hidden])){grid-template-columns:238px minmax(0,1fr) clamp(306px,24vw,368px)}
+#documents .docs.doc-focus,#documents .docs.is-toggled{grid-template-columns:minmax(0,1fr)}
+#documents .docs:is(.doc-focus,.is-toggled):has(.dc-rail:not([hidden])){grid-template-columns:minmax(0,1fr) clamp(306px,24vw,368px)}
+#documents .docs:is(.doc-focus,.is-toggled) .docs-library{display:none}
+#documents .docs-work{border:0}
+#documents .docs-library{
+  display:flex;flex-direction:column;gap:10px;background:#f7f9fc;height:100dvh;
+  position:sticky;top:0;border-right:1px solid var(--doc-line);padding:17px 14px;overflow-y:auto;min-width:0;
+}
+#documents .docs-library h1{font-size:17px}
+.docs-shortcuts{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.docs-shortcuts button,.doc-starter button{
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;background:white;
+  border:1px solid var(--doc-line);border-radius:7px;padding:7px 10px;font-size:13px;line-height:1.4;
+}
+.docs-shortcuts svg,.doc-starter svg{color:var(--accent)}
+.docs-shortcuts button:hover,.doc-starter button:hover{border-color:#acccff;background:#f5f8ff;color:#285ac8}
+#documents .docs-library :is(input,select){border:1px solid #e1e7ef;min-height:35px}
+.docs-group,.doc-outline b{color:var(--soft-ink);font-size:12px;margin:9px 6px 0;font-weight:600}
+#documents .docs-list{display:grid;max-height:45vh;min-height:42px;gap:1px;overflow:auto;scrollbar-width:thin}
+#documents .docs-item{padding:9px 7px 9px 6px;width:100%;gap:3px}
+.docs-item strong{display:flex;gap:6px;align-items:center;font-weight:550}
+.docs-item strong svg{flex:none;color:#6584bb}
+.docs-item .docs-muted{margin-left:24px;font-size:11px;line-height:1.5}
+.docs-item[aria-current=true]{background:#e6eeff;color:#1a52c1}
+#documents .doc-outline{border-top:1px solid #e3e9f3;padding-top:10px;overflow:auto;min-height:80px;scrollbar-width:thin}
+.doc-outline b{display:block;margin:0 6px 7px}
+.doc-outline button{width:100%;display:block;text-align:left;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.doc-outline .heading2{padding-left:16px}
+.doc-outline .heading3{padding-left:26px}
+.doc-outline .drawing{color:#207968}
+.docs-head{position:sticky;top:0;background:#fffe;z-index:6;backdrop-filter:blur(16px)}
+#documents .docs-top{padding:11px 18px;gap:7px}
+#documents .doc-location{flex:1 1 160px;flex-wrap:nowrap}
+.doc-location strong,.doc-owner{min-width:0;max-width:210px;font-size:13px;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.doc-owner{border:0;padding:5px;background:#f5f7fb;border-radius:5px}
+.docs-version{white-space:nowrap}
+#documents .docs-version{font-size:12px;color:var(--soft-ink)}
+.doc-actions{gap:6px}
+#documents .btn.small{font-size:13px;font-weight:550}
+#documents .btn.primary{background:#2d65eb;border-color:#2d65eb;color:white}
+#documents .btn.primary:disabled{background:#edf2fd;border-color:#edf2fd;color:#6c89bc;opacity:1}
+.doc-actions [data-doc=review]{background:#f1efff;border:0;color:#5946bd}
+.doc-actions [data-doc=review][aria-pressed=true]{background:#644ad9;color:white}
+.doc-actions [data-doc=comments][aria-pressed=true]{background:#e9f1ff;color:#3163d6}
+#documents .docs-tool{display:inline-flex;align-items:center;justify-content:center;gap:4px;padding:4px 7px;min-height:30px;font-size:13px}
+#documents .docs-tool:disabled{color:#b0baca}
+#documents .docs-tool:not(:disabled):hover{background:#edf1f7;color:#2b58b3}
+#documents .doc-outline .docs-tool{display:block;text-align:left}
+#documents .docs-toolbar{
+  position:static;border-bottom:1px solid #eaeef4;background:none;backdrop-filter:none;
+  padding:6px 16px;display:flex;align-items:center;gap:3px;overflow-x:auto;scrollbar-width:thin;
+}
+#documents .docs-toolbar>*{flex:none}
+#documents .docs-toolbar i{height:16px;width:1px;background:#dde4ed;margin-inline:5px}
+#documents .docs-toolbar [data-edit^=heading]{font-weight:650}
+#documents .docs-toolbar :is([data-edit=paragraph],[data-doc=table],[data-doc=image],[data-doc=drawing]){font-weight:520}
+.doc-options,.doc-pop{
+  z-index:30;box-shadow:0 10px 32px #162f541f,0 1px 3px #14254a10;
+  border:1px solid var(--doc-line);background:white;border-radius:10px;padding:5px;max-width:calc(100vw - 16px);
+}
+.doc-options{position:absolute;right:12px;top:49px;width:172px}
+.doc-options button,.doc-choice-group button{width:100%;border:0;display:flex;justify-content:flex-start;align-items:center;gap:10px;padding:7px 13px;background:none;border-radius:6px;font-size:13px}
+.doc-options button:hover,.doc-choice-group button:hover{color:#2357c2;background:#edf3ff}
+.doc-pop{position:fixed;width:185px;max-height:min(520px,65dvh);overflow-y:auto;overscroll-behavior:contain}
+.doc-choice-group+.doc-choice-group{padding-top:5px;margin-top:4px;border-top:1px solid var(--doc-line)}
+.doc-choice-group b{width:18px}
+.doc-choice-group :is(b,svg){color:var(--accent)}
+.doc-choice-group [data-block-op=remove]{color:#c83348}
+#documents .docs-paper{
+  padding:clamp(34px,5.5vh,72px) clamp(60px,5vw,92px) 23vh;max-width:966px;min-height:calc(100dvh - 110px);
+}
+.docs-title::placeholder{color:#b6bdc8}
+#documents .docs-title{font-size:clamp(25px,2.2vw,34px);color:#1d2432;line-height:1.43;font-weight:690}
+#documents .docs-meta{margin:8px 0 20px;border:none;padding-bottom:6px;color:#7a8699;gap:12px}
+.docs-meta label{display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+.docs-meta input{margin:0;accent-color:var(--accent)}
+#documents .docs-block{padding:3px 0}
+#documents .docs-block:focus-within::before{display:none}
+#documents .docs-block .docs-text{text-align:start;scroll-margin-top:155px}
+#documents .docs-block:is([data-kind=drawing],[data-kind=image]) .docs-text{text-align:center}
+.docs-block[data-kind=drawing],.docs-block[data-kind=image],.docs-block[data-kind=table]{display:block;margin:18px 0}
+.doc-grip,.doc-plus{
+  position:absolute;top:6px;opacity:0;display:flex;align-items:center;justify-content:center;
+  color:#8895a7;font-size:18px;background:none;min-width:22px;min-height:23px;padding:0;border:0;border-radius:4px;
+}
+.doc-grip{left:-25px;cursor:grab}
+.doc-plus{left:-47px}
+.docs-block:hover :is(.doc-grip,.doc-plus),.docs-block:focus-within :is(.doc-grip,.doc-plus){opacity:1}
+.doc-grip:hover,.doc-plus:hover{background:#eef4ff;color:var(--blue)}
+.doc-plus svg{width:17px;height:17px}
+.docs .doc-drop{box-shadow:inset 0 -2px #6895ed;background:#f4f8ff}
+.doc-starter{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}
+.doc-starter button{border-color:transparent;background:#f5f7fc;color:#3b4d68}
+.doc-starter [data-insert=drawing] svg{color:#7a53d2}
+.doc-starter [data-insert=table] svg{color:#20906d}
+#documents .docs-foot{border:none;margin-top:28px}
+.docs-foot button{border:0}
+#documents .dc-rail{max-height:100dvh;min-height:100dvh;border-radius:0}
+@media(max-width:1140px){
+  #documents .docs:has(.dc-rail:not([hidden])){grid-template-columns:minmax(0,1fr) 310px}
+  #documents .docs:has(.dc-rail:not([hidden])) .docs-library{display:none}
+  .doc-actions .dc-names{display:none}
 }
 @media(max-width:990px){
-  .docs.doc-focus:has(.dc-rail:not([hidden])){grid-template-columns:minmax(0,1fr)}
-  .docs .doc-grip{display:none}
+  #documents .docs,#documents .docs:has(.dc-rail:not([hidden])),#documents .docs.doc-focus:has(.dc-rail:not([hidden])){grid-template-columns:minmax(0,1fr)}
+  #documents .docs .docs-library{display:none}
+  #documents .docs.is-toggled .docs-library{display:flex;position:relative;max-height:45dvh;height:auto}
+  #documents .dc-rail{min-height:0;grid-row:1;max-height:75dvh}
+  #documents .docs.is-toggled .dc-rail{grid-row:2}
 }
+@media(max-width:760px){
+  .shell:has(#documents){display:block}
+  .shell:has(#documents) .sidebar{padding:4px 6px;height:auto;display:block;position:static;border:0;border-bottom:1px solid var(--edge)}
+  .shell:has(#documents) .sidebar :is(.nav-group,.scope,.identity,.brand,.doc-sign-out){display:none}
+  .shell:has(#documents) .sidebar .nav{display:flex;overflow-x:auto;gap:3px}
+  .shell:has(#documents) .sidebar .nav a{font-size:12px;white-space:nowrap;padding:5px 8px;min-height:29px;margin:0;gap:3px}
+  .shell:has(#documents) .nav-glyph{display:none}
+  #documents .docs-top{padding:6px 8px}
+  #documents .docs-toolbar{padding:4px 6px;scrollbar-width:none}
+  #documents .doc-actions{margin-left:auto;gap:3px}
+  #documents .doc-actions .btn{padding:4px 6px;font-size:12px}
+  #documents .docs-paper,#documents .docs:has(.dc-rail:not([hidden])) .docs-paper{padding:27px 19px 25vh 29px}
+  #documents .docs-toolbar .doc-insert span{display:none}
+  #documents .doc-grip{display:none}
+  #documents .doc-plus{left:-24px}
+  .docs-foot span{display:none}
+  .doc-actions .dc-online{display:none}
+  #documents .docs-text[contenteditable]{font-size:16px}
+  #documents .docs .docs-text{scroll-margin-top:170px}
+  #documents .docs-meta{margin-bottom:10px}
+  .doc-starter{gap:6px}
+}
+@media(min-width:761px) and (max-width:990px){
+  #documents .docs-grid{display:block}
+}
+#documents .docs.doc-focus .docs-library,.shell:has(.doc-focus) .sidebar{display:none}

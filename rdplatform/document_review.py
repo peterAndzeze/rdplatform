@@ -158,9 +158,9 @@ def _source(doc, *, sample=False):
     ordered = 0
     for i, block in enumerate(doc["blocks"], 1):
         kind, body = block["type"], document_blocks.description(block)
-        # The built-in exercise keeps a fixed textual fixture. Its diagrams stay
-        # in the approved snapshot, never relabel a diagram as a fixture line.
-        if sample and kind == "drawing":
+        # The built-in exercise keeps a fixed textual fixture. Its embedded blocks stay
+        # in the approved snapshot, never relabel an attachment as a fixture line.
+        if sample and kind in {"drawing", "image", "table"}:
             continue
         ordered = ordered + 1 if kind == "ordered" else 0
         if kind == "quote":

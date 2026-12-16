@@ -18,6 +18,8 @@ function same(a,b) {
   return typeof a === "object" && typeof b === "object" && a?.type === b?.type
     && a?.text === b?.text && !!a?.checked === !!b?.checked
     && JSON.stringify(a?.marks) === JSON.stringify(b?.marks)
+    && a?.image === b?.image && a?.width === b?.width
+    && JSON.stringify(a?.rows) === JSON.stringify(b?.rows)
     && JSON.stringify(a?.drawing) === JSON.stringify(b?.drawing);
 }
 
@@ -74,11 +76,15 @@ function action(name, label, cls = "btn small", enabled = true, id = "") {
 }
 
 // Keep an unsent note bound to the revision and destination visible when typing began.
+function labelFor(row) {
+  return row?.text || ({drawing:"画板",image:"图片",table:"表格"})[row?.type] || "";
+}
+
 export function noteTarget(doc, notes) {
   const thread = notes.reply && doc.comments.find(row => row.id === notes.reply);
   const block = thread ? thread.block_id : notes.block;
   const selected = block ? doc.blocks[doc.block_ids.indexOf(block)] : null;
-  const text = block ? selected?.drawing ? selected.text || "画板" : selected?.text : doc.title;
+  const text = block ? selected ? labelFor(selected) : null : doc.title;
   return {version:doc.version, block, reply:notes.reply, revision:thread?.revision,
     text:thread ? `回复 ${thread.author} · ${thread.text}` : block ? text ?? "原段已删除" : `整篇文档 · ${text}`};
 }
@@ -122,7 +128,7 @@ export function commentsPanel(doc, notes, {esc,time}) {
         ${notes.block && !doc.block_ids.includes(notes.block) ? '<option selected disabled>原段已删除，请选择评论位置</option>' : ""}
         <option value="">整篇文档</option>
         ${doc.block_ids.map((id,i) => id ? `<option value="${esc(id)}" ${notes.block === id ? "selected" : ""}>
-        第 ${i+1} 块 · ${esc(Array.from(doc.blocks[i].text || (doc.blocks[i].drawing ? "画板" : "")).slice(0,24).join("") || "空段落")}</option>` : "").join("")}</select>`}
+        第 ${i+1} 块 · ${esc(Array.from(labelFor(doc.blocks[i])).slice(0,24).join("") || "空段落")}</option>` : "").join("")}</select>`}
       ${warning}<textarea rows="2" class="dc-compose" aria-label="评论内容" maxlength="1000" placeholder="${selected ? "写下回复…" : "写下意见，或提出需要澄清的问题…"}">${esc(notes.text)}</textarea>
       <div class="docs-row between"><span class="docs-muted">Ctrl / ⌘ + Enter</span>
         ${action("post",selected ? "发送回复" : "发表评论","btn small primary",!changed && !!notes.text.trim())}</div>

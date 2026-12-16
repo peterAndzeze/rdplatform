@@ -6,7 +6,8 @@ const tools = {
 const commands = [
   ["paragraph","正文","¶"],["heading1","一级标题","H1"],["heading2","二级标题","H2"],
   ["heading3","三级标题","H3"],["bullet","无序列表","•"],["ordered","有序列表","1."],
-  ["todo","待办事项","☑"],["quote","引用","❝"],["code","代码块","‹›"],["drawing","画图","✎"],
+  ["todo","待办事项","☑"],["quote","引用","❝"],["code","代码块","‹›"],["table","表格","⊞","bg"],["image","图片","▧","tp"],
+  ["drawing","画板","✎","hb","画图"],["mind","思维导图","⌘","swdt"],["flow","流程图","⇢","lct"],
 ];
 const shortcuts = new Map(Object.entries({"#":"heading1","##":"heading2","###":"heading3","-":"bullet","*":"bullet",
   "1.":"ordered","[]":"todo","[ ]":"todo","- [ ]":"todo",">":"quote","```":"code"}));
@@ -212,7 +213,7 @@ function readField(field,row) {
   return withMarks(row,text,marks);
 }
 
-export function bindRichText(root,{getRow,onInput,onSplit,onMerge,onChangeType,onAddDrawing,onPasteBlocks,canEdit}) {
+export function bindRichText(root,{getRow,onInput,onSplit,onMerge,onChangeType,onAddDrawing,onPasteBlocks,onInsert,canEdit}) {
   const document = root.ownerDocument;
   const win = document.defaultView;
   const controller = new AbortController();
@@ -299,7 +300,8 @@ export function bindRichText(root,{getRow,onInput,onSplit,onMerge,onChangeType,o
     if (type === "code") delete row.marks;
     hide();
     commit(field,row,[start]);
-    if (type === "drawing") onAddDrawing(i);
+    if (onInsert && ["drawing","mind","flow","table","image"].includes(type)) onInsert(i,type);
+    else if (type === "drawing") onAddDrawing(i);
     else onChangeType(i,type);
   }
   function insert(field,text) {

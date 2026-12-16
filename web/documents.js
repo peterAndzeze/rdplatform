@@ -1,3 +1,7 @@
+import {bindSelection} from "./doc-selection.js";
+import {tableBlock, tableHTML, bindTables, parseTSV, tableMarkdown} from "./doc-table.js";
+import {uploadImage, imageHTML, bindImages} from "./doc-image.js";
+import {icon, smallAction, toolStrip, starter, paragraphMenu, insertChoices, showTools} from "./doc-tools.js";
 import {drawingSVG, openDrawing} from "./drawing.js";
 import {bindRichText, richField, focusRich, selectionRich, sliceRich, formattedText} from "./rich-text.js";
 import {changedTarget, commentsPanel, compareForm, editedIds, noteTarget, participants, reconcileDraft, restoredIds, reviewPanel}
@@ -9,11 +13,13 @@ const types = {
   bullet:"项目符号", ordered:"有序列表", todo:"待办", quote:"引用", code:"代码",
 };
 const kinds = Object.keys(types);
-const markers = ["正文", "H1", "H2", "H3", "• 列表", "1. 列表", "☑ 待办", "引用", "代码"];
 const templates = {blank:"空白文档", requirement:"从需求版本起草", plan:"技术方案", test:"验收清单"};
 const block = (type = "paragraph", text = "") => type === "todo" ? {type, text, checked:false} : {type, text};
 const chars = text => Array.from(text).length;
 const maxBlocks = 200;
+const embedded = row => ["drawing","table","image"].includes(row?.type);
+const lengthOf = row => row.type === "table" ? row.rows.flat().reduce((n,cell)=>n+chars(cell),0) : chars(row.text);
+const wordCount = rows => rows.reduce((n,row)=>n+lengthOf(row),0);
 
 export function draftDocument(project, template, req, number) {
   const draft = {project, title:"", version:0, source:null, can_edit:true, blocks:[block()]};
@@ -51,6 +57,11 @@ export function documentMarkdown({title, blocks}) {
   let previousList = "";
   const body = blocks.map(row => {
     const {type, checked} = row;
+    if (type === "table" || type === "image") {
+      previousList = "";
+      ordered = 0;
+      return "\n\n" + (type === "table" ? tableMarkdown(row) : "> 图片 · " + (row.text || "见文档原图"));
+    }
     if (type === "drawing") {
       previousList = "";
       ordered = 0;
@@ -80,7 +91,7 @@ export function editBlocks(original, index, action, start, end = start) {
   const blocks = original.slice();
   const current = blocks[index];
   let target = index;
-  if (current.type === "drawing" && !["up","down","add","remove"].includes(action)) {
+  if (embedded(current) && !["up","down","add","remove"].includes(action)) {
     if (action === "split") action = "add";
     else return {blocks, target, start, end};
   }
@@ -120,7 +131,7 @@ export function editBlocks(original, index, action, start, end = start) {
     const prev = blocks[--target];
     start = end = prev.text.length;
     if (chars(prev.text + current.text) > 2000) throw new Error("合并后将超过单块 2,000 字限制");
-    if (prev.type === "drawing" || prev.type === "code" && current.marks?.length)
+    if (embedded(prev) || prev.type === "code" && current.marks?.length)
       return {blocks,target,start,end};
     const marks = [...prev.marks || [], ...(current.marks || []).map(m => ({...m,start:m.start+start,end:m.end+start}))];
     blocks.splice(target, 2, {...prev, text:prev.text + current.text, ...(marks.length ? {marks} : {})});
@@ -136,8 +147,9 @@ export function renderBlocks(blocks, editable, esc) {
     const prefix = type === "todo" ?
       `<input type="checkbox" class="docs-check" aria-label="第 ${i+1} 项已完成" ${checked ? "checked" : ""} ${editable ? "" : "disabled"}>` :
       type === "bullet" ? '<span class="docs-bullet"></span>' : ordered ? `<span class="docs-number">${ordered}.</span>` : "";
-    const grip = editable ? `<button class="doc-grip" draggable="true" tabindex="-1" title="拖动此块" aria-label="移动第 ${i+1} 块">⠿</button>` : "";
-    const field = type === "drawing" ?
+    const grip = editable ? `<button class="doc-plus" data-plus="${i}" title="插入内容" aria-label="第 ${i+1} 块插入内容">${icon("add")}</button><button class="doc-grip" data-grip="${i}" draggable="true" tabindex="-1" title="拖动排序，点击打开段落操作" aria-label="移动第 ${i+1} 块">⠿</button>` : "";
+    const field = type === "table" ? tableHTML(row,i,editable,esc) :
+      type === "image" ? imageHTML(row,i,editable,esc) : type === "drawing" ?
       `<button type="button" data-diagram="${i}" class="doc-graph" aria-label="${editable ? "编辑" : "查看"}画板">
         ${drawingSVG(row.drawing)}<span>${editable ? "编辑画板" : "放大查看"} ↗</span></button>
       <textarea rows="1" class="docs-text" aria-label="画板名称" ${editable ? 'placeholder="添加图注…"' : "readonly"}>\n${esc(text)}</textarea>` :
@@ -200,18 +212,6 @@ export function canLeaveDocuments() {
 const button = (action, label, theme = "") =>
   `<button type="button" class="btn small ${theme}" data-doc="${action}">${label}</button>`;
 const option = (value, label, esc) => `<option value="${esc(value)}">${esc(label)}</option>`;
-const toolbar = () => `<div class="docs-toolbar docs-row" role="group" aria-label="编辑当前内容块">
-  <div class="docs-tools">
-    <button type="button" class="docs-tool" data-doc="undo" title="撤销 · Ctrl / ⌘ + Z" aria-label="撤销">↶</button>
-    <button type="button" class="docs-tool" data-doc="redo" title="重做" aria-label="重做">↷</button>
-    <button type="button" class="docs-tool doc-insert" data-doc="drawing">＋ 画板</button>
-    ${kinds.map((type, i) =>
-    `<button class="docs-tool" title="${types[type]} · Ctrl/⌘ + Alt + ${i}" aria-label="${types[type]}" data-edit="${type}">${markers[i]}</button>`
-  ).join("")}</div>
-  <div class="docs-tools">${[["add","＋","在下方插入段落"],["up","↑","上移 · Alt + ↑"],["down","↓","下移 · Alt + ↓"],["remove","删除","删除此块"]]
-    .map(([key, label, title]) => `<button class="docs-tool" title="${title}" aria-label="${title.split(" · ")[0]}" data-edit="${key}">${label}</button>`).join("")}</div>
-  ${button("save","保存版本","primary")}</div>`;
-
 function resize(area) {
   if (CSS.supports("field-sizing", "content")) return;
   area.style.height = "auto";
@@ -239,19 +239,25 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   const find = selector => root.querySelector(selector);
   const act = name => find(`[data-doc="${name}"]`);
   const canCreate = allowed.length > 0;
+  const ownerOptions = () => allowed.map(id => option(id, projectName(id), esc)).join("");
   const projectOptions = () => '<option value="">所有项目</option>' +
     Object.keys(data.projects).map(id => option(id, projectName(id), esc)).join("");
   window.addEventListener("beforeunload", warnBeforeUnload);
   root.innerHTML = `<div class="docs">
     <aside class="docs-library" aria-label="文档列表">
       <div class="docs-row between"><h1>文档中心</h1>${canCreate ? button("new", "＋ 新建", "primary") : ""}</div>
+      ${canCreate ? `<div class="docs-shortcuts">
+        <button type="button" data-doc="new-board">${icon("drawing")}画板</button>
+        <button type="button" data-doc="pick-template">${icon("template")}模板</button></div>` : ""}
       <select aria-label="筛选项目" class="docs-project">
         ${projectOptions()}
       </select>
       <input class="docs-search" type="search" aria-label="搜索文档" placeholder="搜索标题、需求编号…">
-      <div class="docs-list"></div>
+      <div class="docs-group">最近编辑</div><div class="docs-list"></div>
       <nav class="doc-outline" aria-label="本文大纲" hidden></nav>
     </aside>
+    <div class="doc-pop" role="group" hidden></div>
+    <input type="file" class="docs-file" hidden accept="image/png,image/jpeg,image/webp">
     <section class="docs-work" aria-label="文档内容"></section>
     <aside class="dc-rail" aria-label="文档协作" hidden></aside>
     <div class="doc-graph-host" style="display:contents"></div>
@@ -266,6 +272,8 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   let peers, conflict = false, automatic = false;
   let notes = {};
   const rail = find(".dc-rail");
+  const pop = find(".doc-pop");
+  const picker = find(".docs-file");
   const narrow = () => window.matchMedia("(max-width:990px)").matches;
   const changes = {past:[],future:[], group:"",time:0};
 
@@ -277,6 +285,11 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     const selected = filter.value;
     filter.innerHTML = projectOptions();
     if (data.projects[selected]) filter.value = selected;
+    const owner = find(".doc-owner");
+    if (owner) {
+      owner.innerHTML = ownerOptions();
+      owner.value = doc.project;
+    }
     if (dialog.querySelector("#docs-project")) {
       dialog.close();
       dialog.replaceChildren();
@@ -292,7 +305,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     const focused = list.contains(document.activeElement) && document.activeElement.dataset.open;
     const {scrollTop,scrollLeft} = list;
     list.innerHTML = docs.map(d => `<button class="docs-item" data-open="${esc(d.id)}"
-      aria-current="${d.id === doc?.id}"><strong>${esc(d.title)}</strong>
+      aria-current="${d.id === doc?.id}"><strong>${icon("page")}<span>${esc(d.title)}</span></strong>
       <span class="docs-muted">${esc(projectName(d.project))} · v${esc(d.version)} · ${esc(time(d.updated_at))}</span></button>`).join("")
       || `<p class="docs-muted">${data.documents.length ? "没有匹配的文档" : "还没有保存的文档"}</p>`;
     if (focused) ([...list.children].find(row => row.dataset.open === focused) || search).focus({preventScroll:true});
@@ -312,7 +325,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     state.dirty = false;
     work.innerHTML = `<div class="docs-blank" ${message ? "" : "data-empty-library"}><h2>${message ? "暂时无法打开文档" : "写下第一份团队文档"}</h2>
       <p>${esc(message || (canCreate ? "从空白页、技术方案、验收清单或已录入的需求版本开始。保存后的每一版都可以回看。" : "当前项目没有可读文档。"))}</p>
-      <div>${canCreate ? button("new", "新建文档", "primary") : ""}</div></div>`;
+      <div class="docs-row">${canCreate ? button("new", "新建文档", "primary") + button("new-board","新建画板") : ""}${button("sidebar","文档目录")}</div></div>`;
     library();
   }
 
@@ -348,21 +361,32 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     history.replaceState(null, "", state.route);
   }
 
+  function quickStart(board = false) {
+    const project = [filter.value,doc?.project,allowed[0]].find(id => allowed.includes(id));
+    if (start(project,"blank") && board) diagram(0,false);
+  }
+
   function start(project, mode, req, version) {
     if (!allowed.includes(project)) throw new Error("当前项目没有文档编辑权限");
     const draft = draftDocument(project, mode, req, version);
     if (!discard()) return;
     dialog.close();
     setRoute(draft.source ? `${req.id}/${version}` : "new");
+    if (narrow()) find(".docs").classList.remove("is-toggled");
     filter.value = draft.project;
     search.value = "";
     show(draft, mode !== "blank");
     if (mode === "requirement") area(0).focus({preventScroll:true});
     else find(".docs-title").focus();
+    return true;
   }
 
   function status() {
-    const count = doc.blocks.reduce((sum, item) => sum + chars(item.text), 0);
+    const count = wordCount(doc.blocks);
+    const starts = find(".doc-starter");
+    if (starts) starts.hidden = doc.blocks.length !== 1 || doc.blocks[0].type !== "paragraph" || !!doc.blocks[0].text;
+    const project = find(".doc-owner");
+    if (project) project.disabled = state.busy || doc.blocks.some(row=>row.type === "image");
     find(".docs-count").textContent = `${count.toLocaleString("zh-CN")} 字 · ${doc.blocks.length} 块`;
     find(".docs-version").textContent = state.busy ? "处理中…" :
       (doc.version ? "v" + doc.version : "草稿") + (!doc.can_edit ? " · 只读" : state.dirty || !doc.id ? " · 未保存" : " · 已保存");
@@ -387,18 +411,29 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     doc = state.draft = value;
     state.dirty = dirty;
     index = 0;
-    work.innerHTML = `<div class="docs-top docs-row between">
-      <div class="docs-row"><strong>${esc(projectName(doc.project))}</strong>
-        <span class="docs-version docs-muted" role="status"></span></div>
-      <div class="docs-row">${doc.id && !historical ? button("history","历史版本") : ""}
+    pop.hidden = true;
+    work.innerHTML = `<div class="docs-head">
+      <div class="docs-top docs-row between">
+        <div class="docs-row doc-location">
+          ${smallAction("sidebar","文档目录")}
+          ${!doc.id && !doc.source && allowed.length>1 ? `<select class="doc-owner" aria-label="所属项目">${ownerOptions()}</select>` : `<strong>${esc(projectName(doc.project))}</strong>`}
+          <span class="docs-version docs-muted" role="status"></span>
+        </div>
+        <div class="docs-row doc-actions">
+          ${doc.id ? historical ? `<a href="#documents/${encodeURIComponent(doc.id)}">返回最新版 ↗</a>` :
+            `<span class="dc-online docs-muted"></span>` : ""}
+          ${doc.id ? button("comments","评论") + button("review","AI 分析与评审","light") : ""}
+          ${doc.can_edit ? button("save","保存版本","primary") : ""}
+          ${smallAction("focus",find(".docs").classList.contains("doc-focus") ? "退出专注" : "专注写作")}
+          ${smallAction("more","更多操作")}
+        </div>
+      </div>
+      ${doc.can_edit ? toolStrip(types) : ""}
+      <div class="doc-options" hidden>
+        ${doc.id && !historical ? button("history","历史版本") : ""}
         ${button("copy","复制 Markdown")}${button("download","下载 .md")}
-        ${button("focus",find(".docs").classList.contains("doc-focus") ? "显示目录" : "专注写作")}</div></div>
-      ${doc.id ? `<div class="docs-row dc-bar between">
-        <div class="docs-row">${historical ? `<a href="#documents/${encodeURIComponent(doc.id)}">历史快照 · 返回最新版 ↗</a>` :
-          `<span class="dc-online docs-muted"></span>${doc.can_edit ? `<label title="停止输入约 3 秒后向项目成员同步保存的版本"><input type="checkbox" class="dc-auto" ${automatic ? "checked" : ""}> 自动保存</label>` : ""}`}</div>
-        <div class="docs-row">${button("comments","评论") + button("review","AI 分析与评审","light")}</div>
-        </div>` : ""}
-      ${doc.can_edit ? toolbar() : ""}
+      </div>
+      </div>
       <div class="dc-notice" aria-live="polite" hidden></div>
       <div class="docs-paper">
         <div class="docs-message" role="alert" hidden></div>
@@ -406,12 +441,16 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
         <div class="docs-row docs-meta docs-muted">
           ${doc.updated_by ? esc(doc.updated_by) + " · " + esc(time(doc.updated_at)) : "草稿仅在本页，保存后可在项目中查看"}
           ${doc.source ? `<a href="#requirements/${encodeURIComponent(doc.source.requirement)}/${esc(doc.source.version)}">关联需求 ${esc(doc.source.requirement)} v${esc(doc.source.version)}</a>` : ""}
-          <span class="docs-count"></span></div>
+          <span class="docs-count"></span>
+          ${doc.id && !historical && doc.can_edit ? `<label title="停止输入约 3 秒后同步保存"><input type="checkbox" class="dc-auto" ${automatic ? "checked" : ""}>自动保存</label>` : ""}
+          </div>
         <div class="docs-body"></div>
+        ${doc.can_edit ? starter() : ""}
         ${doc.can_edit ? `<div class="docs-foot docs-row between">
           ${button("append","＋ 添加段落","subtle")}
-          <span class="docs-muted">输入 / 插入内容 · 选中文字设置格式 · Ctrl / ⌘ + S 保存</span></div>` : ""}
+          <span class="docs-muted">输入 / 插入内容　·　⌘ / Ctrl + S 保存</span></div>` : ""}
       </div>`;
+    if (find(".doc-owner")) find(".doc-owner").value = doc.project;
     resize(find(".docs-title"));
     drawBlocks();
     library();
@@ -423,6 +462,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   function drawBlocks() {
     find(".docs-body").innerHTML = renderBlocks(doc.blocks, doc.can_edit, esc);
     if (!CSS.supports("field-sizing", "content")) root.querySelectorAll("textarea.docs-text").forEach(resize);
+    images.refresh();
     mark();
     outline();
     annotations();
@@ -432,11 +472,11 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     root.querySelectorAll("[data-edit]").forEach(tool => {
       const key = tool.dataset.edit;
       if (kinds.includes(key)) tool.setAttribute("aria-pressed", String(key === doc.blocks[index].type));
-      tool.disabled = doc.blocks[index].type === "drawing" && kinds.includes(key) || key === "up" && !index || key === "down" && index === doc.blocks.length - 1;
+      tool.disabled = embedded(doc.blocks[index]) && kinds.includes(key) || key === "up" && !index || key === "down" && index === doc.blocks.length - 1;
     });
   }
 
-  function area(i) { return find(`[data-index="${i}"] .docs-text`); }
+  function area(i) { return find(`[data-index="${i}"] :is(.docs-text,.dt-cell)`); }
   function focus(i, start = 0, end = start) {
     const field = area(i);
     field.focus({preventScroll:true});
@@ -503,7 +543,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     schedule();
   }
 
-  function diagram(i, existing) {
+  function diagram(i, existing, template="blank") {
     if (state.busy || state.drawing || !doc || (!existing && !doc.can_edit)) return;
     if (!existing && (doc.blocks.filter(row => row.drawing).length >= 20 || doc.blocks.length >= maxBlocks))
       return errorMessage(new Error("每篇文档最多 20 幅图、200 个内容块"));
@@ -515,7 +555,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     const original = doc;
     try {
       openDrawing(find(".doc-graph-host"), existing ? doc.blocks[i].drawing : null, {
-        readonly:!doc.can_edit,
+        readonly:!doc.can_edit, template,
         onApply(value) {
           if (!current() || doc !== original || !doc.can_edit) return;
           remember();
@@ -544,7 +584,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
 
   function edit(action, selected) {
     if (state.busy || !doc.can_edit) return;
-    if (action === "remove" && (doc.blocks[index].text || doc.blocks[index].drawing) && !window.confirm("确定删除此内容块？")) return;
+    if (action === "remove" && (doc.blocks[index].text || embedded(doc.blocks[index])) && !window.confirm("确定删除此内容块？")) return;
     const field = area(index);
     const change = editBlocks(doc.blocks, index, action, ...(selected || getSelection(field)));
     remember();
@@ -639,6 +679,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   function open(id, version) {
     if (!discard()) return;
     return request("get_document", {document:id,version}, result => {
+      if (narrow()) find(".docs").classList.remove("is-toggled");
       setRoute(encodeURIComponent(result.id) + (version ? "/v/"+version : ""));
       resetCollaboration();
       show(result, false, !!version);
@@ -657,6 +698,8 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     }
     const field = document.activeElement;
     const editing = field === area(index) || field === find(".docs-title");
+    const cell = editing || !field.matches(".dt-cell") ? null :
+      {r:Number(field.dataset.row), c:Number(field.dataset.col), range:getSelection(field)};
     const titleActive = editing && field.matches(".docs-title");
     const resume = state.restoreCursor && document.activeElement === document.body;
     const selection = editing ? getSelection(field) : resume ? state.restoreCursor : null;
@@ -668,6 +711,10 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     show(result);
     index = Math.max(0,Math.min(to, doc.blocks.length - 1));
     mark();
+    if (cell && to >= 0) {
+      const field = find(`[data-index="${index}"] .dt-cell[data-row="${cell.r}"][data-col="${cell.c}"]`);
+      if (field) { field.focus({preventScroll:true}); setSelection(field,...cell.range); }
+    }
     if (selection && (titleActive || to >= 0)) {
       const input = titleActive ? find(".docs-title") : area(index);
       input.focus({preventScroll:true});
@@ -682,7 +729,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       find(".docs-title").focus();
       throw new Error("请输入 1 至 100 字的单行标题");
     }
-    if (!blocks.some(item => item.drawing || item.text.trim())) {
+    if (!blocks.some(item => embedded(item) || item.text.trim())) {
       focus(0);
       throw new Error("请先填写正文");
     }
@@ -691,7 +738,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       focus(tooLong);
       throw new Error(`第 ${tooLong + 1} 块超过 2,000 字，请分段后保存`);
     }
-    if (blocks.reduce((sum, item) => sum + chars(item.text), 0) > 40000)
+    if (wordCount(blocks) > 40000)
       throw new Error("正文超过 40,000 字，请拆分成多篇文档");
     return request("save_document", {document:id, title, project, blocks, expected_version:version, source,
       ...(id && doc.block_ids ? {block_ids:doc.block_ids} : {})}, result => {
@@ -777,7 +824,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       tag.dataset.id = String(i);
       tag.setAttribute("aria-label",`查看第 ${i+1} 块的 ${total} 条未解决评论`);
       tag.textContent = String(total);
-      area(i).parentElement.append(tag);
+      area(i).closest(".docs-block").append(tag);
     }
   }
 
@@ -1016,6 +1063,17 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   root.addEventListener("compositionend",() => {composing = false; schedule();});
   root.addEventListener("change",event => {
     const node = event.target;
+    if (node.matches(".doc-owner") && doc) {
+      if (doc.id || doc.source || state.busy || !allowed.includes(node.value) || doc.blocks.some(b=>b.image)) {
+        node.value = doc.project;
+      } else if (node.value !== doc.project) {
+        doc.project = filter.value = node.value;
+        // Undo must not restore uploads staged in a different project.
+        clearChanges();
+        status();
+        library();
+      }
+    }
     if (node.matches(".dc-anchor")) {
       notes.block = node.value || null;
       refreshPanel();
@@ -1031,7 +1089,19 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   });
 
   const commands = {
-    new:create, close:() => dialog.close(),
+    new:() => quickStart(), "new-board":() => quickStart(true),
+    templates:create, "pick-template":create, close:() => dialog.close(),
+    sidebar:() => {
+      const layout = find(".docs");
+      const library = find(".docs-library");
+      const open = !library.getClientRects().length;
+      if (open && layout.classList.contains("doc-focus")) commands.focus();
+      if (open && window.matchMedia("(max-width:1140px)").matches && !rail.hidden) choosePanel("");
+      layout.classList.toggle("is-toggled", narrow() ? open : !open);
+      if (open) library.scrollIntoView({block:"nearest"});
+    },
+    more:() => { const menu = find(".doc-options"); menu.hidden = !menu.hidden; },
+    table:() => insert(index,"table"), image:() => insert(index,"image"),
     create:() => {
       const [id, version] = find("#docs-requirement").value.split("/");
       start(find("#docs-project").value, find("#docs-template").value, data.requirements[id], Number(version));
@@ -1040,7 +1110,11 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     undo:() => undo(false), redo:() => undo(true),
     drawing:() => diagram(index, false),
     focus:() => {
-      act("focus").textContent = find(".docs").classList.toggle("doc-focus") ? "显示目录" : "专注写作";
+      const focused = find(".docs").classList.toggle("doc-focus");
+      const label = focused ? "退出专注" : "专注写作";
+      act("focus").innerHTML = icon(focused ? "unfocus" : "focus");
+      act("focus").title = label;
+      act("focus").setAttribute("aria-label",label);
       work.scrollIntoView({block:"start"});
     },
     comments:() => choosePanel("comments"), review:() => choosePanel("review"),
@@ -1053,7 +1127,133 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     download:() => download(doc),
   };
 
-  state.unbind = bindRichText(root,{
+  function selectBlock(i) {
+    index = i;
+    mark();
+    followSelection();
+  }
+
+  function insertRow(i,row,force = false) {
+    const currentRow = doc.blocks[i];
+    const replace = !force && !currentRow.text && currentRow.type === "paragraph" && !doc.block_ids?.[i];
+    if (!replace && doc.blocks.length >= maxBlocks) throw new Error("最多可编辑 200 个内容块");
+    if (wordCount(doc.blocks) + lengthOf(row) > 40000) throw new Error("全文含表格最多 40,000 字");
+    if (row.type === "image" && doc.blocks.filter(b=>b.type==="image").length >= 20)
+      throw new Error("每篇文档最多 20 张图片");
+    remember();
+    index = replace ? i : i+1;
+    doc.blocks.splice(index,Number(replace),row);
+    doc.block_ids?.splice(index,Number(replace),null);
+    state.dirty = true;
+    drawBlocks();
+    focus(index);
+    status();
+    schedule();
+  }
+
+  function insert(i,kind) {
+    if (!doc?.can_edit || state.busy || state.drawing) return;
+    selectBlock(i);
+    if (kind === "table") insertRow(i,tableBlock());
+    else if (kind === "image") { picker.value = ""; picker.click(); }
+    else if (kinds.includes(kind)) insertRow(i,block(kind));
+    else diagram(i,false,kind==="drawing" ? "blank" : kind);
+  }
+
+  const embeddedControls = {
+    getRow:i => doc.blocks[i], getProject:()=>doc.project, api, notify,
+    canEdit:()=> !!doc?.can_edit && !state.busy && !state.drawing && !dialog.open,
+    onFocus:selectBlock,
+    onChange(i,row) {
+      if (!embeddedControls.canEdit()) return false;
+      if (wordCount(doc.blocks) - lengthOf(doc.blocks[i]) + lengthOf(row) > 40000) {
+        notify("全文含表格最多 40,000 字",true);
+        return false;
+      }
+      index = i;
+      remember();
+      doc.blocks[i] = row;
+      state.dirty = true;
+      status();
+      schedule();
+      return true;
+    }
+  };
+  const images = bindImages(root,embeddedControls);
+  const unbindTables = bindTables(root,embeddedControls);
+  const unbindSelection = bindSelection(root,{...embeddedControls,
+    onReplace(first,last,rows,caret) {
+      const removed = last-first+1;
+      if (!embeddedControls.canEdit()) return false;
+      if (doc.blocks.length - removed + rows.length > maxBlocks ||
+          wordCount(doc.blocks) - wordCount(doc.blocks.slice(first,last+1)) + wordCount(rows)>40000) {
+        notify("粘贴后超过 200 块或 40,000 字，已保留选区。",true);
+        return false;
+      }
+      remember();
+      doc.blocks.splice(first,removed,...rows);
+      doc.block_ids?.splice(first+1,removed-1,...Array(rows.length-1).fill(null));
+      state.dirty = true;
+      index = first+rows.length-1;
+      drawBlocks();
+      focus(index,caret);
+      status();
+      schedule();
+      return true;
+    }
+  });
+
+  async function addImage(file,i) {
+    if (!file || !embeddedControls.canEdit()) return;
+    if (doc.blocks.filter(row=>row.type==="image").length >= 20) return notify("每篇文档最多 20 张图片",true);
+    clearTimeout(state.timer);
+    const original = doc;
+    state.action = "upload_document_image";
+    lock(true);
+    try {
+      const row = await uploadImage(file,doc.project,api);
+      if (!current() || doc !== original) return;
+      lock(false);
+      insertRow(i,row);
+    } catch (error) {
+      if (current() && !expired(error)) errorMessage(error);
+    } finally {
+      if (current() && doc === original) { lock(false); schedule(); }
+    }
+  }
+  picker.onchange = () => void addImage(picker.files[0],index);
+  function receive(event) {
+    const field = event.target.closest(".docs-block");
+    if (!field || !embeddedControls.canEdit()) return;
+    const transfer = event.clipboardData || event.dataTransfer;
+    const i = Number(field.dataset.index);
+    if (transfer.files.length) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (transfer.files.length !== 1) return notify("请每次插入一张图片",true);
+      return void addImage(transfer.files[0],i);
+    }
+    if (event.type !== "paste" || !event.target.closest(".docs-text[contenteditable]") || doc.blocks[i].type==="code") return;
+    const value = transfer.getData("text/plain");
+    if (!value.includes("\t")) return;
+    try {
+      const table = parseTSV(value);
+      if (!table) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      insertRow(i,table);
+    } catch(error) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      errorMessage(error);
+    }
+  }
+  root.addEventListener("paste",receive,true);
+  root.addEventListener("drop",receive,true);
+  root.addEventListener("dragover",event=>{
+    if (event.dataTransfer.types.includes("Files") && event.target.closest(".docs-block")) event.preventDefault();
+  });
+  const unbindRich = bindRichText(root,{
     canEdit:() => !!doc?.can_edit && !state.busy && !state.drawing && !dialog.open,
     getRow:i => doc.blocks[i],
     onInput(i,row) {
@@ -1072,7 +1272,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     onPasteBlocks(i,rows,caret) {
       if (!doc?.can_edit || state.busy) return;
       const total = doc.blocks.length + rows.length - 1;
-      if (total > maxBlocks || doc.blocks.reduce((n,b)=>n + chars(b.text),0) - chars(doc.blocks[i].text)
+      if (total > maxBlocks || wordCount(doc.blocks) - chars(doc.blocks[i].text)
           + rows.reduce((n,b)=>n + chars(b.text),0) > 40000)
         return errorMessage(new Error("粘贴后超过 200 块或 40,000 字，请分篇。原稿已保留。"));
       remember();
@@ -1085,9 +1285,31 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       status();
       schedule();
     },
-    onAddDrawing:i => diagram(i,false),
+    onInsert:insert,
   });
 
+  const events = new AbortController();
+  const dismissTools = event => {
+    const target = event.target;
+    if (!pop.contains(target)) pop.hidden = true;
+    const menu = find(".doc-options");
+    if (menu && !target.closest?.("[data-doc=more], .doc-options")) menu.hidden = true;
+  };
+  document.addEventListener("pointerdown",dismissTools,{signal:events.signal});
+  document.addEventListener("keydown",event=>{
+    if (event.key === "Escape") {
+      pop.hidden = true;
+      const menu = find(".doc-options");
+      if (menu) menu.hidden = true;
+    }
+  },{signal:events.signal});
+  state.unbind = () => {
+    events.abort();
+    unbindRich();
+    unbindTables();
+    unbindSelection();
+    images.unbind();
+  };
   let dragging;
   root.addEventListener("dragstart",event => {
     if (!doc?.can_edit || state.busy || !event.target.closest(".doc-grip")) return;
@@ -1139,14 +1361,35 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     }
   });
   root.addEventListener("mousedown", event => {
-    if (event.target.closest("[data-edit]")) event.preventDefault();
+    if (event.target.closest("[data-edit],[data-plus],[data-grip]")) event.preventDefault();
   });
   root.addEventListener("click", async event => {
     const target = event.target.closest("button");
-    if (!target || state.busy) return;
+    if (state.busy) return;
     try {
+      if (!target) {
+        if (doc?.can_edit && !state.drawing && !composing && event.target.matches(".docs-paper,.docs-foot") &&
+            event.clientY >= find(".docs-body").getBoundingClientRect().bottom && window.getSelection()?.isCollapsed) {
+          const last = doc.blocks.at(-1);
+          if (last.type === "paragraph" && !last.text) focus(doc.blocks.length-1);
+          else commands.append();
+        }
+        return;
+      }
       const {open:id, edit:command, doc:action} = target.dataset;
-      if (target.dataset.diagram !== undefined) diagram(Number(target.dataset.diagram), true);
+      if (target.closest(".doc-options")) find(".doc-options").hidden = true;
+      if (target.closest(".doc-pop")) pop.hidden = true;
+      if (target.hasAttribute("data-plus")) {
+        selectBlock(Number(target.dataset.plus));
+        showTools(pop,target,insertChoices(types),"在此插入");
+      } else if (target.hasAttribute("data-grip") || target.hasAttribute("data-more-block")) {
+        if (target.hasAttribute("data-grip")) selectBlock(Number(target.dataset.grip));
+        showTools(pop,target,paragraphMenu(!!doc.id && !state.dirty),"段落操作");
+      } else if (target.dataset.insert) insert(index,target.dataset.insert);
+      else if (target.dataset.blockOp === "duplicate") insertRow(index,structuredClone(doc.blocks[index]),true);
+      else if (target.dataset.blockOp === "comment") { choosePanel("comments"); find(".dc-compose")?.focus(); }
+      else if (target.dataset.blockOp) edit(target.dataset.blockOp);
+      else if (target.dataset.diagram !== undefined) diagram(Number(target.dataset.diagram), true);
       else if (target.dataset.jump !== undefined) focus(Number(target.dataset.jump));
       else if (target.dataset.dc) await collaborate(target.dataset.dc, target.dataset.id);
       else if (id) await open(id);
@@ -1236,12 +1479,13 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   try {
     const [, ref, version, snapshot] = location.hash.split("/");
     const id = decodeURIComponent(ref || "");
-    if (id.startsWith("REQ-")) start(data.requirements[id]?.project, "requirement", data.requirements[id], Number(version));
+    if (id === "board" && canCreate) quickStart(true);
+    else if (id.startsWith("REQ-")) start(data.requirements[id]?.project, "requirement", data.requirements[id], Number(version));
     else if (id && id !== "new") {
       if (version === "v" && !/^[1-9][0-9]*$/.test(snapshot)) throw new Error("历史版本编号无效");
       open(id, version === "v" ? Number(snapshot) : undefined);
     }
-    else if (id === "new" && canCreate) { blank(); create(); }
+    else if (id === "new" && canCreate) quickStart();
     else if (data.documents.length) open(data.documents[0].id);
     else blank();
   } catch (error) { blank(error.message); }

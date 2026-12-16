@@ -2035,9 +2035,10 @@ function render({followCapabilityLink = false} = {}) {
     <div class="scope"><span class="scope-mark" aria-hidden="true">${esc(space.slice(0, 1))}</span><div><strong>${esc(space)}</strong><small>${esc(data.workspace)}</small></div></div>
     <div class="nav-group">工作区</div>
     <nav class="nav" aria-label="工作区">${Object.entries(views).map(([id, [name]]) =>
-      `<a href="#${id}" class="${id === section ? "active" : ""}" ${id === section ? 'aria-current="page"' : ""}>${navIcon(id)}${name}</a>`).join("")}</nav>
+      `<a href="#${id}" title="${name}" class="${id === section ? "active" : ""}" ${id === section ? 'aria-current="page"' : ""}>${navIcon(id)}${name}</a>`).join("")}</nav>
     <div class="identity"><span class="avatar" aria-hidden="true">${esc(data.actor.name.slice(0, 1))}</span>
       <div><strong>${esc(data.actor.name)}</strong><small>${esc(data.actor.role)}</small></div></div>
+      ${page === "documents" ? btn("退出登录", "ui:logout", {}, "small subtle doc-sign-out") : ""}
     </aside><main class="main"><header class="top"><div class="crumb"><span>工作区</span><span aria-hidden="true">/</span><strong>${entry(page)[0]}</strong></div>
       <div class="actions">${badge("本地研发环境")} ${btn("新建需求", "ui:create", {}, "small", canEdit() && !!Object.keys(data.projects).length)}
         ${btn("退出登录", "ui:logout", {}, "small subtle sign-out")}</div>
