@@ -196,10 +196,11 @@
   .draw-routes{gap:1px}
 }
 
-.draw-dialog footer span.draw-warning{
+.draw-dialog footer span:is(.draw-warning,.draw-detail){
   display:block;position:absolute;bottom:52px;left:0;max-width:100%;color:#933b0c;
   background:#fff6e9;border:1px solid #f3daba;padding:6px 12px;border-radius:8px;box-shadow:var(--float)
 }
+.draw-dialog footer span.draw-detail{color:#234675;background:#f2f7ff;border-color:#c6d9fa}
 @media(max-width:680px){
   .draw-kind-group>span{display:none}
   .draw-kind-group{padding-top:4px}
@@ -264,36 +265,36 @@
   .draw-history button[data-draw]{min-width:29px;padding-inline:5px}
 }
 
-/* Coediting is explicit on a saved board. The same space hosts sync status. */
-.draw-dialog button.draw-live{
+/* Distinguish shared board sync from a private draft awaiting application. */
+.draw-dialog button.draw-sync{
   color:#1d53ba;background:#f1f6ff;border:1px solid #d7e4fc;padding:6px 11px;
-  margin-right:6px;font-weight:600;max-width:155px
+  margin-right:6px;font-weight:600;max-width:166px
 }
-.draw-live span{overflow:hidden;text-overflow:ellipsis}
+.draw-sync span{overflow:hidden;text-overflow:ellipsis}
 .draw-dialog button.draw-live[aria-pressed=true]{color:#0f6951;background:#edf9f4;border-color:#c6e9da}
-.draw-live[aria-pressed=true] svg{display:none}
-.draw-live[aria-pressed=true]::before{
-  content:"";flex:none;width:6px;height:6px;border-radius:50%;background:currentColor;
-  box-shadow:0 0 0 3px #0f695115;margin-right:3px
+.draw-live svg{flex:none}
+@media(min-width:951px){
+  .draw-live:not(.draw-live-conflict,.draw-live-wait) span::before{content:"实时协作 · "}
 }
-.draw-dialog button.draw-live.draw-live-wait{background:#fffaee;color:#905414;border-color:#f1dfbd}
-.draw-dialog button.draw-live.draw-live-conflict{background:#fff1ee;color:#a42e26;border-color:#f8cfc9}
-.draw-dialog button.draw-live[data-draw]:enabled:hover{color:#164ea9;background:#e8f0ff;border-color:#aac8fe}
+.draw-dialog button.draw-sync.draw-live-wait{background:#fffaee;color:#905414;border-color:#f1dfbd}
+.draw-dialog button.draw-sync.draw-live-conflict{background:#fff1ee;color:#a42e26;border-color:#f8cfc9}
+.draw-dialog button.draw-sync[data-draw]:enabled:hover{color:#164ea9;background:#e8f0ff;border-color:#aac8fe}
 @media(max-width:950px){
-  .draw-name:has(+ .draw-actions .draw-live) .draw-count{display:none}
+  .draw-name:has(+ .draw-actions .draw-sync) .draw-count{display:none}
   .draw-live svg{display:none}
-  .draw-dialog button.draw-live{margin-right:0;padding-inline:7px;max-width:100px}
+  .draw-dialog button.draw-sync{margin-right:0;padding-inline:7px;max-width:120px}
 }
 @media(max-width:810px){
-  .draw-actions:has(.draw-live) button[data-draw=download]{font-size:0;gap:0}
-  .draw-name:has(+ .draw-actions .draw-live) .draw-template{max-width:130px}
+  .draw-actions:has(.draw-sync) button[data-draw=download]{font-size:0;gap:0}
+  .draw-name:has(+ .draw-actions .draw-sync) .draw-template{max-width:130px}
 }
 @media(max-width:485px){
-  .draw-name:has(+ .draw-actions .draw-live) :is(svg,strong){display:none}
-  .draw-name:has(+ .draw-actions .draw-live) .draw-template{width:clamp(70px,25vw,100px)}
-  .draw-dialog button.draw-live{max-width:85px;font-size:12px}
-  .draw-dialog .draw-actions:has(.draw-live) button[data-draw=apply]{font-size:12px;padding-inline:6px}
+  .draw-name:has(+ .draw-actions .draw-sync) :is(svg,strong){display:none}
+  .draw-name:has(+ .draw-actions .draw-sync) .draw-template{width:clamp(70px,25vw,100px)}
+  .draw-dialog button.draw-sync{max-width:92px;font-size:12px}
+  .draw-dialog .draw-actions:has(.draw-sync) button[data-draw=apply]{font-size:12px;padding-inline:6px}
 }
 @media(max-width:350px){
-  .draw-dialog .draw-actions:has(.draw-live) button[data-draw]{min-width:29px;padding-inline:4px}
+  .draw-dialog .draw-actions:has(.draw-sync) button[data-draw]{min-width:29px;padding-inline:4px}
+  .draw-dialog button.draw-sync{max-width:74px}
 }

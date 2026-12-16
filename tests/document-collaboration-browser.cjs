@@ -132,7 +132,11 @@ async function captureOrderBoard(page) {
   const lines=source.split("\n");
   if(withDiagram) {
     assert.ok(commented.comments[0].quote.includes(withOrderBoard?"n16 → n18（等于或晚于）":"n5 → n7（否）"));
+    // This test publishes the board and text in one deliberate revision.
+    // A default-on shared board would otherwise publish before the text edit.
+    await A.locator(".dc-auto").uncheck();
     await A.locator("[data-diagram]").click();
+    assert.equal(await A.locator(".draw-dialog").evaluate(el=>el.liveEnabled()),false);
     await A.locator(".draw-dialog [data-node="+expiredNode+"]").click();
     await A.locator(".draw-label").fill(expiredLabel);
     if (withOrderBoard) {

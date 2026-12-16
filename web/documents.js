@@ -1,4 +1,4 @@
-import {saveDraft, recoverDraft, dropDraft} from "./doc-offline.js";
+import {prepareShell,saveDraft,recoverDraft,dropDraft,draftList,availableDrafts,selectDevice,localProject,draftRoute,routeId,newDraftKey,flushDrafts,matchesGrant} from "./doc-offline.js";
 import {watchDocument, streamBadge} from "./doc-stream.js";
 import {createLibrary} from "./doc-library.js";
 import {bindMentions,mentionPayload} from "./doc-mentions.js";
@@ -9,7 +9,7 @@ import {openCatalog} from "./doc-catalog.js";
 import {versionDiff} from "./doc-version-diff.js";
 import {bindSelection} from "./doc-selection.js";
 import {tableBlock, tableHTML, bindTables, parseTSV, tableMarkdown} from "./doc-table.js";
-import {uploadImage, imageHTML, bindImages} from "./doc-image.js";
+import {imageHTML, bindImages} from "./doc-image.js";
 import {icon, smallAction, toolStrip, starter, paragraphMenu, insertChoices, showTools} from "./doc-tools.js";
 import {drawingSVG, openDrawing} from "./drawing.js";
 import {bindRichText, richField, focusRich, selectionRich, sliceRich, formattedText} from "./rich-text.js";
@@ -170,6 +170,7 @@ export function renderBlocks(blocks, editable, esc) {
 let active;
 function warnBeforeUnload(event) {
   if (!active?.dirty && !active?.noteDirty && !active?.drawing) return;
+  if (active?.stored && !active.noteDirty && (!active.drawing || active.boardDraft)) return;
   event.preventDefault();
   event.returnValue = true;
 }
@@ -193,7 +194,8 @@ export function canKeepDocumentDraft(editor, data, updated) {
       updated.workspace !== data.workspace || updated.actor.id !== data.actor.id ||
       updated.actor.role !== data.actor.role || !updated.projects?.[draft.project] ||
       !updated.document_projects?.includes(draft.project)) return false;
-  return !draft.id || !!updated.documents?.some(row =>
+  if (!draft.id) return data.document_create_tokens?.[draft.project]===updated.document_create_tokens?.[draft.project];
+  return !!updated.documents?.some(row =>
     row.id === draft.id && row.project === draft.project && row.can_edit);
 }
 
@@ -220,7 +222,7 @@ export function refreshDocumentLibrary(data, updated, beforePoll, scopeChanged =
 
 export function canLeaveDocuments() {
   if ((active?.dirty || active?.noteDirty || active?.drawing) && !window.confirm("还有未保存的内容，确定放弃这些更改？")) return false;
-  if (active?.dirty && active.draft?.id) void dropDraft(active.data,active.draft.id);
+  if (active?.dirty && active.draft) void dropDraft(active.data,active.draft.id || active.draft.local_id);
   resetDocuments();
   return true;
 }
@@ -255,6 +257,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   const find = selector => root.querySelector(selector);
   const act = name => find(`[data-doc="${name}"]`);
   const canCreate = allowed.length > 0;
+  if (canCreate && !data.offline) prepareShell();
   const ownerOptions = () => allowed.map(id => option(id, projectName(id), esc)).join("");
   const projectOptions = () => '<option value="">所有项目</option>' +
     Object.keys(data.projects).map(id => option(id, projectName(id), esc)).join("");
@@ -279,6 +282,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       <div class="docs-group">文档目录</div><div class="docs-list"></div>
       </div>
       <div class="doc-nav-bottom">
+        ${canCreate ? `<button type="button" data-doc="drafts" class="doc-domain">${icon("page")}本机草稿<span class="local-count"></span></button>` : ""}
         <button type="button" data-doc="domain" class="doc-domain">${icon("template")}业务域目录<span>›</span></button>
         ${canCreate ? `<button type="button" data-doc="new-requirement" class="doc-domain">${icon("page")}新建需求文档<span>＋</span></button>` : ""}
       </div>
@@ -536,21 +540,41 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
 
   function connection(mode=state.connection) {
     state.connection=mode;
-    const offline=data.offline || mode==="offline";
+    const offline=disconnected();
     streamBadge(find(".doc-stream"),{state:mode,dirty:state.dirty,stored:state.stored,
       conflict:!!remote && conflict,writable:!!doc?.can_edit});
     if (liveBoard()) board.dialog.liveStatus(conflict ? "存在不同修改 · 关闭后对照合并" :
       offline ? (state.stored ? "离线 · 已存本机" : "离线 · 请勿关闭") :
       state.flight || state.dirty ? "正在同步…" : "已同步",conflict);
+    if (board?.dialog?.draftStatus) board.dialog.draftStatus(state.stored===false ? "存储失败" :
+      state.stored && state.boardDraft ? "已存本机" : "本机草稿",state.stored===false);
     const button=act("save");
-    if (button && doc?.id) button.textContent=offline ? "保存到本机" : "保存版本";
+    if (button) button.textContent=offline ? "保存到本机" : "保存版本";
+    const local=find(".doc-local");
+    if (local) {
+      local.hidden=!state.dirty && !state.boardDraft;
+      local.textContent=state.stored===false ? "本机存储失败" : !state.stored ? "本机保存中" :
+        state.pendingWrite || state.publish ? "已存本机 · 待同步" : "已存本机";
+      local.classList.toggle("failed",state.stored===false);
+    }
+    const badge=find(".local-count");
+    if (badge) badge.textContent=draftList(data).length || "›";
   }
 
   function cache() {
-    if (!current() || !doc?.id || !doc.can_edit || historical || state.stale) return;
+    if (!current() || !doc?.can_edit || historical || state.stale) return;
+    if (!doc.id) {
+      if (!state.dirty && !state.boardDraft && !doc.local_id) return;
+      if (!doc.local_id) {
+        doc.local_id=newDraftKey();
+        setRoute("new/"+doc.local_id);
+      }
+    }
     const seq=++writeSequence, page=doc;
     state.stored=undefined;
-    return saveDraft(data,{doc,base,dirty:state.dirty,pending:state.pendingWrite,automatic}).then(ok=>{
+    connection();
+    return saveDraft(data,{doc,base,dirty:state.dirty,pending:state.pendingWrite,automatic,
+      board:state.boardDraft,publish:state.publish,conflict,media:images.snapshot(doc,base,state.pendingWrite)}).then(ok=>{
       if (current() && page===doc && seq===writeSequence) {
         state.stored=ok;
         connection();
@@ -595,6 +619,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     find(".docs-count").textContent = `${count.toLocaleString("zh-CN")} 字 · ${doc.blocks.length} 块`;
     find(".docs-version").textContent = state.busy ? "处理中…" :
       (doc.version ? "v" + doc.version : "草稿") + (!doc.can_edit ? " · 只读" : state.dirty || !doc.id ? " · 未保存" : " · 已保存");
+    if (!doc.id && state.dirty) find(".docs-version").textContent="未发布";
     if (state.flight) find(".docs-version").textContent="正在同步…";
     if (state.dirty) carets.clear();
     if (act("save")) act("save").disabled = state.busy || !!state.flight || !state.dirty;
@@ -604,9 +629,13 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     panelState();
   }
 
-  function show(value, dirty = false, archive = false) {
+  function show(value, dirty = false, archive = false, media = null) {
     const switched = !doc || !value.id || (value.id !== doc.id && !!doc.id);
-    if (!value.id || doc?.id !== value.id || archive !== historical) resetCollaboration();
+    if (!value.id || doc?.id !== value.id || archive !== historical) {
+      if (!state.restoring && !(value.id && !doc?.id && doc?.local_id)) images.reset();
+      resetCollaboration();
+    }
+    if (media) images.restore(media,value.project);
     if (!state.noteDirty && notes.block && !value.block_ids?.includes(notes.block)) notes.block = null;
     historical = archive;
     if (historical) {
@@ -627,6 +656,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
           ${smallAction("sidebar","文档目录")}
           ${!doc.id && !doc.source && allowed.length>1 ? `<select class="doc-owner" aria-label="所属项目">${ownerOptions()}</select>` : `<strong>${esc(projectName(doc.project))}</strong>`}
           <span class="docs-version docs-muted" role="status"></span>
+          ${!doc.id && doc.can_edit ? '<button type="button" class="doc-local" data-doc="drafts" title="查看此浏览器中的草稿" hidden></button>' : ""}
           ${doc.id && !historical ? '<button type="button" class="doc-stream" data-doc="connection" disabled></button>' : ""}
         </div>
         <div class="docs-row doc-actions">
@@ -643,6 +673,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       <div class="doc-options" hidden>
         ${doc.id && !historical ? button("history","历史版本") : ""}
         ${doc.id && doc.can_edit && !historical ? button("child","＋ 新建子文档") : ""}
+        ${doc.can_edit ? button("drafts","本机草稿") : ""}
         ${button("copy","复制 Markdown")}${button("download","下载 .md")}
       </div>
       </div>
@@ -651,7 +682,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
         <div class="docs-message" role="alert" hidden></div>
         <textarea rows="1" class="docs-title" aria-label="文档标题" placeholder="输入文档标题" ${doc.can_edit ? "" : "readonly"}>\n${esc(doc.title)}</textarea>
         <div class="docs-row docs-meta docs-muted">
-          ${doc.updated_by ? `<span class="doc-byline" title="最近编辑"><span aria-hidden="true">${esc(Array.from(doc.updated_by.split("·").at(-1).trim())[0] || "文")}</span>${esc(doc.updated_by)}</span>${esc(time(doc.updated_at))}` : data.offline ? "联网后可同步至项目" : "草稿仅在本页，保存后可在项目中查看"}
+          ${doc.updated_by ? `<span class="doc-byline" title="最近编辑"><span aria-hidden="true">${esc(Array.from(doc.updated_by.split("·").at(-1).trim())[0] || "文")}</span>${esc(doc.updated_by)}</span>${esc(time(doc.updated_at))}` : data.offline ? doc.id ? "联网后核对并同步" : "点保存到本机，联网后自动创建" : "本机草稿 · 保存后团队可见"}
           ${doc.source ? `<a href="#requirements/${encodeURIComponent(doc.source.requirement)}/${esc(doc.source.version)}">关联需求 ${esc(doc.source.requirement)} v${esc(doc.source.version)}</a>` : ""}
           <span class="docs-count"></span>
           ${doc.id && !historical && doc.can_edit ? `<label title="自动保存到项目，多人在线时加快同步"><input type="checkbox" class="dc-auto" ${automatic ? "checked" : ""}>自动保存</label>` : ""}
@@ -680,7 +711,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     if (!historical && doc.id) {
       startStream();
       if (!state.restoring) void cache();
-    }
+    } else if (dirty && !state.restoring) void cache();
   }
 
   function drawBlocks() {
@@ -779,7 +810,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     return false;
   }
 
-  function diagram(i, existing, template="blank") {
+  function diagram(i, existing, template="blank",resume=null) {
     if (state.busy || state.drawing || !doc || (!existing && !doc.can_edit)) return;
     if (!existing && (doc.blocks.filter(row => row.drawing).length >= 20 || doc.blocks.length >= maxBlocks))
       return errorMessage(new Error("每篇文档最多 20 幅图、200 个内容块"));
@@ -791,8 +822,14 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     const original = doc;
     try {
       const key=existing && doc.block_ids?.[i];
-      const canShare=key && doc.id && doc.can_edit && !state.dirty && !state.flight && !historical;
+      const canShare=key && doc.id && doc.can_edit && automatic && !resume && !state.dirty && !state.flight && !historical;
       const modal=openDrawing(find(".doc-graph-host"), existing ? doc.blocks[i].drawing : null, {
+        resume,
+        onDraft:canShare || !doc.can_edit ? undefined : graph=>{
+          if (!current() || doc!==original || !state.drawing) return;
+          state.boardDraft=graph ? {i,existing,graph} : null;
+          void cache();
+        },
         onLive:!canShare ? undefined : (graph,options)=>{
           if (!current() || doc?.id!==original.id || !doc.can_edit || !liveBoard()) return;
           const index=doc.block_ids.indexOf(key);
@@ -801,6 +838,10 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
           if (options?.conflict) {
             conflict=true;
             pending(base);
+            if (options.base && base.block_ids.includes(key)) {
+              base=structuredClone(base);
+              base.blocks[base.block_ids.indexOf(key)].drawing=options.base;
+            }
           } else if (JSON.stringify(doc.blocks[index].drawing)===JSON.stringify(graph)) return;
           doc.blocks[index]={...doc.blocks[index],drawing:graph};
           state.dirty=true;
@@ -827,6 +868,15 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
           state.drawing = false;
           const redraw=liveBoard();
           board=null;
+          state.boardDraft=null;
+          if (!redraw && !state.dirty) {
+            if (doc.id) void cache();
+            else if (doc.local_id) {
+              void dropDraft(data,doc.local_id);
+              delete doc.local_id;
+              setRoute("new");
+            }
+          }
           if (current()) {
             if (redraw) {
               drawBlocks();
@@ -837,7 +887,8 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
           }
         },
       });
-      if (canShare) board={key,dialog:modal};
+      board={key,dialog:modal};
+      connection();
     } catch(error) {
       state.drawing = false;
       errorMessage(error);
@@ -863,7 +914,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   function discard() {
     if (!state.dirty && !state.noteDirty) return true;
     if (!window.confirm("还有未保存的内容，确定放弃这些更改？")) return false;
-    if (state.dirty && doc?.id) void dropDraft(data,doc.id);
+    if (state.dirty && doc) void dropDraft(data,doc.id || doc.local_id);
     return true;
   }
 
@@ -892,6 +943,11 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     state.busy = busy;
     if (!doc) return;
     if (!busy && state.deferred) schedule();
+    if (!busy && state.resumeBoard) {
+      const resume=state.resumeBoard;
+      state.resumeBoard=null;
+      resume();
+    }
     if (!busy) drain();
     work.querySelectorAll("textarea").forEach(field => { field.readOnly = busy || !doc.can_edit; });
     if (busy && document.activeElement === area(index) && document.activeElement.isContentEditable)
@@ -904,23 +960,57 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     status();
   }
 
+  function scopePayload(value) {
+    return value.id ? {document:value.id,edit_token:value.edit_token} :
+      {create_token:data.document_create_tokens?.[value.project]};
+  }
+
+  // Persist the exact request before sending. A retry must not include
+  // keystrokes that followed the original submission.
+  async function prepareWrite(payload,valid) {
+    const queued=!doc.id && (state.publish || localProject(doc.local_id));
+    const checkpoint=async()=>{
+      const persisted=await cache();
+      if (!persisted && queued && valid())
+        throw new Error("本机保存失败，已暂停创建。请腾出空间后重试或下载备份。");
+    };
+    state.pendingWrite=structuredClone(payload);
+    await checkpoint();
+    if (!valid()) return;
+    if (images.needsUpload(state.pendingWrite)) {
+      const resolved=await images.resolve(state.pendingWrite,(action,args)=>{
+        if (!valid() || doc.project!==args.project || state.stale) throw new Error("文档授权已变化");
+        return api(action,{...args,...scopePayload(doc)});
+      });
+      if (!valid()) return;
+      state.pendingWrite=resolved;
+      images.apply(doc);
+      await checkpoint();
+    }
+    if (valid()) return state.pendingWrite;
+  }
+
   async function request(action, payload, success) {
     if (state.busy || !current()) return;
     if (state.flight) return notify("正在同步正文，请稍候");
     state.action = action;
     lock(true);
     try {
-      if (action==="save_document" && payload.document) {
-        state.pendingWrite=structuredClone(payload);
-        await cache();
-        if (!current() || !state.pendingWrite) return;
+      if (action==="save_document") {
+        const session=doc;
+        payload=await prepareWrite(payload,()=>current() && session===doc && !state.stale);
+        if (!payload) return;
       }
       const result = await api(action, payload);
       if (current()) {
-        if (action==="save_document") state.pendingWrite=null;
+        if (action==="save_document") {
+          state.pendingWrite=null;
+          state.retry=0;
+          state.publish=false;
+        }
         const alert = work.querySelector(".docs-message");
         if (alert) alert.hidden = true;
-        await success(result);
+        await success(result,payload);
       }
     } catch (error) {
       if (!current()) return;
@@ -932,10 +1022,15 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
         dialog.close();
         blank(error.message);
       } else {
-        if (action==="save_document" && doc.id) {
+        if (action==="save_document") {
           if (expired(error)) return;
-          if (error.status && error.status<500) state.pendingWrite=null;
-          else state.deferred=true;
+          if (error.status && error.status<500) {
+            state.pendingWrite=null;
+            state.publish=false;
+          } else {
+            state.deferred=true;
+            state.retry=Math.min(20000,(state.retry || 700)*2);
+          }
           void cache();
         }
         if (error.status === 409 && action === "save_document" && doc.id) {
@@ -984,17 +1079,50 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     const grant={edit_token:result?.edit_token};
     const value={comments:[],history:[],review:{},...result,...draft.doc,...grant};
     state.restoring=true;
+    images.restore(draft.media,draft.doc.project);
     show(value,draft.dirty || !!draft.pending);
+    state.publish=!!draft.publish;
+    state.boardDraft=draft.board;
+    state.stored=true;
     automatic=draft.automatic;
     if (find(".dc-auto")) find(".dc-auto").checked=automatic;
     state.restoring=false;
     base={...draft.base,...grant};
     if (draft.pending) state.pendingWrite={...draft.pending,document:value.id,project:value.project,source:value.source,
-      ...grant,coedit:true,document_proof:data.document_proof};
+      ...scopePayload(value),coedit:!!value.id,document_proof:data.document_proof,
+      ...(!value.id && value.pendingCatalog ? {catalog:value.pendingCatalog} : {}),
+      ...(!value.id && value.parentRef ? {parent:value.parentRef,parent_token:value.parentToken} : {})};
+    conflict=!!draft.conflict;
+    if (conflict && result) pending(result);
     if (result) {
       notify("已恢复本机草稿，正在核对服务器版本。");
       if (!automatic && result.version>base.version) pending(result);
-    } else connection("offline");
+    } else if (data.offline) connection("offline");
+    else notify("已恢复本机草稿");
+    connection();
+    if (draft.board) {
+      const {i,existing,graph}=draft.board;
+      if (state.busy) state.resumeBoard=()=>diagram(i,existing,"blank",graph);
+      else diagram(i,existing,"blank",graph);
+    } else if (!doc.id && !data.offline && (state.pendingWrite || state.publish)) schedule();
+  }
+
+  async function recoverNew(id) {
+    const project=localProject(id);
+    lock(true);
+    try {
+      const draft=await recoverDraft(data,id,data.document_create_tokens?.[project]);
+      if (!current()) return;
+      if (!draft) return blank("本机草稿不可用或授权已变化，请检查原浏览器和账号。");
+      if (draft.doc.parentRef) {
+        const parent=await api("get_document",{document:draft.doc.parentRef.document});
+        if (!await matchesGrant(parent.edit_token,draft.parentGrant)) return blank("上级文档授权已变更，已阻止恢复。");
+        draft.doc.parentToken=parent.edit_token;
+      }
+      if (current()) restore(draft,null);
+    } catch (error) {
+      if (current() && !expired(error)) blank(error.message);
+    } finally { if (current()) lock(false); }
   }
 
   function open(id, version, blockId) {
@@ -1006,8 +1134,10 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       if (narrow()) find(".docs").classList.remove("is-toggled");
       setRoute(encodeURIComponent(result.id) + (version ? "/v/"+version : blockId ? "/block/"+blockId : ""));
       resetCollaboration();
-      if (restored && (restored.dirty || restored.pending)) restore(restored,result);
-      else show(result, false, !!version);
+      if (restored && (restored.dirty || restored.pending || restored.board)) restore(restored,result);
+      else {
+        show(result, false, !!version, restored?.media);
+      }
       if (blockId) locateBlock(blockId);
     });
   }
@@ -1064,11 +1194,16 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
 
   function save(autosave = false) {
     if (state.busy || blocked() || !state.dirty || !doc?.can_edit) return;
-    if (doc.id && disconnected()) {
-      if (!autosave) void cache()?.then(ok=>notify(ok ? "草稿已保存到本机，请保持此标签页打开。" : "无法写入本机，请复制或下载文档。",!ok));
+    if (disconnected()) {
+      if (!autosave) {
+        if (!doc.id && doc.title.trim() && doc.blocks.some(item=>embedded(item) || item.text.trim())) state.publish=true;
+        void cache()?.then(ok=>notify(ok ? (state.publish ? "已存本机，联网核对权限后自动创建。" :
+          "已保存本机草稿，可关闭浏览器后继续。") : "无法写入本机，请复制或下载文档。",!ok));
+      }
       return;
     }
     if (state.flight) return;
+    if (conflict && remote) return compare();
     if (state.stale) throw new Error("编辑授权或文档状态已改变，请先保留草稿并重新打开文档。");
     const {id, title, project, blocks, version, source} = doc;
     if (!title.trim() || chars(title) > 100 || /[\r\n]/.test(title)) {
@@ -1091,11 +1226,25 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       ...(!id && doc.pendingCatalog ? {catalog:doc.pendingCatalog} : {}),
       ...(!id && doc.parentRef ? {parent:doc.parentRef,parent_token:doc.parentToken} : {}),
       ...(id && doc.block_ids ? {block_ids:doc.block_ids} : {})};
-    if (state.pendingWrite) return publishText(state.pendingWrite);
-    if (id) payload.mutation_id=crypto.randomUUID();
+    if (id && state.pendingWrite) return publishText(state.pendingWrite);
+    payload.mutation_id=crypto.randomUUID();
+    if (!id) payload.create_token=data.document_create_tokens?.[project];
     if (id && autosave) return publishText(payload);
-    return request("save_document", payload, result => {
-      update(result);
+    return request("save_document", state.pendingWrite || payload, (result,sent) => {
+      const localKey=doc.local_id;
+      const newer=!id && (doc.title!==sent.title || JSON.stringify(doc.blocks)!==JSON.stringify(sent.blocks));
+      // A lost creation response can be followed by more input. Apply the
+      // returned IDs and send the tail as an edit to that same document.
+      if (newer) {
+        const local={...result,title:doc.title,blocks:doc.blocks,block_ids:doc.blocks.map((row,i)=>
+          row.type===sent.blocks[i]?.type ? result.block_ids[i] : null)};
+        update(result,false,local);
+        state.deferred=true;
+      } else update(result);
+      if (localKey) void cache()?.then(async ok=>{
+        if (ok) await dropDraft(data,localKey);
+        if (current()) connection();
+      });
       if (result.merged || !autosave) notify((result.merged ? "已合并并保存 v" : "已保存 v") + result.version);
     });
   }
@@ -1183,7 +1332,8 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   function resetCollaboration() {
     state.stream?.close();
     state.streamId=state.stream=state.pendingWrite=null;
-    state.resume=state.flushBoard=false;
+    state.resume=state.flushBoard=state.publish=false;
+    state.boardDraft=null;
     state.connection=data.offline ? "offline" : "connecting";
     state.stored=lastCursor=undefined;
     needSync=false;
@@ -1210,14 +1360,13 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   // Keep the editor writable during co-editing. Acknowledgements belong only
   // to the page which sent them, never to a new page or a replacement session.
   async function publishText(payload) {
-    const session=doc, sent=structuredClone(payload);
+    const session=doc;
     const valid=()=>current() && session===doc && data===state.flight?.scope;
-    state.pendingWrite=sent;
     state.flight={session,scope:data};
     status();
     try {
-      await cache();
-      if (!valid()) return;
+      const sent=await prepareWrite(payload,valid);
+      if (!sent || !valid()) return;
       const saved=await api("save_document",sent);
       if (!valid()) return;
       state.pendingWrite=null;
@@ -1303,11 +1452,12 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     clearTimeout(state.timer);
     if (state.dirty) void cache();
     if (!state.dirty || conflict) state.flushBoard=false;
-    if (blocked() || (!automatic && !state.pendingWrite && !liveBoard() && !state.flushBoard) || !doc?.id || !state.dirty || composing ||
+    if (blocked() || (!automatic && !state.pendingWrite && !liveBoard() && !state.flushBoard) ||
+        (!doc?.id && !state.pendingWrite && !state.publish) || !state.dirty || composing ||
         conflict || historical || state.flight || state.stale || disconnected()) return;
     state.pause=false;
     state.firstInput ||= performance.now();
-    const delay=state.pendingWrite || state.flushBoard ? 100 : liveBoard() || peers?.length>1 ? Math.max(0,Math.min(340,900-(performance.now()-state.firstInput))) : 2500;
+    const delay=state.pendingWrite || state.flushBoard || state.publish ? 100 : liveBoard() || peers?.length>1 ? Math.max(0,Math.min(340,900-(performance.now()-state.firstInput))) : 2500;
     state.timer = setTimeout(() => {
       if (!current() || composing || conflict) return;
       if (state.busy || dialog.open) {
@@ -1635,7 +1785,10 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       if (doc.id || doc.source || doc.pendingCatalog || doc.parentRef || state.busy || !allowed.includes(node.value) || doc.blocks.some(b=>b.image)) {
         node.value = doc.project;
       } else if (node.value !== doc.project) {
+        if (state.pendingWrite) {node.value=doc.project; return notify("首次保存尚未确认，暂时不能切换项目。",true);}
         doc.project = filter.value = node.value;
+        images.reset();
+        if (state.dirty) void cache();
         // Undo must not restore uploads staged in a different project.
         clearChanges();
         status();
@@ -1657,13 +1810,54 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     }
   });
 
+  async function changeDraft(route,device) {
+    if (state.flight || state.busy || state.drawing || state.noteDirty) return notify("请先完成当前操作。",true);
+    if (!await flushDrafts()) return notify("草稿未能保存在本机，请先复制或下载。",true);
+    if (!current()) return;
+    dialog.close();
+    if (!device && route===location.hash && route!=="#documents/new") return;
+    selectDevice(device);
+    history.replaceState(null,"",route);
+    location.reload();
+  }
+
+  async function drafts() {
+    if (!await flushDrafts()) return notify("本机存储空间不足，请先下载备份。",true);
+    if (!current()) return;
+    const rows=await availableDrafts(data);
+    if (!current()) return;
+    const active=doc?.id || doc?.local_id;
+    modal("本机草稿",`<p class="local-tip">同一浏览器可续写，退出账号会清除本机副本。请仅在个人设备上使用。</p>
+      <div class="local-list">${rows.map(({id,title,updated,project,device})=>
+        `<button type="button" class="local-row" data-resume="${esc(id)}" data-device="${esc(device || "")}">
+          ${icon("page")}<span><strong>${esc(title)}</strong><small>${esc(projectName(project))} · ${esc(time(new Date(updated).toISOString()))}</small></span>
+          <em>${!device && id===active ? "当前" : id.startsWith("LOCAL-") ? "未创建" : "待同步"}</em>
+        </button>`).join("") || '<div class="local-empty">还没有待同步的草稿</div>'}</div>
+      <p class="local-tip">未同步的草稿保留 7 天。离线超过 8 小时后，需要先联网核对权限。</p>`,
+      '<button class="btn primary small" type="button" data-start-local>＋ 新建文档</button>');
+    for (const item of dialog.querySelectorAll("[data-resume]")) item.onclick=()=>{
+      if (!item.dataset.device && item.dataset.resume===active) dialog.close();
+      else void changeDraft(draftRoute(item.dataset.resume),item.dataset.device);
+    };
+    dialog.querySelector("[data-start-local]").onclick=()=>void changeDraft("#documents/new");
+  }
+
+  const events = new AbortController();
+  window.addEventListener("offline",()=>{if (doc && !doc.id) connection("offline");},{signal:events.signal});
+  window.addEventListener("online",()=>{
+    if (!current() || data.offline || !doc || doc.id) return;
+    connection("online");
+    if (state.publish || state.pendingWrite) schedule();
+  },{signal:events.signal});
+
   const commands = {
+    drafts,
     connection:()=>{
       if (remote && conflict) compare();
-      else if (data.offline) document.querySelector(".doc-offline-bar button")?.click();
+      else if (data.offline) document.querySelector('[data-local="retry"]')?.click();
       else state.stream?.connect();
     },
-    new:() => quickStart(), "new-board":() => quickStart(true),
+    new:() => state.dirty && disconnected() ? changeDraft("#documents/new") : quickStart(), "new-board":() => quickStart(true),
     templates:create, "pick-template":create, close:() => dialog.close(),
     sidebar:() => {
       const layout = find(".docs");
@@ -1761,7 +1955,9 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       return true;
     }
   };
-  const images = bindImages(root,embeddedControls);
+  const images = bindImages(root,{...embeddedControls,offline:disconnected,onMedia:()=>void cache(),
+    api:(action,args)=>api(action,action==="upload_document_image" ? {...args,...scopePayload(doc)} : args),
+    history:()=>[...changes.past,...changes.future]});
   const unbindTables = bindTables(root,embeddedControls);
   const unbindSelection = bindSelection(root,{...embeddedControls,
     onReplace(first,last,rows,caret) {
@@ -1793,7 +1989,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     state.action = "upload_document_image";
     lock(true);
     try {
-      const row = await uploadImage(file,doc.project,api);
+      const row = await images.add(file);
       if (!current() || doc !== original) return;
       lock(false);
       insertRow(i,row);
@@ -1872,7 +2068,6 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     onInsert:insert,
   });
 
-  const events = new AbortController();
   const dismissTools = event => {
     const target = event.target;
     if (!pop.contains(target)) pop.hidden = true;
@@ -2088,13 +2283,20 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   try {
     const [, ref, version, snapshot] = location.hash.split("/");
     const id = decodeURIComponent(ref || "");
-    if (id === "board" && canCreate) quickStart(true,version==="storeV2"?"storeV2":"blank");
+    if (!id && draftList(data).length) {
+      const recent=draftList(data)[0];
+      setRoute(draftRoute(recent.id).slice("#documents/".length));
+      if (recent.id.startsWith("LOCAL-")) void recoverNew(recent.id);
+      else open(recent.id);
+    }
+    else if (id === "board" && canCreate) quickStart(true,version==="storeV2"?"storeV2":"blank");
     else if (id.startsWith("REQ-")) start(data.requirements[id]?.project, "requirement", data.requirements[id], Number(version));
     else if (id && id !== "new") {
       if (version === "v" && !/^[1-9][0-9]*$/.test(snapshot)) throw new Error("历史版本编号无效");
       if (version === "block" && !/^[a-f0-9]{32}$/.test(snapshot || "")) throw new Error("内容块链接无效");
       open(id, version === "v" ? Number(snapshot) : undefined, version === "block" ? snapshot : undefined);
     }
+    else if (id==="new" && routeId() && !data.offline) void recoverNew(routeId());
     else if (id === "new" && canCreate) quickStart();
     else if (data.documents.length) open(data.documents[0].id);
     else blank();

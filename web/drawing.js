@@ -2,6 +2,7 @@ import {LIMIT,frame,bounds,expanded,members,inside,groupNodes,subset,duplicate,t
 import {orderBoard} from "./order-board.js";
 import {shapes,shapeGlyphs,shapeGroups,outline,caption,endpoint} from "./drawing-shapes.js";
 import {edgeGeometry} from "./drawing-routes.js";
+import {drawingSession} from "./drawing-live.js";
 
 // One portable model drives the editor, the embedded preview and the exported SVG.
 // Only validated geometry, fixed paints and XML-escaped text reach the SVG.
@@ -252,7 +253,7 @@ function lineTools() {
 }
 
 const templates={blank:"空白画板",flow:"流程图",mind:"思维导图",storeV2:"门店部分取消 v2 · 完整流程",store:"门店部分取消 · 简图"};
-function layout(readonly,eligible) {
+function layout(readonly,eligible,privateDraft) {
   const tool=name=>button(name,shapes[name]);
   return `<header>
     <div class="draw-name">${icon("drawing")}<strong>画板</strong>
@@ -262,12 +263,14 @@ function layout(readonly,eligible) {
       </select>`}
       <span class="draw-count"></span>
     </div><div class="draw-actions">
-      ${eligible?`<button class="draw-live" type="button" data-draw="live" disabled aria-pressed="false"
-        aria-label="实时协作" title="开启后，当前画板的修改会自动保存并同步给协作者">
-        ${icon("live")}<span aria-live="polite">实时协作</span></button>`:""}
+      ${eligible?`<button class="draw-sync draw-live" type="button" data-draw="live" aria-pressed="true"
+        aria-label="实时协作" title="实时协作已开启，修改会自动同步给协作者">
+        ${icon("live")}<span aria-live="polite">已同步</span></button>`:
+        privateDraft?`<button class="draw-sync draw-draft" type="button" data-draw="draft" aria-label="画板草稿"
+          title="应用到文档之前，修改仅在本机可见"><span aria-live="polite">本地草稿</span></button>`:""}
       ${readonly?"":`<div class="draw-history">${button("undo","撤销",true)}${button("redo","重做",true)}</div>`}
       ${button("download","下载 SVG")}
-      ${!readonly?'<button type="button" data-draw="apply" title="应用到文档 (⌘ / Ctrl + Enter)">应用到文档</button>':""}
+      ${!readonly?`<button type="button" data-draw="apply" title="${eligible?"返回文档":"应用到文档"} (⌘ / Ctrl + Enter)">${eligible?"完成":"应用到文档"}</button>`:""}
       ${button("close","关闭画板",true)}
     </div></header>
     <div class="draw-stage">
@@ -318,32 +321,52 @@ function layout(readonly,eligible) {
     </div>`;
 }
 
-export function openDrawing(root,drawing,{readonly=false,onApply,onClose,onLive,template="blank"}={}) {
+export function openDrawing(root,drawing,{readonly=false,onApply,onClose,onLive,onDraft,resume,template="blank"}={}) {
   let model = drawing ? structuredClone(validateDrawing(drawing)) : drawingTemplate(template);
   const initial=JSON.stringify(model), undo=[], redo=[];
+  // A restored private edit stays separate from the document until applied.
+  // Keep the original graph as the baseline for the discard confirmation.
+  if (resume && !readonly) model=structuredClone(validateDrawing(resume));
   const dialog=document.createElement("dialog");
   dialog.className="draw-dialog";
   dialog.setAttribute("aria-label","文档画板");
-  const eligible=!readonly && !!drawing && typeof onLive==="function";
+  const eligible=!readonly && !resume && !!drawing && typeof onLive==="function";
+  const privateDraft=!readonly && !eligible && typeof onDraft==="function";
   let live=null, composing=false;
-  dialog.innerHTML=layout(readonly,eligible);
-  dialog.liveEnabled=()=>!!live?.active();
+  dialog.innerHTML=layout(readonly,eligible,privateDraft);
+  dialog.liveEnabled=()=>!!live;
   dialog.liveBusy=()=>!!live?.busy();
-  dialog.snapshot=()=>structuredClone(drag?.before || model);
+  dialog.snapshot=()=>{
+    if (live) return live.snapshot();
+    if (privateDraft) return JSON.parse(lastDraft);
+    return structuredClone(drag?.before || model);
+  };
   const find=selector=>dialog.querySelector(selector);
   const control=action=>find(`[data-draw="${action}"]`);
   const canvas=find(".draw-canvas"), scene=find(".draw-scene"), input=find(".draw-label");
   const inline=find(".draw-inline"), menu=find(".draw-template"), ports=find(".draw-ports");
   const palette=find(".draw-palette"), ends=find(".draw-ends");
   let chooser=null, redirect=null;
-  const tell=(message,alert=false)=>{
+  const tell=(message,alert=false,detail=false)=>{
     const status=find('[role="status"]');
     status.textContent=message;
     status.classList.toggle("draw-warning",alert);
+    status.classList.toggle("draw-detail",detail && !alert);
   };
   const nodeById=id=>model.nodes.find(n=>n.id===id);
   const chosen=()=>typeof selected==="number"?model.edges[selected]:nodeById(selected);
   let selected=null, connecting=false, drag=null, typing=false, clipboard=null, hand=false, space=false;
+  const unsettled=()=>!!drag || composing || model.nodes.some(n=>!n.label.trim());
+  let lastDraft=resume ? JSON.stringify(model) : initial;
+  function changed() {
+    if (live) return live.changed();
+    if (!privateDraft || unsettled() || !dialog.open) return;
+    const snapshot=JSON.stringify(model);
+    if (snapshot===lastDraft) return;
+    const graph=model.nodes.length && (!drawing || snapshot!==initial) ? structuredClone(validateDrawing(model)) : null;
+    lastDraft=snapshot;
+    onDraft(graph);
+  }
   let scale=1, tx=0, ty=0, fitted=true;
   const zoomLimits=[.02,5];
   const extent={},handles=find(".draw-frame"),rubber=find(".draw-rubber"),guides=find(".draw-guides");
@@ -508,13 +531,12 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,onLive,
     dialog.querySelectorAll("[data-color]").forEach(btn=>{
       btn.setAttribute("aria-pressed",String(item?.color===btn.dataset.color));
     });
-    if (eligible && live) control("live").disabled=!model.nodes.length;
     tell(redirect ? `选择新的${redirect==="from"?"起点":"终点"} · Esc 取消` :
       connecting ? item?.kind?"选择终点，或点空白处添加下一步":"请选择连线起点" :
       multi()?"拖动一起移动 · Ctrl / ⌘ + G 组合 · Shift 点选增减" :
       item?.kind?"点 ＋ 选下一步 · 拖边角缩放 · Alt 暂停吸附" :
         item?"拖动两端改接 · 双击连线写说明":"拖动框选 · 空格拖动平移 · 滚轮缩放 · 双击写字");
-    live?.changed();
+    changed();
   }
 
   function checkpoint(before=model) {
@@ -710,6 +732,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,onLive,
     focus();
   }
   function finish(apply) {
+    if (composing || drag) return;
     if (dialog.liveEnabled()) {
       live.changed();
       if (live.conflicted() && !window.confirm("画板有未同步的修改，返回文档对照处理？")) return;
@@ -718,7 +741,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,onLive,
     observer.disconnect();
     dialog.close();
     root.replaceChildren();
-    onClose?.();
+    onClose?.({applied:apply});
   }
   function pasteNodes(piece) {
     try {
@@ -756,19 +779,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,onLive,
       return;
     }
     if (readonly) return;
-    if (name==="live") {
-      if (dialog.liveEnabled()) return tell(control("live").title,live.conflicted());
-      if (!live) return;
-      live.start();
-      if (!dialog.liveEnabled()) return;
-      control("live").setAttribute("aria-pressed","true");
-      control("apply").textContent="完成";
-      control("apply").title="返回文档 (⌘ / Ctrl + Enter)";
-      const blank=menu.querySelector('option[value="blank"]');
-      if (blank) blank.disabled=true;
-      focus();
-      return draw();
-    }
+    if (name==="live" || name==="draft") return tell(control(name).title,control(name).classList.contains("draw-live-conflict"),true);
     if (name==="apply") return finish(true);
     if (name==="library" || name==="change" || name==="insert") return openPalette(name,{keyboard});
     if (name==="reverse") return adjust("reverse");
@@ -829,7 +840,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,onLive,
   dialog.addEventListener("click",event=>{
     event.stopPropagation();
     const btn=event.target.closest("button");
-    if (!btn || btn.disabled || drag) return;
+    if (!btn || btn.disabled || drag || composing) return;
     if (btn.dataset.port || btn.dataset.end) {
       // Mouse and touch already went through pointerup. A keyboard click has no pointer.
       if (!event.detail && !readonly) {
@@ -860,7 +871,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,onLive,
       draw();
       return;
     }
-    if (drag || event.isComposing || event.keyCode===229) return;
+    if (drag || composing || event.isComposing || event.keyCode===229) return;
     const key=event.key;
     const mod=event.metaKey || event.ctrlKey;
     if (chooser) {
@@ -933,7 +944,7 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,onLive,
     if (space && event.key===" ") {space=false; draw();}
   });
   if (!readonly) {
-    menu.value=drawing?"":template;
+    menu.value=drawing || resume?"":template;
     menu.addEventListener("focus",()=>closePalette(false));
     menu.onchange=()=>{closePalette();useTemplate(menu.value);};
     input.addEventListener("focus",()=>closePalette(false));
@@ -952,11 +963,21 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,onLive,
       };
       field.addEventListener("input",event=>{
         event.stopPropagation();
-        if (!event.isComposing) commitLabel();
+        if (!event.isComposing && !composing) commitLabel();
       });
-      // Chrome can send the last input with isComposing=true and no input after compositionend.
-      field.addEventListener("compositionstart",()=>{composing=true;});
-      field.addEventListener("compositionend",()=>{composing=false;commitLabel();live?.changed();});
+      // The board queues incoming revisions while composing. Don't suspend
+      // the document stream or cancel the previous completed edit's save.
+      field.addEventListener("compositionstart",event=>{
+        event.stopPropagation();
+        composing=true;
+      });
+      field.addEventListener("compositionend",event=>{
+        event.stopPropagation();
+        composing=false;
+        // Chrome may not send a final non-composing input.
+        commitLabel();
+        changed();
+      });
       field.addEventListener("blur",()=>{
         if (field===inline) inline.hidden=true;
         if (typing && chosen()?.kind && !chosen().label.trim()) {
@@ -1231,37 +1252,39 @@ export function openDrawing(root,drawing,{readonly=false,onApply,onClose,onLive,
     if (fitted) fit(); else view();
     if (chooser) placePalette();
   });
+  function syncStatus(message,failed=false) {
+    const button=control(eligible?"live":"draft");
+    const hint=eligible?"实时协作已开启。需要手动应用时，请先回到文档关闭自动保存。":
+      "点击「应用到文档」后，画板才会加入文档。";
+    const failure=eligible ? message : "本机保存失败。请保留此页，并下载 SVG 备份。";
+    button.title=failed ? failure : message+" · "+hint;
+    button.classList.toggle("draw-live-conflict",failed);
+    button.classList.toggle("draw-live-wait",/等待|离线|正在同步|保存中|连接|重试|待同步|未同步/.test(message));
+    button.querySelector("span").textContent=failed && eligible ? "同步冲突" : message;
+    if (failed) tell(button.title,true);
+  }
+  if (eligible) {
+    // Install before the first paint so a fast edit or an incoming revision
+    // cannot slip between opening the board and joining the document.
+    live=drawingSession({initial:drawing,read:()=>model,busy:unsettled,
+      undo,redo,onLive,install:installRevision,notify:syncStatus});
+    dialog.receive=live.receive;
+    dialog.liveStatus=live.status;
+    menu.querySelector('option[value="blank"]').disabled=true;
+    syncStatus("已同步");
+  } else if (privateDraft) {
+    dialog.draftStatus=syncStatus;
+    // A direct link can create a complete template without an input event.
+    // Wait until the caller has attached the dialog to its document state.
+    if (!drawing && !resume && model.nodes.length) queueMicrotask(()=>{
+      if (dialog.open && lastDraft===initial) onDraft(JSON.parse(lastDraft));
+    });
+  }
   root.replaceChildren(dialog);
   dialog.showModal();
   draw();
   fit();
   observer.observe(canvas);
-  if (eligible) {
-    let pending;
-    dialog.receive=(graph,options)=>{pending=[graph,options];return true;};
-    dialog.liveStatus=()=>{};
-    // Standalone drawing tools and private drafts need no collaboration module.
-    import("./drawing-live.js").then(({drawingSession})=>{
-      if (!dialog.open) return;
-      live=drawingSession({
-        initial:drawing, read:()=>model,
-        busy:()=>!!drag || composing || model.nodes.some(n=>!n.label.trim()),
-        undo,redo,onLive,install:installRevision,
-        notify(message,conflict){
-          const button=control("live");
-          button.title=message;
-          button.classList.toggle("draw-live-conflict",conflict);
-          button.classList.toggle("draw-live-wait",/等待|离线|正在同步|保存中|连接|重试|待同步|草稿|未同步/.test(message));
-          button.querySelector("span").textContent=conflict?"同步冲突":message;
-          if (conflict) tell(message,true);
-        },
-      });
-      dialog.receive=live.receive;
-      dialog.liveStatus=live.status;
-      if (pending) live.receive(...pending);
-      control("live").disabled=!model.nodes.length;
-    }).catch(()=>tell("实时协作暂不可用，仍可手动应用画板。",true));
-  }
   return dialog;
 
   function installRevision({graph,nodeId}) {

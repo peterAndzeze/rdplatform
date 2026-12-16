@@ -35,3 +35,13 @@ test("身份、权限、文档归属或可见范围变化，不能继续显示�
   assert.equal(canKeepDocumentDraft(editor,{...data},updated),false);
   assert.equal(canKeepDocumentDraft({...editor,dirty:false},data,updated),false);
 });
+
+test("撤权后重新授权不得沿用旧授权的新稿", () => {
+  const {data,editor,updated}=fixture();
+  delete editor.draft.id;
+  data.document_create_tokens={orders:"before"};
+  updated.document_create_tokens={orders:"after"};
+  assert.equal(canKeepDocumentDraft(editor,data,updated),false);
+  updated.document_create_tokens.orders="before";
+  assert.equal(canKeepDocumentDraft(editor,data,updated),true);
+});

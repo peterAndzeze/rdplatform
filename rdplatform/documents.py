@@ -50,8 +50,18 @@ SUMMARY = f"""SELECT {SUMMARY_COLUMNS} FROM project_documents d JOIN document_ve
     WHERE d.workspace=?"""
 
 
+def _create_token(db, state, actor, project):
+    # Independent of the document tree. A different project, principal or
+    # grant generation must not inherit an outstanding creation request.
+    claim = [actor.workspace, project, access.subject(db, state, actor, project),
+             access.project_repositories(state["projects"][project])]
+    return sha256(json.dumps(claim, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def workspace_view(db, state, actor):
-    return {**library.view(db, state, actor, workspace=True),
+    view = library.view(db, state, actor, workspace=True)
+    return {**view, "document_create_tokens": {
+                project: _create_token(db, state, actor, project) for project in view["document_projects"]},
             "document_unread": document_mentions.unread(db, state, actor)}
 
 
@@ -184,6 +194,20 @@ def _save(db_store, db, state, actor, payload):
     return item
 
 
+def _offline_scope(db, state, actor, payload):
+    project = payload.get("project")
+    _require(state, actor, project)
+    identifier = payload.get("document")
+    if identifier is None:
+        if payload.get("create_token") != _create_token(db, state, actor, project):
+            raise PlatformError("新建文档的项目授权已变化，请重新核对权限", 409)
+    else:
+        head = _head(db, state, actor, identifier)
+        if head["project"] != project or not payload.get("edit_token"):
+            raise PlatformError("请重新打开文档确认编辑权限", 409)
+        library.check_token(db, state, actor, head, payload)
+
+
 def _save_once(store, db, state, actor, payload):
     """Bind an uncertain save to one immutable result in the same write transaction."""
     if "mutation_id" not in payload:
@@ -193,10 +217,7 @@ def _save_once(store, db, state, actor, payload):
             r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", operation):
         raise PlatformError("保存编号无效，请重新核对草稿", 400)
     identifier = payload.get("document")
-    head = _head(db, state, actor, identifier)
-    if not payload.get("edit_token"):
-        raise PlatformError("请重新打开文档确认编辑权限", 409)
-    library.check_token(db, state, actor, head, payload)
+    _offline_scope(db, state, actor, payload)
     key = actor.workspace, actor.identity, operation
     # A directory refresh is unrelated to the content of the retry.
     body = {k: v for k, v in payload.items() if k != "document_proof"}
@@ -204,16 +225,21 @@ def _save_once(store, db, state, actor, payload):
     receipt = db.execute("""SELECT id,fingerprint,version FROM document_save_receipts
                             WHERE workspace=? AND principal=? AND operation=?""", key).fetchone()
     if receipt:
-        if receipt[:2] != (identifier, digest):
+        if receipt[1] != digest or identifier is not None and receipt[0] != identifier:
             raise PlatformError("同一保存编号的内容已变化，请核对本地草稿", 409)
         # Never replay other authors' intervening changes as this user's ack.
         # The editor fetches the newer head by version after acknowledging.
-        saved = _read(db, state, actor, identifier, receipt[2])
+        if identifier is None:
+            generation, = db.execute("SELECT generation FROM document_layout WHERE workspace=? AND id=?",
+                                     (actor.workspace, receipt[0])).fetchone()
+            if generation:
+                raise PlatformError("首次创建后文档状态已变化，请重新打开文档", 409)
+        saved = _read(db, state, actor, receipt[0], receipt[2])
         saved["replayed"] = True
         return saved
     saved = _save(store, db, state, actor, payload)
     db.execute("INSERT INTO document_save_receipts VALUES(?,?,?,?,?,?)",
-               (*key, identifier, digest, saved["version"]))
+               (*key, saved["id"], digest, saved["version"]))
     return saved
 
 
@@ -299,6 +325,9 @@ def apply(store, actor, action, payload):
             check = maintenance.refresh_actor if reading else maintenance.check_actor
             current = check(db, actor, registered=True)
             _require(state, current, payload.get("project"))
+            if not reading and ({"document", "create_token", "edit_token"} & payload.keys()):
+                _offline_scope(db, state, current, payload)
+                payload = {k: v for k, v in payload.items() if k not in {"document", "edit_token", "create_token"}}
             return (document_images.get if reading else document_images.upload)(db, current, payload)
         if action in document_mentions.ACTIONS:
             return document_mentions.apply(db, state, maintenance.refresh_actor(db, actor), action, payload, _head)

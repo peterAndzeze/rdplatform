@@ -10,7 +10,15 @@ const path=require("node:path");
     const page=await browser.newPage({viewport:{width:1440,height:940},locale:"zh-CN",hasTouch:true});
     page.setDefaultTimeout(5000);
     page.on("pageerror",e=>proof.errors.push(e.message));
-    page.on("dialog",dialog=>{proof.errors.push(dialog.message());void dialog.dismiss();});
+    let confirmDiscard=false;
+    page.on("dialog",dialog=>{
+      if (confirmDiscard && dialog.message()==="放弃这次画板修改？") {
+        confirmDiscard=false;
+        return void dialog.accept();
+      }
+      proof.errors.push(dialog.message());
+      void dialog.dismiss();
+    });
     const origin="http://127.0.0.1:8031";
     await page.route("**/*",route=>{
       const url=route.request().url();
@@ -21,9 +29,16 @@ const path=require("node:path");
         import {openDrawing} from "/drawing.js";
         window.board=(template,read=false)=>openDrawing(document.getElementById("root"),read?window.saved:null,
           {template,readonly:read,onApply:value=>window.saved=value});
+        window.privateBoard=(template,resume)=>{
+          window.drafts=[];
+          openDrawing(document.getElementById("root"),null,{
+            template,resume,onDraft:g=>window.drafts.push(g),
+            onApply:g=>window.applied=g,onClose:result=>window.closedBoard=result,
+          });
+        };
         window.board();
         </script>`});
-      for(const asset of ["styles.css","drawing.css","drawing.js","drawing-shapes.js","drawing-routes.js","drawing-workspace.js","order-board.js"]) {
+      for(const asset of ["styles.css","drawing.css","drawing.js","drawing-live.js","drawing-shapes.js","drawing-routes.js","drawing-workspace.js","order-board.js"]) {
         if(url===origin+"/"+asset) return route.fulfill({path:path.join(__dirname,"../web",asset)});
       }
       proof.unexpectedRequests.push(url);
@@ -343,6 +358,66 @@ const path=require("node:path");
     await btn("apply").tap();
     assert.equal(await page.evaluate(()=>window.saved.nodes[1].label),"触发退款");
     proof.ime=true;
+    // Unsaved boards emit valid snapshots for encrypted storage independently
+    // of applying them to a document. Selection and partial edits are private.
+    const drafts=()=>page.evaluate(()=>window.drafts);
+    await page.evaluate(()=>window.privateBoard("blank"));
+    assert.deepEqual(await drafts(),[]);
+    assert.equal(await btn("live").count(),0);
+    assert.ok(await board.evaluate(el=>el.querySelector("header").scrollWidth<=el.clientWidth+1));
+    await btn("rect").click();
+    const initialDrafts=await drafts();
+    assert.equal(initialDrafts.length,1);
+    await cdp.send("Input.imeSetComposition",{text:"cao",selectionStart:3,selectionEnd:3});
+    assert.equal(await inline.inputValue(),"cao");
+    assert.deepEqual(await drafts(),initialDrafts);
+    await cdp.send("Input.insertText",{text:"草稿"});
+    await inline.press("Enter");
+    const typed=await drafts();
+    assert.equal(typed.length,2);
+    assert.equal(typed[1].nodes[0].label,"草稿");
+    assert.deepEqual(typed[0],initialDrafts[0]);
+    const inspector=board.locator(".draw-label");
+    await inspector.fill("");
+    assert.deepEqual(await drafts(),typed);
+    assert.deepEqual(await board.evaluate(el=>el.snapshot()),typed[1]);
+    await inspector.press("Enter");
+    assert.deepEqual(await drafts(),typed);
+    await page.setViewportSize({width:1440,height:940});
+    await btn("fit").click();
+    const [mx,my]=await center(node("n1"));
+    await page.mouse.move(mx,my);
+    await page.mouse.down();
+    await page.mouse.move(mx+65,my+50,{steps:8});
+    assert.deepEqual(await drafts(),typed);
+    await page.keyboard.press("Escape");
+    await page.mouse.up();
+    assert.deepEqual(await drafts(),typed);
+    await drag([mx,my],[mx+65,my+50]);
+    const movedDrafts=await drafts();
+    assert.equal(movedDrafts.length,3);
+    assert.notEqual(movedDrafts[2].nodes[0].x,typed[1].nodes[0].x);
+    assert.equal(await page.evaluate(()=>window.applied),undefined);
+    await btn("remove").click();
+    assert.equal((await drafts()).at(-1),null);
+    await btn("close").click();
+    assert.deepEqual(await page.evaluate(()=>window.closedBoard),{applied:false});
+    const resume=()=>page.evaluate(graph=>window.privateBoard("blank",graph),movedDrafts[2]);
+    await resume();
+    assert.deepEqual(await board.evaluate(el=>el.snapshot()),movedDrafts[2]);
+    assert.deepEqual(await drafts(),[]);
+    confirmDiscard=true;
+    await btn("close").click();
+    assert.equal(confirmDiscard,false);
+    assert.equal(await page.evaluate(()=>window.applied),undefined);
+    await resume();
+    await btn("apply").click();
+    assert.deepEqual(await page.evaluate(()=>window.applied),movedDrafts[2]);
+    assert.deepEqual(await page.evaluate(()=>window.closedBoard),{applied:true});
+    await page.evaluate(()=>window.privateBoard("storeV2"));
+    assert.deepEqual(await drafts(),[await board.evaluate(el=>el.snapshot())]);
+    await btn("close").click();
+    proof.privateDraft=proof.resume=true;
     await cdp.detach();
     proof.touch=true;
     assert.deepEqual(proof.errors,[]);

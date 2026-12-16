@@ -193,7 +193,7 @@ function notify(message, failed = false) {
 
 async function api(path, body) {
   const response = await fetch(path, body === undefined ? {} : {
-    signal:["sync_document","save_document"].includes(body.action) ? AbortSignal.timeout(25000) : undefined,
+    signal:["sync_document","save_document","upload_document_image"].includes(body.action) ? AbortSignal.timeout(25000) : undefined,
     method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
   });
   const value = await response.json();
@@ -2721,7 +2721,7 @@ app.addEventListener("click", async (event) => {
     try {
       await api("/api/logout", {});
       history.replaceState(null, "", "#login");
-      await showLogin();
+      await showLogin({logout:true});
     } catch (error) {
       if (error.status === 401) await showLogin({expired:true});
       else notify("退出未完成，请重试。", true);
@@ -3182,7 +3182,8 @@ async function refreshWorkflows() {
     }
     const inDocuments = currentPage() === "documents";
     const scopeChanged = restricted && (JSON.stringify(effectiveScope(original)) !== JSON.stringify(effectiveScope(updated))
-      || inDocuments && JSON.stringify(original.document_projects) !== JSON.stringify(updated.document_projects));
+      || inDocuments && (JSON.stringify(original.document_projects) !== JSON.stringify(updated.document_projects) ||
+        JSON.stringify(original.document_create_tokens) !== JSON.stringify(updated.document_create_tokens)));
     if (scopeChanged) {
       void bindDrafts(updated);
       casePreview = null;
@@ -3243,9 +3244,9 @@ function clearWorkspace() {
   notification.textContent = "";
 }
 
-async function showLogin({expired = false} = {}) {
+async function showLogin({expired = false, logout = false} = {}) {
   clearWorkspace();
-  await purgeDrafts();
+  await purgeDrafts(!logout);
   app.setAttribute("aria-busy", "true");
   const config = await api("/api/enterprise/login").catch(() => null);
   if (data) return;

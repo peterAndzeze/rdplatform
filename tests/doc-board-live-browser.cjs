@@ -1,4 +1,4 @@
-// Two opted-in boards on one temporary document. Pause actual HTTP saves at
+// Two default-on boards on one temporary document. Pause actual HTTP saves at
 // deterministic boundaries, never replace a server response with a fixture.
 const assert=require("node:assert/strict");
 const {spawn}=require("node:child_process");
@@ -61,6 +61,12 @@ async function shot(page,name){
     el.querySelector("header").scrollWidth<=el.clientWidth+1),true);
   if(qa) await page.screenshot({path:path.join(qa,"board-live-"+name+".png"),animations:"disabled"});
 }
+async function reopen(page){
+  assert.equal(await page.evaluate(async()=> (await import("/doc-offline.js")).flushDrafts()),true);
+  const unload=dialog=>dialog.type()==="beforeunload" ? dialog.accept() : dialog.dismiss();
+  page.on("dialog",unload);
+  try {await page.reload();} finally {page.off("dialog",unload);}
+}
 (async()=>{
  try{
   const [bytes]=await Promise.race([once(server.stdout,"data"),once(server,"exit").then(()=>{throw Error("服务未启动")})]);
@@ -94,24 +100,50 @@ async function shot(page,name){
     await page.goto(origin+"/#documents/"+doc);
     await page.locator("[data-diagram]").click();
     await button(page,"live").waitFor();
-    assert.equal(await button(page,"live").getAttribute("aria-pressed"),"false");
+    assert.equal(await button(page,"live").getAttribute("aria-pressed"),"true");
+    assert.equal(await board(page).evaluate(el=>el.liveEnabled()),true);
+    assert.equal(await button(page,"apply").innerText(),"完成");
     return page;
   }
   [a,b]=await Promise.all(tokens.map(open));
-  phase="单独编辑和显式开启协作";
+  phase="已保存的画板默认协作，关闭自动保存后保留手动应用";
+  for(const page of [a,b]) await matching(page,"提交订单/审批/退款");
+  await button(a,"close").click();
+  await a.locator(".dc-auto").uncheck();
+  await a.locator("[data-diagram]").click();
+  assert.equal(await board(a).evaluate(el=>el.liveEnabled()),false);
+  assert.equal(await button(a,"live").count(),0);
+  assert.equal(await button(a,"apply").innerText(),"应用到文档");
   await edit(a,2,"本地试写");
+  await button(a,"draft").filter({hasText:/已存本机/}).waitFor();
   await button(a,"undo").click();
+  assert.equal(await node(a,2).locator("title").textContent(),"审批");
+  await edit(a,2,"本地放弃");
+  a.once("dialog",dialog=>dialog.accept());
+  await button(a,"close").click();
+  await a.locator(".dc-auto").check();
+  await a.locator("[data-diagram]").click();
   assert.equal((await read()).version,1);
   assert.equal(proof.saves.length,0);
-  await Promise.all([a,b].map(page=>button(page,"live").click()));
   for(const page of [a,b]) await matching(page,"提交订单/审批/退款");
-  proof.optIn=true;
+  proof.defaultOn=proof.manualDraft=true;
 
   phase="同一底稿并发改图，后到回执与后续输入";
   const aDone=gate(),bSent=gate(),bDone=gate(),continueB=gate();
   before=async who=>{if(who===1){bSent.resolve();await aDone.wait;} else await bSent.wait;};
   after=async who=>{if(who===0)aDone.resolve();else{bDone.resolve();await continueB.wait;}};
-  await Promise.all([edit(a,1,"提交退款申请"),edit(b,3,"退回原账户")]);
+  const cdp=await a.context().newCDPSession(a);
+  await node(a,1).click();
+  await label(a).focus();
+  await label(a).selectText();
+  await cdp.send("Input.imeSetComposition",{text:"tijiao",selectionStart:6,selectionEnd:6});
+  assert.equal(await board(a).evaluate(el=>el.liveBusy()),true);
+  assert.equal(await board(a).evaluate(el=>el.snapshot().nodes[0].label),"提交订单");
+  assert.equal(await label(a).inputValue(),"tijiao");
+  await Promise.all([cdp.send("Input.insertText",{text:"提交退款申请"}),edit(b,3,"退回原账户")]);
+  await label(a).press("Enter");
+  await cdp.detach();
+  proof.ime=true;
   await Promise.race([bDone.wait,b.waitForTimeout(11500).then(()=>{throw Error("没有收到两个并发版本")})]);
   await board(b).locator('[data-color="teal"]').click();
   before=after=null;
@@ -177,6 +209,70 @@ async function shot(page,name){
   await draft.locator(".docs-version").filter({hasText:"v10 · 已保存"}).waitFor();
   assert.equal((await read()).blocks[0].drawing.nodes[1].label,["财务确认","风控审查"][conflict]);
   proof.propertyChoice=true;
+
+  phase="输入法选字期间收到同一属性的更新，保留双方供对照";
+  const composing=[b,a][conflict];
+  await matching(composing,"订单退款申请/"+["财务确认","风控审查"][conflict]+"/退回原账户","teal");
+  await draft.locator(".dc-auto").check();
+  await draft.locator("[data-diagram]").click();
+  const ime=await composing.context().newCDPSession(composing);
+  await node(composing,1).click();
+  await label(composing).focus();
+  await label(composing).selectText();
+  await ime.send("Input.imeSetComposition",{text:"shenqing",selectionStart:8,selectionEnd:8});
+  await edit(draft,1,"线上申请");
+  await composing.locator(".docs-version").filter({hasText:"v11 · 已保存"}).waitFor();
+  assert.equal(await label(composing).inputValue(),"shenqing");
+  assert.equal(await board(composing).evaluate(el=>el.snapshot().nodes[0].label),"订单退款申请");
+  await ime.send("Input.insertText",{text:"本地申请"});
+  await ime.detach();
+  await button(composing,"live").filter({hasText:"冲突"}).waitFor();
+  assert.equal(await label(composing).inputValue(),"本地申请");
+  composing.once("dialog",dialog=>dialog.accept());
+  await button(composing,"apply").click();
+  await composing.locator("[data-doc=compare]").click();
+  const alternatives=composing.locator(".dc-compare pre");
+  await alternatives.first().waitFor();
+  assert.deepEqual(await alternatives.allTextContents(),["本地申请","线上申请"]);
+  const unchanged=await read();
+  assert.equal(unchanged.version,11);
+  assert.equal(unchanged.blocks[0].drawing.nodes[0].label,"线上申请");
+  proof.compositionConflict=true;
+
+  phase="重开后同版本的冲突仍须人工对照";
+  await reopen(composing);
+  await composing.locator("[data-doc=compare]").click();
+  await alternatives.first().waitFor();
+  assert.deepEqual(await alternatives.allTextContents(),["本地申请","线上申请"]);
+  assert.equal((await read()).version,11);
+  proof.conflictSurvivesReload=true;
+
+  phase="已保存文档中的独立画板草稿离线重开，再次编辑后恢复并主动放弃";
+  await button(draft,"close").click();
+  await draft.locator(".dc-auto").uncheck();
+  await draft.locator("[data-diagram]").click();
+  await draft.waitForFunction(()=>navigator.serviceWorker.controller);
+  await draft.context().setOffline(true);
+  await edit(draft,1,"离线画板草稿");
+  await button(draft,"draft").filter({hasText:"已存本机"}).waitFor();
+  await reopen(draft);
+  await draft.locator(".doc-offline-bar").filter({hasText:"离线编辑"}).waitFor();
+  assert.equal(await node(draft,1).locator("title").textContent(),"离线画板草稿");
+  assert.equal(await board(draft).evaluate(el=>el.liveEnabled()),false);
+  await edit(draft,1,"离线画板续写");
+  await button(draft,"draft").filter({hasText:"已存本机"}).waitFor();
+  await draft.context().setOffline(false);
+  await reopen(draft);
+  assert.equal(await node(draft,1).locator("title").textContent(),"离线画板续写");
+  assert.equal(await board(draft).evaluate(el=>el.liveEnabled()),false);
+  draft.once("dialog",dialog=>dialog.accept());
+  await button(draft,"close").click();
+  await reopen(draft);
+  await draft.locator("[data-diagram]").waitFor();
+  assert.equal(await board(draft).count(),0);
+  assert.equal(await draft.locator("[data-diagram] [data-node=n1] title").textContent(),"线上申请");
+  assert.equal((await read()).version,11);
+  proof.privateOfflineRecovery=true;
   assert.deepEqual(proof.errors,[]);
   assert.deepEqual(proof.blocked,[]);
   proof.passed=true;

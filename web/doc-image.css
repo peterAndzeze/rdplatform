@@ -5,6 +5,7 @@
 .di-open canvas[width="1"][height="1"]{height:2px}
 .di-state{display:block;padding:20px 4px;background:#f6f8fc;color:#73839c;font-size:13px}
 .di-state[hidden]{display:none}
+.di-local{display:block;width:fit-content;margin:8px auto 0;padding:2px 7px;border-radius:5px;background:#fff3da;color:#85520b;font-size:12px}
 .di-image:hover .di-open,.di-image:focus-within .di-open{outline:2px solid #a4bcfb;outline-offset:2px}
 .di-sizes{position:absolute;bottom:7px;left:50%;transform:translateX(-50%);display:flex;padding:3px;gap:2px;background:white;border:1px solid #e1e6f1;border-radius:8px;box-shadow:0 4px 18px #203b661f;opacity:0;pointer-events:none}
 .di-image:hover .di-sizes,.di-image:focus-within .di-sizes{opacity:1;pointer-events:auto}

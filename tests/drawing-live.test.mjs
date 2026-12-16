@@ -77,17 +77,18 @@ test("Undoing local input preserves other edits and doesn't revert a superseding
   assert.deepEqual(updated.redo,[edit(saved,2,{label:"检查"})]);
 });
 
-test("Private edits only publish after opt-in, stable edits publish once, remote edits never echo",()=>{
+test("A shared board is live from the first edit, opening and receiving revisions never echo",()=>{
   const original=base(), events=[];
-  let model=edit(original,0,{label:"待应用"}), dragging=false;
+  let model=base(), dragging=false;
   const session=drawingSession({initial:original,read:()=>model,install:({graph})=>{model=graph;},
     busy:()=>dragging,notify:()=>{},onLive:g=>events.push(g),undo:[],redo:[]});
   const saved=edit(original,1,{label:"仓储"});
   session.changed();
   session.receive(saved);
   assert.equal(events.length,0);
-  assert.equal(model.nodes[1].label,"节点2");
-  session.start();
+  assert.equal(model.nodes[1].label,"仓储");
+  model=edit(model,0,{label:"待应用"});
+  session.changed();
   assert.deepEqual(events,[edit(saved,0,{label:"待应用"})]);
   session.changed();
   assert.equal(events.length,1);
@@ -104,6 +105,7 @@ test("Private edits only publish after opt-in, stable edits publish once, remote
   session.receive(incoming);
   session.changed();
   assert.equal(events.length,1);
+  assert.deepEqual(session.snapshot(),updated);
   dragging=false;
   session.changed();
   assert.deepEqual(events[1],edit(incoming,0,{x:600}));
@@ -117,17 +119,17 @@ test("A conflict received mid-gesture is reported with the complete finished loc
   let model=base(), busy=false;
   const session=drawingSession({initial,read:()=>model,install:()=>assert.fail("conflicting local state replaced"),
     busy:()=>busy,notify:()=>{},onLive:(graph,options)=>events.push({graph,options}),undo:[],redo:[]});
-  session.start();
+  session.changed();
   busy=true;
   model=edit(model,1,{x:520});
   assert.equal(session.receive(edit(initial,1,{x:410})),true);
   assert.equal(session.busy(),true);
   session.changed();
-  assert.equal(events.length,1);
+  assert.equal(events.length,0);
   model=edit(model,1,{x:610,y:240});
   busy=false;
   session.changed();
-  assert.deepEqual(events[1],{graph:model,options:{conflict:true}});
+  assert.deepEqual(events,[{graph:model,options:{conflict:true,base:initial}}]);
   assert.equal(session.busy(),false);
   assert.equal(session.conflicted(),true);
   assert.equal(session.receive({...initial,extra:true}),false);
@@ -138,9 +140,9 @@ test("Deleted shape ids cannot be recycled onto a new node or a copied group",()
   const session=drawingSession({initial,read:()=>base(),install:()=>{},busy:()=>false,
     notify:()=>{},onLive:()=>{},undo:[],redo:[]});
   assert.notEqual(session.fresh("n2"),"n2");
-  assert.equal(session.fresh("n8"),"n8");
-  assert.notEqual(session.fresh("n8"),"n8");
-  session.start();
+  const first=session.fresh("n8");
+  assert.match(first,/^n[0-9]{8}$/);
+  assert.notEqual(session.fresh("n8"),first);
   const graph=extend(base(),"通知");
   session.identifyCopies({graph,copies:graph.nodes.slice(3)});
   const [a,b]=graph.nodes.slice(3);

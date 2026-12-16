@@ -67,6 +67,6 @@ export function streamBadge(button,{state,dirty,stored,conflict,writable}) {
   if (button.textContent!==text) button.textContent=text;
   button.disabled=!offline && !conflict;
   button.title=conflict ? "对照服务器版本与当前草稿" : offline ?
-    "点击重新连接。"+(stored===false ? "无法写入本机，请先复制或下载草稿。" : "请保持此标签页打开，恢复后核对权限再合并。") :
-    mode==="online" ? (stored===true ? "实时连接正常 · 可在本标签页离线续写" : "实时连接正常") : "正在核对服务器版本";
+    "点击重新连接。"+(stored===false ? "无法写入本机，请先复制或下载草稿。" : "本机加密保存，恢复后核对权限再合并。") :
+    mode==="online" ? (stored===true ? "实时连接正常 · 可在此浏览器离线续写" : "实时连接正常") : "正在核对服务器版本";
 }

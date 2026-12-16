@@ -177,11 +177,11 @@ export function rebaseDrawing({base,local,saved,ack,undo=[],redo=[]}) {
   } catch {return null;}
 }
 
-// Transport and offline persistence belong to the document. The editor owns
-// its viewport, gesture, focused label and local history across revisions.
+// A session is live from the first edit. Private boards don't create one.
+// Opening a shared board must never echo the initial graph back to the server.
 export function drawingSession({initial,read,busy,install,undo,redo,onLive,notify}) {
   let base=structuredClone(initial), mirrored=base;
-  let active=false, conflict=false, updating=false;
+  let conflict=false, updating=false;
   const queue=[];
   const allocated=new Set();
   function reserve(graph) {
@@ -227,10 +227,6 @@ export function drawingSession({initial,read,busy,install,undo,redo,onLive,notif
     try {validateDrawing(graph);} catch {return false;}
     reserve(graph);
     const update={saved:structuredClone(graph),ack:ack && structuredClone(ack)};
-    if (!active) {
-      queue.splice(0,queue.length,update);
-      return true;
-    }
     if (busy() || queue.length) {
       queue.push(update);
       return true;
@@ -241,8 +237,8 @@ export function drawingSession({initial,read,busy,install,undo,redo,onLive,notif
     return true;
   }
 
-  function changed(force=false) {
-    if (!active || updating || busy()) return;
+  function changed() {
+    if (updating || busy()) return;
     const graph=read();
     if (!graph.nodes.length || graph.nodes.some(n=>!n.label.trim())) return;
     while (queue.length) {
@@ -250,16 +246,15 @@ export function drawingSession({initial,read,busy,install,undo,redo,onLive,notif
       if (!apply(update)) {
         queue.length=0;
         // A gesture can finish after the document has accepted a revision.
-        // Preserve the completed local snapshot for its comparison dialog.
-        if (!force) {
-          mirrored=structuredClone(validateDrawing(read()));
-          onLive(structuredClone(mirrored),{conflict:true});
-        }
+        // Include the graph from before the conflicting revision or a
+        // comparison against the new document base would select ours silently.
+        mirrored=structuredClone(validateDrawing(read()));
+        onLive(structuredClone(mirrored),{conflict:true,base:structuredClone(base)});
         return false;
       }
       mirrored=base;
     }
-    if (!force && same(mirrored,read())) return;
+    if (same(mirrored,read())) return;
     mirrored=structuredClone(validateDrawing(read()));
     if (!conflict) status(same(mirrored,base) ? "已同步" : "等待同步");
     // The parent persists locally immediately and coalesces network writes.
@@ -270,11 +265,9 @@ export function drawingSession({initial,read,busy,install,undo,redo,onLive,notif
   // Never reuse an id from a deleted shape. While coediting, identical
   // untitled additions on two clients must also have distinct identities.
   function fresh(candidate) {
-    let id=candidate;
-    if (active || allocated.has(id)) {
-      do {id=candidate[0]+(10000000+crypto.getRandomValues(new Uint32Array(1))[0]%90000000);}
-      while (allocated.has(id));
-    }
+    let id;
+    do {id=candidate[0]+(10000000+crypto.getRandomValues(new Uint32Array(1))[0]%90000000);}
+    while (allocated.has(id));
     allocated.add(id);
     return id;
   }
@@ -286,11 +279,7 @@ export function drawingSession({initial,read,busy,install,undo,redo,onLive,notif
       const sets=new Map([...groups(copies).keys()].map(key=>[key,fresh(key)]));
       remap(graph,ids,sets);
     },
-    active:()=>active,conflicted:()=>conflict,busy:()=>active && (busy() || queue.length>0),
-    start(){
-      if (active || busy()) return;
-      active=true;
-      if (changed(true)===false) active=false;
-    },
+    conflicted:()=>conflict,busy:()=>busy() || queue.length>0,
+    snapshot:()=>structuredClone(mirrored),
   };
 }
