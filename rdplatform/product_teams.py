@@ -1,11 +1,9 @@
 """One product spans projects. Its team shares versioned work, never implicit grants."""
 
 from copy import deepcopy
-from hashlib import sha256
-import json
 from uuid import uuid4
 
-from . import access, document_review, team_evidence, workflow
+from . import access, document_review, team_evidence, team_memory, workflow
 from .domain import PlatformError, activity, entity, now, text
 
 REGISTER = "register_product"
@@ -13,7 +11,7 @@ LINK = "link_product_project"
 PREVIEW = "preview_team_outputs"
 SAVE = "save_team_output"
 DRAFT = "draft_team_output"
-ENVIRONMENT_ROLES = {"engineering", "qa"}
+ENVIRONMENT_ROLES = team_memory.PROTECTED
 
 
 def _plain(value, limit):
@@ -28,10 +26,6 @@ def _plain(value, limit):
 
 def _author(actor):
     return {"id": actor.identity, "name": actor.name}
-
-
-def _hash(value):
-    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _assigned(state, project):
@@ -68,9 +62,19 @@ def _team(state, actor, product):
     return {**product, "projects": projects, "positions": positions}
 
 
-def workspace(state, actor):
-    teams = [_team(state, actor, product) for product in state.get("product_teams", {}).values()]
-    return {"product_teams": [team for team in teams if team], "team_roles": deepcopy(team_evidence.ROLES)}
+def _library(db, state, actor, product):
+    return team_memory.Library(state, actor, product, lambda *args: _review_issue(db, state, actor, *args))
+
+
+def workspace(db, state, actor):
+    teams = []
+    for product in state.get("product_teams", {}).values():
+        if team := _team(state, actor, product):
+            memory = _library(db, state, actor, team)
+            team["reviews"] = memory.reviews
+            team["memory_revision"] = team_memory.digest([(r["digest"], r["current"]) for r in memory.items])
+            teams.append(team)
+    return {"product_teams": teams, "team_roles": deepcopy(team_evidence.ROLES)}
 
 
 def _register(state, actor, name, purpose, projects):
@@ -179,7 +183,9 @@ def _preview(db, state, actor, payload, *, scopes=None):
     latest = number == req["revisions"][-1]["number"]
     editable = latest and actor.role in {"owner", "editor"}
     environment = access.allowed(state, actor, project, environment="test")
-    proof = team_evidence.evidence(state, req, version)
+    library = _library(db, state, actor, product)
+    references = library.references(req, version)
+    proof = library.proof.get((req["id"], number)) or team_evidence.evidence(state, req, version)
     key = f"{req['id']}/{number}"
     ledger = state.get("team_outputs", {}).get(key, {})
     issue = _review_issue(db, state, actor, req, version, state.get("document_links", {}).get(key))
@@ -190,36 +196,39 @@ def _preview(db, state, actor, payload, *, scopes=None):
         if role in ENVIRONMENT_ROLES and not environment:
             stages.append(dict(role=role, revision=0, status="restricted", can_edit=False, can_share=False,
                                can_draft=False, draft_blocked="需本项目测试环境读取权限",
-                               blocked="需本项目测试环境读取权限", token="", suggestions={}, sources=[], history=[]))
+                               blocked="需本项目测试环境读取权限", token="", suggestions={}, sources=[], history=[],
+                               references=[], review_reason=""))
             continue
         record = proof[role]
         history = ledger.get(role, [])
-        last = history[-1] if history else None
         revision = len(history)
-        scope = _hash([state["workspace"], product["id"], project, req["id"], number, version["source"],
-                       template, record["fingerprint"]])
+        scope = team_memory.scope(state, product, req, version, template, record)
         if scopes is not None:
             scopes[role] = scope
-        status = last["status"] if last else "empty"
-        if last and (last["scope"] != scope or last["upstream"] != upstream or
-                     (status == "shared" and (issue or missing))):
-            status = "stale"
+        status, review = library.status.get((req["id"], number, role), ("empty", ""))
+        refs = references[role] if latest else []
         reason = (("历史版本只读" if not latest else "当前身份只读") if not editable else
                   issue or (f"请先共享最新的{missing}" if missing else ""))
         # Bind the form to the reviewer and to every preceding revision, even unpublished edits.
         staff = _drafters(state, project, template)
         draft_blocked = reason or ("" if staff else "请先为当前项目配置本岗 AI 员工的读取权限")
-        token = _hash([scope, revision, upstream, missing, subject, latest, staff, issue])
+        # A member may read test material while one of the drafting agents may not.
+        protected_history = bool(staff) and all(
+            access.employee_allowed(state, {"id": employee}, project, environment="test") for employee, _ in staff)
+        token = team_memory.digest([scope, revision, upstream, missing, subject, latest, staff, issue,
+                                    review, [team_memory.pin(item) for item in refs]])
         stages.append(dict(role=role, revision=revision, status=status, can_edit=editable,
                            can_share=not reason, blocked=reason, token=token,
                            can_draft=not draft_blocked, draft_blocked=draft_blocked,
                            suggestions=record["suggestions"], sources=record["sources"],
+                           references=refs, review_reason=review, protected_history=protected_history,
                            history=[{k: v for k, v in item.items() if k != "scope"} for item in history]))
         if status != "shared" and not missing:
             missing = template["output"]
         upstream.append(dict(role=role, revision=revision))
     return dict(product=product["id"], project=project, requirement=req["id"], version=number,
-                latest=latest, editable=editable, stages=stages)
+                latest=latest, editable=editable, stages=stages,
+                memory=dict(items=library.items, reviews=library.reviews))
 
 
 def preview(db, state, actor, payload):
@@ -230,7 +239,8 @@ def preview(db, state, actor, payload):
 
 def save(db, state, actor, payload):
     keys = {"requirement", "version", "role", "fields", "token", "expected_revision", "status"}
-    if payload.keys() != keys or payload["status"] not in ("draft", "shared"):
+    if (payload.keys() - {"reviewed"} != keys or payload["status"] not in ("draft", "shared")
+            or type(payload.get("reviewed", False)) is not bool):
         raise PlatformError("请核对产出内容和提交方式", 400)
     role, fields = payload["role"], payload["fields"]
     template = next((row for row in team_evidence.ROLES if row["id"] == role), None)
@@ -247,6 +257,9 @@ def save(db, state, actor, payload):
         raise PlatformError("版本、上游依据或授权已变化，请刷新后核对")
     if payload["status"] == "shared" and not stage["can_share"]:
         raise PlatformError(stage["blocked"])
+    review = stage["review_reason"]
+    if review and payload["status"] == "shared" and not payload.get("reviewed"):
+        raise PlatformError("引用依据已变更，请先复核团队知识再共享")
     values = {k: _plain(value, 2000) for k, value in fields.items()}
     if not any(values.values()) or (payload["status"] == "shared" and not all(values.values())):
         raise PlatformError("草稿至少填写一项，共享前请补全全部栏目", 400)
@@ -257,7 +270,10 @@ def save(db, state, actor, payload):
     if history and view["stages"][index]["status"] == payload["status"] and history[-1]["fields"] == values:
         raise PlatformError("内容已保存，无需重复提交")
     history.append(dict(revision=len(history)+1, status=payload["status"], fields=values, author=_author(actor),
-                        at=now(), scope=scope, upstream=upstream, sources=stage["sources"]))
+                        at=now(), scope=scope, upstream=upstream, sources=stage["sources"],
+                        references=[team_memory.pin(r) for r in stage["references"]],
+                        reviewed=bool(review and payload["status"] == "shared"),
+                        review_reason=review if payload["status"] == "draft" else ""))
     label = "已共享" if payload["status"] == "shared" else "草稿已保存"
     activity(state, template["output"] + label, f"{view['requirement']} v{view['version']} · 第 {len(history)} 版",
              view["requirement"], actor=actor)

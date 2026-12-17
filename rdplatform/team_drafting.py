@@ -18,6 +18,33 @@ SYSTEM = (
 )
 
 
+def _with_history(brief, stage):
+    """Keep every current input intact; add historical fields whole, decisions first."""
+    data = json.dumps(brief, ensure_ascii=False)
+    if len(data.encode()) > 24000:
+        raise PlatformError("本机起草材料超过 24 KB，请缩短原文或上游内容，不会自动截断发送", 400)
+    history = {}
+    candidates = []
+    for ref in stage["references"]:
+        if (ref["kind"] == "receipt" or
+                (ref["role"] in product_teams.ENVIRONMENT_ROLES and not stage["protected_history"])):
+            continue
+        for key, value in ref["fields"].items():
+            if key not in {"提交与联调", "验证回执"}:
+                candidates.append((key, value, ref))
+    priority = {"产品决策": 0, "业务规则": 1}
+    for key, value, ref in sorted(candidates, key=lambda row: priority.get(row[0], 2)):
+        if len(value.encode()) > 24000:
+            continue
+        row = {k: ref[k] for k in ("requirement", "version", "role", "revision", "label")}
+        row["fields"] = history.get(ref["id"], {}).get("fields", {}) | {key: value}
+        trial = history | {ref["id"]: row}
+        candidate = json.dumps(brief | {"history": list(trial.values())}, ensure_ascii=False)
+        if len(candidate.encode()) <= 24000:
+            history, data = trial, candidate
+    return data
+
+
 def _material(platform, db, actor, payload):
     user = maintenance.check_actor(db, actor, registered=True)
     state = platform.store.load(db, user.workspace) or seed(user.workspace)
@@ -46,11 +73,9 @@ def _material(platform, db, actor, payload):
                  repositories=repos if stage["role"] == "engineering" else [],
                  evidence={k: v for k, v in evidence.items() if v},
                  source=req["revisions"][board["version"]-1]["source"])
-    data = json.dumps(brief, ensure_ascii=False)
+    data = _with_history(brief, stage)
     if team_evidence._SENSITIVE.search(data):
         raise PlatformError("材料可能含有凭证，请先清理敏感内容再起草", 400)
-    if len(data.encode()) > 24000:
-        raise PlatformError("本机起草材料超过 24 KB，请缩短原文或上游内容，不会自动截断发送", 400)
     return data, {f["id"]: f["label"] for f in template["fields"] if f["id"] not in fixed}, fixed
 
 
@@ -87,6 +112,10 @@ def generate(platform, actor, payload):
     keys = list(labels)
     template = next(t for t in team_evidence.ROLES if t["id"] == payload["role"])
     instructions = SYSTEM + "请填写" + "、".join(k + "（" + v + "）" for k, v in labels.items()) + "。"
+
+    if "history" in json.loads(data):
+        instructions += ("history 仅为过往经验，优先服从本次原文、已核对材料和本版上游结论。"
+                         "旧规则有冲突时列为待澄清，不能沿用历史的验收编号、已通过结论或执行结果。")
 
     def verify(db):
         if _material(platform, db, actor, payload) != material:

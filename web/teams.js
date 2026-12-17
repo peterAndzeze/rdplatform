@@ -165,12 +165,136 @@ function positionSummary(ctx,{esc,btn,isOwner}) {
     ${btn("核对岗位授权","ui:manage_project_access",{project:project.id},"small subtle",isOwner())}</section>`;
 }
 
+const memoryUrl=(team,row)=>"#"+teamRoute(team.id,row.requirement,row.version,row.role);
+const memoryTitle=row=>`${row.title} · v${row.version}`;
+const memoryVersion=row=>row.label+(row.revision ? ` · 第 ${row.revision} 版`:"");
+
+export function reviewNotices(teams,roles,esc) {
+  const links=teams.flatMap(team=>(team.reviews||[]).map(row=>{
+    const name=roles.find(r=>r.id===row.role)?.name;
+    if (!name) return "";
+    return `<a data-memory="notice" href="${esc(memoryUrl(team,row))}">
+      <strong>${esc(name)}</strong><span>${teams.length>1?esc(team.name)+" · ":""}${esc(memoryTitle(row))}
+      <small>${esc(row.reason)}</small></span><span aria-hidden="true">›</span></a>`;
+  })).filter(Boolean);
+  return links.length ? `<section class="tm-reviews" aria-label="岗位待复核">
+    <h3>岗位待复核 · ${links.length} 项</h3><div tabindex="0" aria-label="待复核事项">${links.join("")}</div></section>` : "";
+}
+
+function memoryExcerpt(lines,terms) {
+  for (const [key,value] of lines) {
+    const text=value.toLocaleLowerCase();
+    for (const term of terms) {
+      const index=text.indexOf(term);
+      if (index!==-1) return key+" · "+(index>18?"…":"")+value.slice(Math.max(0,index-18),index+110);
+    }
+  }
+  return lines[0]?.[1].slice(0,120);
+}
+
+function memoryItem(row,ctx,ui,{reference=false,editor=false,terms=[]}={}) {
+  const {esc,time}=ui;
+  const project=ctx.projects.find(p=>p.id===row.project);
+  const lines=Object.entries(row.fields).filter(([,value])=>value);
+  const details=lines.map(([key,value])=>`<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join("");
+  const source=`${project?.name || ""} · ${row.requirement}`+(row.at?" · "+time(row.at):"");
+  return `<details class="tm-memory-item" data-memory="${reference?"reference":"item"}">
+    <summary>
+      <span class="tm-memory-label">${esc(memoryVersion(row))}</span>
+      ${row.current?"":'<span class="tm-state">历史，供核对</span>'}
+      <strong>${esc(memoryTitle(row))}</strong>
+      <small>${esc(reference?row.reason:source)}</small>
+      ${!reference && lines.length?`<span class="tm-memory-excerpt">${esc(memoryExcerpt(lines,terms))}</span>`:""}
+    </summary>
+    ${reference?`<p class="micro">${esc(source)}</p>`:""}
+    <dl class="tm-values">${details}</dl>
+    ${editor?"":`<div class="actions">
+      <a data-memory="source" href="${esc(memoryUrl(ctx.team,row))}">查看来源岗位 →</a>
+      ${row.kind==="decision"?`<a href="#requirements/${encodeURIComponent(row.requirement)}/${esc(row.version)}">查看需求原文 →</a>`:""}
+    </div>`}
+  </details>`;
+}
+
+export function memoryResults(items,ctx,ui,{query="",kind="",current=false}={}) {
+  const terms=query.toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
+  const found=items.filter(row=>{
+    if ((current && !row.current) || (kind && row.kind!==kind)) return false;
+    const project=ctx.projects.find(p=>p.id===row.project);
+    const text=[project?.name,row.requirement,memoryTitle(row),memoryVersion(row),
+      ...Object.keys(row.fields),...Object.values(row.fields)].join(" ").toLocaleLowerCase();
+    return terms.every(term=>text.includes(term));
+  });
+  return `<p class="micro" role="status">${found.length} 条记录</p>` +
+    (found.length ? found.map(row=>memoryItem(row,ctx,ui,{terms})).join("") :
+    `<p class="empty">${items.length?"没有匹配的记录，请调整关键词或筛选条件。":"尚无可见记录。共享岗位产出或取得交付回执后自动记录。"}</p>`);
+}
+
+function openMemory(items,ctx,ui) {
+  ui.evidenceDialog("团队知识库",`<section class="tm-library">
+    <p>${ui.esc(ctx.team.name)} · 仅显示有权查看的项目。历史结论与回执仅供核对。</p>
+    <div class="tm-memory-filter">
+      <input data-memory="search" type="search" aria-label="搜索团队知识" autocomplete="off"
+        maxlength="120" placeholder="搜索规则、决策、项目或提交组">
+      <select aria-label="记录类型"><option value="">全部类型</option><option value="output">岗位产出</option><option value="decision">产品知识</option><option value="receipt">交付回执</option></select>
+      <label><input type="checkbox">仅有效来源</label>
+    </div><div data-memory="results"></div></section>`);
+  const panel=document.getElementById("dialog");
+  const library=panel.querySelector(".tm-library");
+  const search=library.querySelector("[data-memory=search]");
+  const results=library.querySelector("[data-memory=results]");
+  function refresh() {
+    results.innerHTML=memoryResults(items,ctx,ui,{query:search.value,
+      kind:library.querySelector("select").value,current:library.querySelector("[type=checkbox]").checked});
+    results.scrollTop=0;
+  }
+  library.addEventListener("input",refresh);
+  library.addEventListener("click",e=>{
+    if (e.target.closest("a")) panel.close();
+  });
+  panel.addEventListener("close",()=>library.remove(),{once:true});
+  refresh();
+  search.focus({preventScroll:true});
+}
+
+function memories(view,ctx,ui) {
+  if (!view.memory) return "";
+  const {items,reviews}=view.memory;
+  return `<div class="tm-memory-bar">
+    <button data-memory="open" type="button" class="btn small light">
+      <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+        <path d="M12 6C8 3 5 4 2 4v15c4-.5 7 0 10 2 3-2 6-2.5 10-2V4c-3 0-6-1-10 2v15"/></svg>
+      团队知识库 <span>${items.length}</span></button>
+    <span class="micro">已核对条款、共享产出与交付回执自动归档 · 后续需求按岗位引用</span>
+  </div>${reviewNotices([{...ctx.team,reviews}],ctx.roles,ui.esc)}`;
+}
+
+function pinned(row,ui,items=[]) {
+  if (!row?.references?.length) return "";
+  const {esc}=ui;
+  const previous=row.references.map(ref=>{
+    const label=esc(memoryTitle(ref)+" · "+memoryVersion(ref)+" · "+ref.requirement);
+    const source=items.find(entry=>entry.id===ref.id && entry.digest===ref.digest);
+    if (!source) return `<p>${label}</p>`;
+    const text=Object.entries(source.fields).map(([key,value])=>`<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join("");
+    return `<details><summary>${label}</summary><dl class="tm-values">${text}</dl></details>`;
+  });
+  return `<div class="tm-pinned"><strong>保存时引用</strong>${previous.join("")}</div>`;
+}
+
+function references(stage,ctx,ui,editor=false) {
+  if (stage.status==="restricted" || !stage.references?.length) return "";
+  return `<section data-memory="references">
+    <h3>本岗自动引用 · ${stage.references.length}</h3>
+    <p class="micro">对照本版需求核实适用范围。历史回执不能证明本版通过。</p>
+    ${stage.references.map(row=>memoryItem(row,ctx,ui,{reference:true,editor})).join("")}</section>`;
+}
+
 function outputHistory(stage,ctx,ui) {
   const {role,roles}=ctx;
   if (stage.history.length<2) return "";
   return `<details class="tm-history"><summary>历史记录 · ${stage.history.length-1}</summary>
     ${stage.history.slice(0,-1).reverse().map(row=>`<details><summary>${signature(row,ui)}</summary>
-      <p class="micro">${referenceNames(row,roles,ui.esc)}</p>${values(role,row.fields,ui.esc)}</details>`).join("")}</details>`;
+      <p class="micro">${referenceNames(row,roles,ui.esc)}</p>${pinned(row,ui)}${values(role,row.fields,ui.esc)}</details>`).join("")}</details>`;
 }
 
 export function teamOutput(view,ctx,ui) {
@@ -182,7 +306,8 @@ export function teamOutput(view,ctx,ui) {
   const editable=view.latest && view.editable && stage.can_edit && !restricted;
   const label=({empty:"编写交付物",draft:"继续编写",shared:"修订交付物",stale:"重新核对"})[stage.status];
   const refs=referenceNames(current,roles,esc);
-  const notice=stage.status==="stale" ? `<p data-team-stale>上游依据已变更，请对照最新共享内容核对后重新共享。</p>` : "";
+  const notice=!restricted && (stage.review_reason || stage.status==="stale") ?
+    `<p data-team-stale>${esc(stage.review_reason || "上游依据已变更，请对照最新共享内容核对后重新共享。")}</p>` : "";
   const active=`<div class="tm-work">
     <article class="card tm-document">
       <header><div><h2>${esc(role.output)} ${stamp(stage)}</h2>
@@ -195,13 +320,14 @@ export function teamOutput(view,ctx,ui) {
       ${refs?`<p class="tm-refs">已引用 · ${refs}</p>`:""}
       ${restricted?"":current?values(role,current.fields,esc):
         `<dl class="tm-values tm-template">${role.fields.map(f=>`<dt>${esc(f.label)}</dt><dd>${esc(f.hint)}</dd>`).join("")}</dl>`}
+      ${pinned(current,ui,stage.review_reason?view.memory?.items:[])}
       ${restricted?"":outputHistory(stage,ctx,ui)}
     </article>
-    <aside class="card tm-context">${inputs(view,ctx,stage,ui)}
+    <aside class="card tm-context">${references(stage,ctx,ui)}${inputs(view,ctx,stage,ui)}
       ${!restricted && stage.sources.length?`<section><h3>本版依据</h3>${stage.sources.map(s=>`<p>${esc(s)}</p>`).join("")}</section>`:""}
       ${positionSummary(ctx,ui)}</aside>
     </div>`;
-  return positions(ctx,esc,view)+active;
+  return memories(view,ctx,ui)+positions(ctx,esc,view)+active;
 }
 
 export function teamEditBody(view,ctx,stage,ui) {
@@ -215,15 +341,18 @@ export function teamEditBody(view,ctx,stage,ui) {
     <div class="tm-scroll">
       <strong>${esc(requirement.title)} · v${esc(revision.number)}</strong>
       <p class="micro">${esc(role.duty)}</p>
+      ${references(stage,ctx,ui,true)}
       ${inputs(view,ctx,stage,ui)}
       ${stage.blocked?`<p class="tm-tip">${esc(stage.blocked)}</p>`:""}
-      ${stage.status==="stale"?'<p data-team-stale>原稿已保留。请按上游最新共享内容重新核对。</p>':""}
+      ${stage.review_reason?`<p data-team-stale>${esc(stage.review_reason)}</p>${pinned(row,ui,view.memory?.items)}`:
+        stage.status==="stale"?'<p data-team-stale>原稿已保留。请按上游最新共享内容重新核对。</p>':""}
       <div class="tm-suggest"><span class="micro" role="status">${stage.can_draft ?
-        "本机 Qwen 使用产品定位、本版需求原文、岗位依据及上游共享内容，不发送到云端。仅填空白，请核对。" :
+        "本机 Qwen 使用产品定位、本版需求原文、岗位依据和有权引用的团队知识，不发送到云端。仅填空白，请核对。" :
         esc(stage.draft_blocked || "仅填入有依据的空白字段，请逐项核对。")}</span>
         ${suggest?'<button type="button" class="btn small light" data-team-fill>填入建议</button>':""}
         ${stage.can_draft?'<button type="button" class="btn small light" data-team-draft>本机 Qwen 起草</button>':""}</div>
       ${fields}
+      ${stage.review_reason && stage.can_share?`<label class="checkbox tm-review-check"><input type="checkbox" name="reviewed" data-memory="review">已核对变更、引用和本岗内容</label>`:""}
     </div>
     <footer><p role="alert" hidden></p>
       <div><span class="micro">${stage.can_share?"团队可见，共享后供下游引用":"可先保存草稿"}</span>
@@ -235,6 +364,7 @@ export function teamEditBody(view,ctx,stage,ui) {
 
 export function teamPayload(view,role,stage,values,status) {
   return {requirement:view.requirement,version:view.version,role:role.id,status,expected_revision:stage.revision,
+    ...(stage.review_reason && status==="shared" && values.get("reviewed")==="on" ? {reviewed:true} : {}),
     token:stage.token,fields:Object.fromEntries(role.fields.map(f=>[f.id,values.get(f.id)]))};
 }
 
@@ -242,22 +372,26 @@ export async function mountTeam(root,ctx,ui) {
   const {requirement,revision,team,role}=ctx;
   const key={requirement:requirement.id,version:revision.number};
   let view;
-  async function read() {
+  let pending=0;
+  async function read(library=false) {
+    const request=++pending;
     try {
       const response=await ui.request("preview_team_outputs",key);
-      if (!root.isConnected) return;
+      if (!root.isConnected || request!==pending) return;
       if (response.product!==team.id || response.requirement!==key.requirement || response.version!==key.version)
         throw new Error("归属已变化，请刷新产品团队。");
       view=response;
       root.innerHTML=teamOutput(view,ctx,ui);
+      if (library && !document.querySelector("dialog[open]")) openMemory(view.memory.items,ctx,ui);
     } catch (error) {
-      if (!root.isConnected) return;
+      if (!root.isConnected || request!==pending) return;
       if (error.status===401) return ui.expire();
       if ([403,404].includes(error.status)) return ui.denied();
       root.innerHTML=`<p class="tm-tip" role="alert">${ui.esc(error.message)}</p>`;
     }
   }
   root.addEventListener("click",event=>{
+    if (event.target.closest("[data-memory=open]")) return read(true);
     if (event.target.closest("[data-team-refresh]")) {
       root.innerHTML='<p role="status">正在读取最新交付物…</p>';
       return read();
@@ -366,6 +500,11 @@ export async function mountTeam(root,ctx,ui) {
       if (status==="shared" && firstMissing()) {
         firstMissing().focus();
         return warn("共享前请补齐所有标准字段。");
+      }
+      const review=form.querySelector("[data-memory=review]");
+      if (status==="shared" && review && !review.checked) {
+        review.focus();
+        return warn("请先核对变更并勾选复核确认。");
       }
       if (!fields.some(x=>x.value.trim())) return warn("请至少填写一项内容。");
       form.inert=true;

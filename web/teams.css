@@ -110,3 +110,67 @@ a.tm-role:hover {border-color:#adc1ed}
 .tm-document>header .actions {gap:12px}
 .tm-profile .btn,.tm-heading .btn,.tm .heading .btn {max-width:100%;white-space:normal}
 .tm-scroll textarea[data-team-field] {scroll-margin:16px}
+
+/* Product memory and review requests */
+.tm-count {margin-left:auto;min-width:19px;text-align:center;padding:0 5px;line-height:19px;
+  color:#854416;background:#fff0d4;font-size:11px;border-radius:20px}
+.tm-memory-bar {display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;margin:12px 0}
+.tm-memory-bar .btn {color:#2154af}
+.tm-memory-bar .btn span {border-radius:8px;padding:0 5px;background:#e5ecfc}
+.tm-reviews {border-radius:12px;background:#fffaf2;border:1px solid #f2ddb4;padding:10px 14px;
+  margin-bottom:14px;overflow-wrap:anywhere}
+.tm-reviews h3 {color:#884718;font-size:13px}
+.tm-reviews>div {max-height:280px;overflow:auto;margin-top:4px;scrollbar-color:#e9c891 transparent;
+  background:linear-gradient(#fffaf2 35%,transparent) top/100% 30px no-repeat local,
+    linear-gradient(transparent,#fffaf2 65%) bottom/100% 30px no-repeat local,
+    linear-gradient(#b8803720,transparent) top/100% 10px no-repeat scroll,
+    linear-gradient(transparent,#b8803720) bottom/100% 10px no-repeat scroll}
+.tm-reviews a {color:#253b57;display:grid;grid-template-columns:6em minmax(0,1fr) 1em;
+  font-size:13px;align-items:center;padding:6px 4px;gap:8px}
+.tm-reviews strong {color:#895020;font-size:12px}
+.tm-reviews a:hover {background:#fff0d8}
+.tm-reviews a:focus-visible {outline-offset:-2px}
+.tm-reviews small {display:block;color:#695832;font-size:12px}
+.tm-reviews a>span:last-child {color:#9d621b;font-size:19px}
+.tm-reviews a+a {border-top:1px solid #f2e7d4}
+.tm-library {min-height:0;min-width:0;display:grid;gap:10px;grid-template-columns:minmax(0,1fr);
+  grid-template-rows:auto auto minmax(0,1fr);font-size:13px}
+.tm-library>p {color:var(--muted)}
+.dialog.impact-panel:has(.tm-library) {overflow:hidden}
+.dialog .inner:has(.tm-library) {height:min(760px,calc(100dvh - 56px));grid-template-rows:auto minmax(0,1fr);gap:0}
+.tm-memory-filter {display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;align-items:center}
+.tm-memory-filter :is(select,[type=search]) {border:1px solid #d1dae7;border-radius:8px;padding:8px;
+  min-height:37px;max-width:100%;min-width:0;background:white}
+.tm-memory-filter label {display:flex;align-items:center;min-height:34px;gap:5px;color:#415779}
+.tm-memory-filter input[type=checkbox] {width:16px;height:16px;accent-color:var(--blue)}
+[data-memory=results] {overflow:auto;overscroll-behavior:contain;padding:1px 6px 8px 1px}
+.tm-memory-item {font-size:13px;border:1px solid #dce5f3;border-radius:10px;padding:10px 12px;
+  overflow-wrap:anywhere;margin-top:8px;background:#f9fbff}
+.tm-memory-item[open] {background:white;border-color:#b9ceee}
+.tm-memory-item summary {color:#234a92;font-size:12px;font-weight:650;cursor:pointer}
+.tm-memory-item summary strong {display:block;color:#17304f;font-size:14px;margin-top:5px}
+.tm-memory-item summary small {display:block;font-weight:450;color:#52667e;font-size:12px}
+.tm-memory-item .actions {margin-top:8px;font-weight:600}
+.tm-memory-item .tm-values {border-top:1px solid var(--edge);padding-top:9px;margin-top:10px}
+.tm-memory-item .tm-values dd+dt {margin-top:9px}
+.tm-memory-item[open] .tm-memory-excerpt {display:none}
+.tm-memory-excerpt {display:block;margin-top:4px;color:#344865;font-weight:450;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.tm-pinned {margin-top:12px;padding:9px 12px;color:#49627e;background:#f6f8fb;border-radius:8px;font-size:12px}
+.tm-pinned :is(p,details) {margin-top:4px}
+.tm-pinned summary {color:#314e7b;cursor:pointer}
+.tm-scroll .tm-pinned details {max-height:225px;overflow:auto}
+.tm-scroll [data-memory=references] {margin-top:12px}
+.tm-scroll .tm-memory-item {max-height:225px;overflow:auto}
+.tm-review-check {border-radius:8px;padding:9px 11px;background:#fff4e4}
+@media(max-width:580px){
+  .tm-memory-filter {grid-template-columns:minmax(0,1fr) auto}
+  .tm-memory-filter input[type=search] {grid-column:1/-1}
+  .tm-memory-item {padding:8px 10px}
+  .tm-memory-bar .micro {display:none}
+  .tm-reviews {padding:9px}
+  .tm-reviews>div {max-height:min(36dvh,260px)}
+  .tm-reviews a {grid-template-columns:minmax(0,1fr) 1em;gap:2px}
+  .tm-reviews strong {grid-column:1/-1}
+  .tm-count {margin-left:0}
+  .dialog.impact-panel:has(.tm-library) {width:calc(100% - 14px)}
+}

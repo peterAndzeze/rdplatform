@@ -36,6 +36,9 @@ class Store:
 
     @staticmethod
     def save(db, workspace, state):
+        if state.get("product_teams"):
+            from . import team_memory
+            team_memory.capture(state)
         db.execute(
             "INSERT INTO workspace (id,state) VALUES (?,?) "
             "ON CONFLICT(id) DO UPDATE SET state=excluded.state",

@@ -14,7 +14,7 @@ import {frozenRequirementDesign, githubIssueActions, githubIssueDialog, githubIs
 import {accessDialog, approvedTestRelease, grantPayload, managedBaselineActions, managedBaselineCard, managedBaselineDialog,
   managedBaselineFollowers, projectAccessCard,
   repositoryWritePermission, runPermission, testApprovalCard, testApprovalRequest, updateRepositoryAccess} from "./access.js";
-import {mountTeam, productField, teamContext, teamDialog, teamPage, teamRoute} from "./teams.js";
+import {mountTeam, productField, reviewNotices, teamContext, teamDialog, teamPage, teamRoute} from "./teams.js";
 import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
 import {navIcon, searchable, filterList, deliverySections} from "./navigation.js";
@@ -284,8 +284,9 @@ function modelStatus(run) {
 }
 
 function dashboard() {
-  if (showsCaseDashboard(data)) return caseDashboard();
-  return renderWorkbench(data, workbenchSelection(), {esc, heading, card, empty, time});
+  const notices=reviewNotices(data.product_teams??[],data.team_roles,esc);
+  return notices+(showsCaseDashboard(data)?caseDashboard():
+    renderWorkbench(data, workbenchSelection(), {esc, heading, card, empty, time}));
 }
 
 function showsCaseDashboard(workspace) {
@@ -2053,6 +2054,8 @@ function render({followCapabilityLink = false} = {}) {
     ? activeElement.parentElement.dataset.releaseEvidence : null;
   const page = currentPage();
   const ctx=page==="teams" ? teamContext(data,pathParts()) : null;
+  const reviewCount=data.product_teams?.reduce((count,t)=>count+(t.reviews?.length||0),0);
+  const teamBadge=reviewCount?`<span class="tm-count" aria-hidden="true" title="${reviewCount} 项岗位待复核">${reviewCount}</span>`:"";
   const view = {home: dashboard, teams:()=>teamPage(data,ctx,caseUI()), requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings,
     documents: () => '<div id="documents"></div>',
     metrics: () => renderMetrics(data, readSelection(pathParts()), {esc, heading})}[page];
@@ -2063,7 +2066,7 @@ function render({followCapabilityLink = false} = {}) {
     <div class="scope"><span class="scope-mark" aria-hidden="true">${esc(space.slice(0, 1))}</span><div><strong>${esc(space)}</strong><small>${esc(data.workspace)}</small></div></div>
     <div class="nav-group">工作区</div>
     <nav class="nav" aria-label="工作区">${Object.entries(views).map(([id, [name]]) =>
-      `<a href="#${id}" title="${name}" class="${id === section ? "active" : ""}" ${id === section ? 'aria-current="page"' : ""}>${navIcon(id)}${name}</a>`).join("")}</nav>
+      `<a href="#${id}" title="${name}" class="${id === section ? "active" : ""}" ${id === section ? 'aria-current="page"' : ""}>${navIcon(id)}${name}${id==="teams"?teamBadge:""}</a>`).join("")}</nav>
     <div class="identity"><span class="avatar" aria-hidden="true">${esc(data.actor.name.slice(0, 1))}</span>
       <div><strong>${esc(data.actor.name)}</strong><small>${esc(data.actor.role)}</small></div></div>
       ${page === "documents" ? btn("退出登录", "ui:logout", {}, "small subtle doc-sign-out") : ""}
@@ -3234,8 +3237,9 @@ function visibleWorkflowRuns(workspace) {
   if (!["delivery", "release", "home"].includes(page)) return [];
   if (page === "home") {
     const {mode, clients} = workspace.native_dispatch ?? {};
-    if (!showsCaseDashboard(workspace)) return [workspace.workbench, workspace.delivery_metrics, mode, clients];
-    return [workspace.workbench, ...Object.values(workspace.runs).filter((run) => run.kind !== "tracked")];
+    const notices=workspace.product_teams?.map(t=>[t.id,t.reviews]);
+    if (!showsCaseDashboard(workspace)) return [notices,workspace.workbench, workspace.delivery_metrics, mode, clients];
+    return [notices,workspace.workbench, ...Object.values(workspace.runs).filter((run) => run.kind !== "tracked")];
   }
   const key = pathParts()[1];
   const summaries = key ? [] : Object.values(workspace.runs).filter(r => r.completion).map(r => [r.key, r.status, r.completion]);
@@ -3258,7 +3262,7 @@ async function refreshWorkflows() {
   const retesting = !!document.querySelector("dialog[open] [data-cross-retest]");
   if (!data || (busy && !retesting) || refreshingWorkflow || document.hidden) return;
   const restricted = retesting || currentPage() === "documents" || data.actor.role !== "owner" || !!data.maintenance?.directory
-    || !!document.querySelector("dialog[open] [data-service-map],dialog[open] [data-form=document-check]");
+    || !!document.querySelector("dialog[open] [data-service-map],dialog[open] [data-form=document-check],dialog[open] .tm-library");
   if (!restricted && document.querySelector("dialog[open]")) return;
   const original = data;
   const route = location.hash;

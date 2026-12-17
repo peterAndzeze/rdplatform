@@ -259,7 +259,7 @@ class Platform:
                      "model_approval_eligible": maintenance.independently_configured(db, actor.workspace, actor.identity)},
                      "maintenance": membership, "access": access.public(state, actor), "projects": projects,
                      "requirements": requirements, "runs": {}, "auto_promote": state["auto_promote"] if owner else False}
-        workspace.update(product_teams.workspace(state, actor))
+        workspace.update(product_teams.workspace(db, state, actor))
         workspace.update(documents.workspace_view(db, state, actor))
         workspace["document_links"] = document_review.attachments(db, state, actor)
         if owner and "recovery" in state:
