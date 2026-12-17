@@ -600,6 +600,8 @@ class Platform:
             actor = maintenance.check_actor(db, actor, owner=action in OWNER | maintenance.ACTIONS | access.ACTIONS)
             state = self.store.load(db, actor.workspace) or seed(actor.workspace)
             employee = authorize_action(state, actor, action, payload)
+            if action in {"start_workflow", "retry_workflow", "tracked_commit"}:
+                rule_code.guard_delivery(db, state, state["runs"][payload["run"]])
             try:
                 if action in access.ACTIONS:
                     result = access.apply(db, state, actor, action, payload)

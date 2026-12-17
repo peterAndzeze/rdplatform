@@ -44,7 +44,7 @@ def _limited(reason, rows=None):
     return dict(rows=rows or [], limited=True, reason=reason)
 
 
-def inspect(files, expected):
+def inspect(files, expected, *, traces=None):
     """Only emit a decision reachable through resolved calls from an order cancellation entry point."""
     if not expected or any(k not in _VALUES or not re.fullmatch(_VALUES[k], str(v)) for k, v in expected.items()):
         return _limited("Java 规则值缺失或超出支持范围，请人工复核。")
@@ -68,21 +68,25 @@ def inspect(files, expected):
             shutil.copyfile(Path(__file__).with_name("RuleTrace.java"), Path(root) / "RuleTrace.java")
             result = subprocess.run(
                 [java, "-Xmx192m", "-XX:+UseSerialGC", "-XX:ActiveProcessorCount=2", "-XX:-UsePerfData",
-                 "-Dfile.encoding=UTF-8", "-Djava.io.tmpdir=" + root, "--source", "17", "RuleTrace.java"],
+                 "-Dfile.encoding=UTF-8", "-Djava.io.tmpdir=" + root, "--source", "17", "RuleTrace.java",
+                 *(["runtime"] if traces else [])],
                 input=bytes(data), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 cwd=root, timeout=25, env={"HOME": root, "LANG": "en_US.UTF-8", "PATH": "/usr/bin:/bin"})
         if result.returncode == 2:
             return _limited("Java 编译分析未通过，请核对授权仓库、缺失依赖、重载歧义及语法。")
         if result.returncode:
             return _limited("本机 JDK 静态分析失败，请核对 JDK 版本与源码规模。")
-        return _trace(files, expected, result.stdout.decode("utf-8"))
+        return _trace(files, expected, result.stdout.decode("utf-8"), traces)
     except subprocess.TimeoutExpired:
         return _limited("本机 JDK 静态分析超时，请缩小核对范围。")
     except (OSError, KeyError, IndexError, ValueError):
+        if traces:
+            return _limited("运行回执与 Java 源码不一致，请核对服务版本、提交、调用方法及代码行。")
         return _limited("本机 Java 分析结果不完整，请核对 JDK 和解析器。")
 
 
-def _trace(files, expected, report):
+def _trace(files, expected, report, traces=None):
+    sites, overrides = defaultdict(list), defaultdict(set)
     methods, decisions = {}, {}
     calls = defaultdict(list)
     incoming = set()
@@ -93,6 +97,12 @@ def _trace(files, expected, report):
             if signature in methods:
                 return _limited("Java 方法签名不唯一，请人工复核。")
             methods[signature] = files[int(index)], public == "true"
+        elif tag == "site":
+            caller, callee, line, mode = args
+            sites[caller, int(line)].append((callee, mode))
+        elif tag == "override":
+            signature, declared = args
+            overrides[signature].add(declared)
         elif tag in {"edge", "excluded"}:
             caller, callee, line = args
             incoming.add(callee)
@@ -136,4 +146,55 @@ def _trace(files, expected, report):
                          original=original, replacement=replacement, chain=[*chain, leaf]))
     if set(expected) != {row["kind"] for row in rows}:
         return _limited("未找到完整的 Java 跨仓调用链或可核验的规则返回值。", rows)
-    return dict(rows=rows, limited=False, reason="")
+    result = dict(rows=rows, limited=False, reason="")
+    if traces:
+        result["executed"] = _executed(traces, methods, sites, overrides, decisions, expected)
+    return result
+
+def _executed(traces, methods, sites, overrides, decisions, expected):
+    """Join signed spans to the compiler's source positions, including virtual targets."""
+    index = defaultdict(list)
+    for signature, (file, _) in methods.items():
+        index[file["repo"], file["commit"], file["path"], signature.partition("(")[0]].append(signature)
+
+    rows = []
+    for kind, trace in traces.items():
+        chain = []
+        for step in trace["chain"]:
+            key = tuple(step[k] for k in ("repo","commit","path","method"))
+            choices = []
+            for signature in index[key]:
+                origin = signature, step["line"]
+                decision = decisions.get(signature)
+                if not sites[origin] and not (decision and decision[2] == step["line"]):
+                    continue
+                via = step["transport"]
+                if via == "entry" and not methods[signature][1]:
+                    continue
+                if via in {"local", "dynamic"}:
+                    last = chain[-1]
+                    calls = sites[last["anchor"], last["line"]]
+                    if via == "local" and (signature, "bound") not in calls:
+                        continue
+                    if via == "dynamic" and not any(
+                            mode == "virtual" and (method in overrides[signature] or method == signature)
+                            for method, mode in calls):
+                        continue
+                choices.append(signature)
+            if len(choices) != 1 or not sites[choices[0], step["line"]] and step != trace["chain"][-1]:
+                raise ValueError("runtime site")
+            chain.append(dict(step, anchor=choices[0]))
+        leaf = chain[-1]
+        signature = leaf["anchor"]
+        file = methods[signature][0]
+        policy, operator, line, column, actual = decisions[signature]
+        if (policy, line, actual) != (kind, leaf["line"], trace["actual"]):
+            raise ValueError("runtime decision")
+        original = file["source"].replace("\r\n","\n").replace("\r","\n").split("\n")[line-1]
+        end = column + len(actual)
+        if len(original)>500 or _SENSITIVE.search(original) or original[column:end] != actual:
+            raise ValueError("runtime source")
+        replacement = original[:column] + expected[kind] + original[end:]
+        rows.append(dict(leaf, kind=kind, trace=trace["trace"], anchor=signature+"#"+operator,
+                         original=original, actual=actual, replacement=replacement, chain=chain))
+    return rows

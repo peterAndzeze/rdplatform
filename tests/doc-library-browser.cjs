@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as tmp:
     sibling = create("门店操作手册",["操作前核对单据和门店。异常信息里的 <img> 标签以纯文本展示。"])
     hidden = create("财务项目",["拒付校验不可跨项目。"],other)
     print(json.dumps(dict(origin=f"http://127.0.0.1:{server.server_port}", writer=a, reader=b,
-        parent=parent["id"], child=child["id"], sibling=sibling["id"], hidden=hidden["id"],
+        parent=parent["id"], child=child["id"], sibling=sibling["id"], hidden=hidden["id"], other=other,
         block=child["block_ids"][1])), flush=True)
     server.serve_forever()
 `;
@@ -122,17 +122,19 @@ async function drag(id,target,position) {
     assert.match(origin,/^http:\/\/127\.0\.0\.1:\d+$/);
     if (qa) fs.mkdirSync(qa,{recursive:true});
     browser = await chromium.launch({headless:true,executablePath:process.env.BROWSER_EXECUTABLE});
+    // Project IDs sort before sibling positions. A generated P-00… comes before P-01.
+    const tree = (...rows)=>expectRows(fixture.other.localeCompare("P-01")<0 ? [hidden,...rows] : [...rows,hidden]);
     await login(fixture.writer,parent);
     phase = "拖到同级前后、子级和项目顶层";
-    await expectRows([parent,child,sibling,hidden]);
+    await tree(parent,child,sibling);
     assert.equal((await drag(sibling,parent,"before")).position,0);
-    await expectRows([sibling,parent,child,hidden]);
+    await tree(sibling,parent,child);
     assert.equal((await drag(sibling,child,"after")).position,2);
-    await expectRows([parent,child,sibling,hidden]);
+    await tree(parent,child,sibling);
     assert.equal((await drag(child,parent,"inside")).parent,parent);
     await page.locator(`.depth-1 [data-open="${child}"]`).waitFor();
     assert.equal((await drag(child,null,"root")).parent,null);
-    await expectRows([parent,sibling,child,hidden]);
+    await tree(parent,sibling,child);
     phase = "键盘移动与目录持久化";
     await manage(child).press("Enter");
     await page.locator("[data-move-target]").selectOption(parent);

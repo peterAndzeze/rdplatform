@@ -311,3 +311,33 @@ a.tm-role:hover {border-color:#adc1ed}
   .tm-chain summary {padding:6px 0}
   .tm-trace-line {grid-template-columns:minmax(0,1fr);gap:3px}
 }
+
+/* Runtime evidence stays beside the rule and the immutable commit group. */
+.tm-runtime-values {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:10px 0}
+.tm-runtime-values>div {padding:8px 10px;background:#f5f8fb;border-radius:7px}
+.tm-runtime-values>div:last-child {background:#edf4ff;color:#204f97}
+.tm-runtime-values span {display:block;color:#526480;font-size:12px}
+.tm-probe {display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 12px;color:#425979;padding:4px 0 8px}
+.tm-probe span {font-weight:600;color:#29466b}
+.tm-probe b {margin-left:auto;font-variant-numeric:tabular-nums;color:#184696}
+.tm-trace-id {display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;margin-top:12px;color:#445978}
+.tm-trace-id code,.tm-chain details code {display:block;max-width:100%}
+.tm-chain .tm-transport {flex:0 0 100%;color:#295a96;font-size:12px}
+.tm-runtime-decision,.tm-collector {margin-top:12px;border-radius:9px;overflow-wrap:anywhere;padding:12px 14px}
+.tm-runtime-decision {border:1px solid #dae4f1;background:#f7faff}
+.tm-runtime-decision p {color:#344a67;margin:5px 0;white-space:pre-wrap}
+.tm-runtime-decision small {display:block}
+.tm-runtime-decision .form {margin-top:10px;grid-template-columns:minmax(0,1fr)}
+.tm-runtime-decision .btn {justify-self:end}
+.tm-collector {background:#f5f8fb}
+.tm-code .tm-collector summary {font-size:14px;font-weight:650;color:#1f579f;cursor:pointer}
+.tm-collector p {margin-top:8px}
+.tm-collector textarea {display:block;width:100%;border:1px solid #d2dfee;border-radius:7px;resize:vertical;
+  font:12px/1.55 ui-monospace,monospace;overflow-wrap:anywhere;margin:8px 0;padding:8px 12px;background:white}
+.tm-collector span[role=status] {font-size:13px;color:#3d597a;margin-left:5px}
+@media(max-width:580px) {
+  .tm-runtime-values {grid-template-columns:minmax(0,1fr);gap:3px}
+  .tm-runtime-values>div {display:grid;grid-template-columns:5em minmax(0,1fr);align-items:center;gap:6px;padding:6px 10px}
+  .tm-runtime-decision .btn {justify-self:stretch}
+  .tm-runtime-decision textarea {font-size:16px}
+}

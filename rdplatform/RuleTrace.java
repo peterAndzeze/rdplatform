@@ -25,6 +25,8 @@ public final class RuleTrace extends TreePathScanner<Void, ExecutableElement> {
     private final CompilationUnitTree unit;
     private final int index;
     private final String code;
+    private static boolean RUNTIME;
+    private static javax.lang.model.util.Elements elements;
     private static final StringBuilder output = new StringBuilder();
 
     private RuleTrace(Trees trees, Types types, CompilationUnitTree unit, int index, String code) {
@@ -68,6 +70,19 @@ public final class RuleTrace extends TreePathScanner<Void, ExecutableElement> {
         if (!(trees.getElement(getCurrentPath()) instanceof ExecutableElement current)) return null;
         emit("method", Integer.toString(index), signature(current),
              Boolean.toString(current.getModifiers().contains(Modifier.PUBLIC)));
+        if (RUNTIME) {
+            // A matching method name alone never proves that a dynamic target
+            // implements the actual interface at the call site.
+            var owner = (TypeElement) current.getEnclosingElement();
+            for (var parent : types.directSupertypes(owner.asType())) {
+                if (!(types.asElement(parent) instanceof TypeElement type)) continue;
+                for (var base : elements.getAllMembers(type)) {
+                    if (base instanceof ExecutableElement m && elements.overrides(current, m, owner)) {
+                        emit("override", signature(current), signature(m));
+                    }
+                }
+            }
+        }
         var body = method.getBody().getStatements();
         if (body.size() == 1 && body.get(0) instanceof ReturnTree ret && ret.getExpression() != null) {
             decision(current, ret.getExpression());
@@ -107,16 +122,21 @@ public final class RuleTrace extends TreePathScanner<Void, ExecutableElement> {
         var flags = callee.getModifiers();
         boolean bound = flags.contains(Modifier.STATIC) || flags.contains(Modifier.PRIVATE)
                 || flags.contains(Modifier.FINAL) || callee.getEnclosingElement().getModifiers().contains(Modifier.FINAL);
+        boolean excluded = false;
         for (TreePath p = getCurrentPath().getParentPath(); p != null && !(p.getLeaf() instanceof MethodTree); p = p.getParentPath()) {
             if (p.getLeaf() instanceof IfTree branch && unbox(branch.getCondition()) instanceof LiteralTree
                     || p.getLeaf() instanceof ConditionalExpressionTree || p.getLeaf() instanceof CaseTree
                     || p.getLeaf() instanceof WhileLoopTree || p.getLeaf() instanceof ForLoopTree
-                    || p.getLeaf() instanceof AssertTree) bound = false;
+                    || p.getLeaf() instanceof AssertTree) excluded = true;
+        }
+        if (RUNTIME && !excluded && consistentInputs(tree, callee)) {
+            emit("site", signature(caller), signature(callee), line(tree.getMethodSelect()),
+                 bound ? "bound" : "virtual");
         }
         if (trees.getPath(callee) != null) {
             boolean discarded = getCurrentPath().getParentPath().getLeaf() instanceof ExpressionStatementTree
                     && callee.getReturnType().getKind() != TypeKind.VOID;
-            String tag = bound && !discarded && consistentInputs(tree, callee) ? "edge" : "excluded";
+            String tag = bound && !excluded && !discarded && consistentInputs(tree, callee) ? "edge" : "excluded";
             emit(tag, signature(caller), signature(callee), line(tree.getMethodSelect()));
         }
         return super.visitMethodInvocation(tree, caller);
@@ -163,6 +183,7 @@ public final class RuleTrace extends TreePathScanner<Void, ExecutableElement> {
     }
 
     public static void main(String[] args) throws Exception {
+        RUNTIME = args.length == 1 && args[0].equals("runtime");
         var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.US_ASCII));
         var sources = new ArrayList<Source>();
         for (String line; (line = input.readLine()) != null;) {
@@ -184,6 +205,7 @@ public final class RuleTrace extends TreePathScanner<Void, ExecutableElement> {
                 System.exit(2);
             }
             var trees = Trees.instance(task);
+            elements = task.getElements();
             for (var unit : units) {
                 String file = unit.getSourceFile().toUri().getPath();
                 int index = Integer.parseInt(file.substring(5, file.indexOf('/', 5)));

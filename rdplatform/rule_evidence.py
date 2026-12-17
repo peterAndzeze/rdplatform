@@ -101,7 +101,7 @@ def corrected(before, after, expected):
     if isinstance(expected, dict):
         def java_anchors(rows):
             def identity(h):
-                return h["repo"], h["path"], h["method"], h["anchor"]
+                return (h["repo"], h["path"], h["method"], h["anchor"], h.get("service"), h.get("transport"))
             return Counter((row["kind"], identity(row), tuple(map(identity, row["chain"]))) for row in rows)
         # Lines can move and commit IDs must change. A different overload, caller,
         # path or rule at either end cannot stand in for the original condition.
@@ -115,7 +115,7 @@ def corrected(before, after, expected):
     return bool(before and anchors(before) == anchors(after) and all(r["actual"] == expected for r in after))
 
 
-def inspect(tracked, workspace, run, *, candidate=False, policies=None):
+def inspect(tracked, workspace, run, *, candidate=False, policies=None, traces=None):
     rows, checked, limited = [], 0, False
     java, java_bytes, has_java = [], 0, False
     python_limited = False
@@ -173,7 +173,8 @@ def inspect(tracked, workspace, run, *, candidate=False, policies=None):
         from . import rule_java
         if limited:
             return dict(java=True, rows=[], checked=len(java), limited=True, reason="Git 源码超出核对范围或编码不可读")
-        result = rule_java.inspect(java, {k: p["value"] for k, p in policies.items()})
+        values = {k: p["value"] for k, p in policies.items()}
+        result = rule_java.inspect(java, values, traces=traces) if traces else rule_java.inspect(java, values)
         if len(result["rows"]) > MAX_FINDINGS:
             raise PlatformError("可核对的位置过多，请缩小本次交付范围", 409)
         return dict(result, java=True, checked=len(java))

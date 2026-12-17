@@ -541,20 +541,24 @@ function outputHistory(stage,ctx,ui) {
 }
 
 const codeStates={
+  disputed:["待确认执行路径","stale"],
   ready:["待核对","draft"], repair:["待修复","stale"], matched:["实现匹配","draft"],
   verified:["复验通过","shared"], unknown:["需人工核对","stale"], stale:["依据已变更","stale"]
 };
 const codeActions={
   scan:["audit_rule_code","本机 Qwen 核对实现","正在核对规则与 Git 代码…"],
+  resolve:["resolve_runtime_rule","以裁决规则修复实际执行路径","正在登记执行路径与确认理由…"],
   retest:["retest_rule_code","复验修复","正在核对修复提交和双岗回执…"]
 };
 
-export function implementationPayload(view) {
-  return {requirement:view.requirement,version:view.version,token:view.implementation.token};
+export function implementationPayload(view,reason) {
+  return {requirement:view.requirement,version:view.version,token:view.implementation.token,
+    ...(reason===undefined?{}:{reason:reason.trim()})};
 }
 
 function canCheck(view,action) {
   const impl=view.implementation;
+  if (action==="resolve" && (impl?.status!=="disputed" || !impl.runtime || impl.runtime.decision)) return false;
   return view.latest && view.editable && impl?.token && impl["can_"+action]===true;
 }
 
@@ -563,25 +567,112 @@ const policyText=(kind,value)=>kind==="refund"?value+" 天":
   ({orderQty:"整单数量",cancelledQty:"本次取消数量",paidAt:"支付回执时间",acceptedAt:"首次受理时间"})[value] || value;
 
 function inGroup(row,commits) {
-  return [row,...(row.chain||[])].every(h=>commits.some(c=>c.repo===h.repo && c.commit===h.commit));
+  return [row,...(row.chain||[])].every(h=>h.commit && commits?.some(c=>c.repo===h.repo && c.commit===h.commit));
+}
+
+function sameLocation(a,b) {
+  return a && b && a.kind===b.kind && a.repo===b.repo && a.path===b.path &&
+    a.method===b.method && a.anchor===b.anchor && a.service===b.service && a.transport===b.transport;
+}
+
+// A successful runtime recheck requires both paths on the exact same commit group.
+function runtimeVerified(impl) {
+  const {runtime,policies,commits}=impl;
+  const sets=[impl.locations,runtime.static,impl.corrections,runtime.candidate_static];
+  if (impl.limited || !impl.group || !commits?.length || !impl.locations?.length ||
+      new Set(commits.map(r=>r.repo)).size!==commits.length ||
+      (runtime.differences.length && !runtime.decision?.reason) ||
+      sets.some(rows=>rows?.length!==Object.keys(policies).length)) return false;
+  return Object.entries(policies).every(([kind,policy])=>{
+    const valid=(base,row)=>sameLocation(base,row) && row.actual===policy.value && inGroup(row,commits)
+      && row.chain?.length && row.chain.length===base.chain?.length
+      && row.chain.every((hop,i)=>sameLocation(base.chain[i],hop));
+    const [base,source,actual,inferred]=sets.map(rows=>rows.find(r=>r.kind===kind));
+    return actual?.trace && !impl.locations.some(r=>r.trace===actual.trace) && valid(base,actual) && valid(source,inferred);
+  });
+}
+
+function javaChain(row,esc,live=false) {
+  const transport={entry:"入口",rpc:"RPC",dynamic:"动态调用",local:"本地调用"};
+  return `<ol class="tm-chain" aria-label="${live?"实际执行路径":"Java 调用链"}">${row.chain.map((step,i)=>`<li>
+    <span>${esc(step.repo)}</span>
+    <div>
+      ${live?`<b class="tm-transport">${esc(transport[step.transport] || step.transport)} · ${esc(step.service)}</b>`:""}
+      <strong>${esc(step.method)}</strong><code>${esc(step.path)}:${esc(step.line)}</code>
+      <details><summary>${i===row.chain.length-1?"判定":"调用"} · ${esc(step.commit.slice(0,12))}</summary>
+        <code>${esc(step.commit)}</code>
+        ${live?`<code>Span ${esc(step.span)}${step.parent?" · 上级 "+esc(step.parent):""}</code>`:""}
+      </details>
+    </div></li>`).join("")}</ol>`;
+}
+
+function runtimeProbe({kind,probe},esc) {
+  if (!probe || probe.result==null) return "";
+  const inputs=kind==="stock"?`整单 ${probe.orderQty} 件 · 本次取消 ${probe.cancelledQty} 件`:
+    kind==="coupon"?`相对刻度 · 首次受理 ${probe.acceptedAt} · 支付回执 ${probe.paidAt} · 过期 ${probe.expiresAt}`:"";
+  const unit=kind==="refund"?" 天":kind==="stock"?" 件":"";
+  return `<p class="tm-probe"><span>探针实测</span>${esc(inputs)}
+    <b>返回值 ${esc(probe.result)}${unit}</b></p>`;
+}
+
+function runtimePaths(actual,inferred,policy,esc) {
+  const value=row=>esc(policyText(actual.kind,row.actual));
+  return `<div class="tm-runtime-values">
+    <div><span>静态分析</span><b>${inferred?value(inferred):"未定位"}</b></div>
+    <div><span>实际执行</span><b>${value(actual)}</b></div>
+    <div><span>裁决规则</span><b>${esc(policyText(actual.kind,policy.value))}</b></div>
+  </div>
+  ${runtimeProbe(actual,esc)}
+  ${inferred?`<details class="tm-previous"><summary>静态调用链 · ${inferred.actual===policy.value?"符合规则":"存在差异"}</summary>
+    ${javaChain(inferred,esc)}
+    <code>${esc(inferred.original)}</code>
+    ${inferred.actual!==policy.value && inferred.replacement?`<p class="tm-trace-line tm-code-after">
+      <b>静态修复建议</b><code>${esc(inferred.replacement)}</code></p>`:""}</details>`:""}
+  <p class="tm-trace-id">Trace <code>${esc(actual.trace)}</code></p>
+  ${javaChain(actual,esc,true)}`;
+}
+
+function runtimeControls(view,{esc,time}) {
+  const impl=view.implementation;
+  const runtime=impl.runtime;
+  if (!runtime) return "";
+  const {challenge,decision}=runtime;
+  const canExport=challenge && canCheck(view,challenge.phase==="candidate"?"retest":"scan");
+  const labels=runtime.differences.map(k=>policyLabels[k]).join("、");
+  return `${canExport?`<details class="tm-collector">
+    <summary>本机采集单 · ${challenge.phase==="candidate"?"复验提交":"基线提交"}</summary>
+    <p class="micro">将采集单交给本机采集器。收到同组回执后，再核对实现或复验修复。</p>
+    <textarea aria-label="采集单 JSON" readonly rows="5" spellcheck="false">${esc(JSON.stringify(challenge,null,2))}</textarea>
+    <button type="button" class="btn small" data-runtime="copy">复制采集单</button>
+    <span role="status"></span>
+  </details>`:""}
+  ${decision?`<div class="tm-runtime-decision"><strong>已确认按裁决修复 · ${esc(labels)}</strong>
+    <p>${esc(decision.reason)}</p><small>${esc(decision.by)} · ${esc(time(decision.at))}</small></div>`:""}
+  ${impl.status==="disputed"?`<div class="tm-runtime-decision">
+    <strong>${esc(labels)}需核对执行路径</strong>
+    <p>请对照原文与两条路径。确认后，研发按裁决修复所有差异点，测试用同组提交复验。</p>
+    ${canCheck(view,"resolve")?`<form data-runtime="resolve" class="form">
+      <label>确认理由<textarea name="reason" class="compact" maxlength="500" required
+        placeholder="说明选择依据，请勿填写密钥等敏感信息"></textarea></label>
+      <button class="btn primary" type="submit" data-code="resolve">${codeActions.resolve[1]}</button>
+    </form>`:""}</div>`:""}`;
 }
 
 function javaTrace(impl,base,esc) {
   const kind=base.kind, policy=impl.policies?.[kind];
   if (!policy) return "";
   const verified=impl.status==="verified";
-  const final=verified && impl.corrections?.find(r=>r.kind===kind && r.repo===base.repo && r.path===base.path
-    && r.method===base.method && r.anchor===base.anchor && r.actual===policy.value && inGroup(r,impl.commits));
+  const final=verified && impl.corrections?.find(r=>sameLocation(base,r) && r.actual===policy.value && inGroup(r,impl.commits));
   const row=final || base;
   const changed=base.actual!==policy.value;
-  const ok=(!verified || final) && !impl.limited && row.actual===policy.value;
+  const runtime=impl.runtime;
+  const disputed=runtime?.differences.includes(kind) && !final;
+  const ok=!disputed && (!verified || final) && !impl.limited && row.actual===policy.value;
   const status=ok?(final?"复验通过":"一致"):(verified || impl.limited?"需核对":"有差异");
   const value=v=>esc(policyText(kind,v));
-  const chain=r=>`<ol class="tm-chain" aria-label="Java 调用链">${r.chain.map((step,i)=>`<li>
-    <span>${esc(step.repo)}</span>
-    <div><strong>${esc(step.method)}</strong><code>${esc(step.path)}:${esc(step.line)}</code>
-      <details><summary>${i===r.chain.length-1?"判定":"调用"} · ${esc(step.commit.slice(0,12))}</summary>
-        <code>${esc(step.commit)}</code></details></div></li>`).join("")}</ol>`;
+  const statics=runtime?.static.find(r=>r.kind===kind);
+  const current=runtime?.candidate_static.find(r=>r.kind===kind);
+  const paths=(r,s)=>runtime?runtimePaths(r,s,policy,esc):javaChain(r,esc);
   const original=`<p class="tm-trace-line tm-code-before"><b>基线实现</b><code>${esc(base.original)}</code></p>`;
   return `<details class="tm-trace" data-policy="${esc(kind)}">
     <summary>
@@ -595,20 +686,25 @@ function javaTrace(impl,base,esc) {
       <div class="tm-trace-source">${policy.evidence.map((v,i)=>`<p><b>${esc(policy.lines[i])}</b>${esc(v)}</p>`).join("")}</div>
       <p class="tm-trace-value">${policy.proposed && policy.proposed!==policy.value?"原提案 "+value(policy.proposed)+"　·　":""}执行规则 <b>${value(policy.value)}</b></p>
       <h4>${final?"复验提交":"基线提交"} · 跨仓调用链</h4>
-      ${chain(row)}
+      ${paths(row,final?current:statics)}
       ${changed?original:""}
       <p class="tm-trace-line tm-code-after"><b>${final?"复验实现":changed?"修复建议":"当前实现"}</b>
         <code>${esc(final || !changed?row.original:row.replacement)}</code></p>
-      ${final?`<details class="tm-previous"><summary>查看基线调用链</summary>${chain(base)}</details>`:""}
+      ${final?`<details class="tm-previous"><summary>查看基线调用链</summary>${paths(base,statics)}</details>`:""}
     </div>
   </details>`;
 }
 
-function implementationPanel(view,{esc}) {
-  const impl=view.implementation;
+function implementationPanel(view,ui) {
+  const {esc}=ui;
+  let impl=view.implementation;
   if (!impl) return "";
+  if (impl.runtime && impl.status==="verified" && !runtimeVerified(impl)) {
+    impl={...impl,status:"unknown",limited:true,group:"",tasks:[],corrections:[],
+      reason:"静态或运行回执与本组提交不符，请刷新核对结果。"};
+  }
   const [status,tone]=codeStates[impl.status] || codeStates.unknown;
-  const actions=Object.keys(codeActions).filter(k=>canCheck(view,k)).map(k=>
+  const actions=Object.keys(codeActions).filter(k=>k!=="resolve" && canCheck(view,k)).map(k=>
     `<button type="button" class="btn small primary" data-code="${k}">${codeActions[k][1]}</button>`);
   const traces=(impl.locations||[]).map(row=>javaTrace(impl,row,esc)).join("");
   const findings=traces || (impl.findings||[]).map(row=>`<article class="tm-code-finding">
@@ -634,6 +730,7 @@ function implementationPanel(view,{esc}) {
     ${traces?`<p class="micro">展开规则，查看原文、执行依据和每一跳的提交。</p>`:`<p>本版规则 · ${esc(impl.rule)}</p>`}
     ${impl.reason?`<p class="tm-tip">${esc(impl.reason)}</p>`:""}
     ${findings}
+    ${runtimeControls({...view,implementation:impl},ui)}
     ${tasks?`<div class="tm-code-tasks">${tasks}</div>`:""}
     ${group}
     ${impl.blocked?`<p class="micro">${esc(impl.blocked)}</p>`:""}
@@ -743,7 +840,7 @@ export async function mountTeam(root,ctx,ui) {
       root.innerHTML=`<p class="tm-tip" role="alert">${ui.esc(error.message)}</p>`;
     }
   }
-  async function checkImplementation(action) {
+  async function checkImplementation(action,reason) {
     const snapshot=view;
     if (!canCheck(snapshot,action) || root.querySelector(".tm-code[aria-busy=true]")) return;
     const request=++pending;
@@ -751,23 +848,30 @@ export async function mountTeam(root,ctx,ui) {
     const note=panel.querySelector("footer p");
     note.setAttribute("role","status");
     const [verb,,progress]=codeActions[action];
-    const buttons=[...root.querySelectorAll("button:enabled")];
+    const buttons=[...root.querySelectorAll("button:enabled, [data-runtime=resolve] textarea:enabled")];
     buttons.forEach(el=>el.disabled=true);
     panel.setAttribute("aria-busy","true");
     note.textContent=progress;
     try {
-      const result=await ui.request(verb,implementationPayload(snapshot));
+      const result=await ui.request(verb,implementationPayload(snapshot,reason));
       if (!root.isConnected || request!==pending || snapshot!==view) return;
       if (result.product!==team.id || result.requirement!==key.requirement || result.version!==key.version)
         return read();
       view=result;
       root.innerHTML=teamOutput(view,ctx,ui);
       root.querySelector("[data-code=panel]")?.scrollIntoView({block:"nearest"});
-      ui.notify(view.implementation?.status==="verified"?"已完成同组复验。":"代码核对结果已更新。");
+      const impl=view.implementation;
+      const verified=impl?.status==="verified" && (!impl.runtime || runtimeVerified(impl));
+      ui.notify(verified?"已完成同组复验。":action==="resolve"?"已记录确认理由，请在交付页查看修复进度。":"代码核对结果已更新。");
     } catch (e) {
       if (!root.isConnected || request!==pending) return;
       if (e.status===401) return ui.expire();
       if ([403,404].includes(e.status)) return ui.denied();
+      if (e.status===409 && action!=="resolve" && snapshot.implementation.runtime?.challenge) {
+        note.setAttribute("role","alert");
+        note.textContent=e.message+" 补齐本轮回执后重试。若授权或版本已变化，请刷新核对结果。";
+        return;
+      }
       if (e.status===409) {
         ui.notify(e.message+" 请按最新证据核对。");
         root.innerHTML='<p role="status">正在刷新依据…</p>';
@@ -780,9 +884,35 @@ export async function mountTeam(root,ctx,ui) {
       buttons.forEach(el=>el.disabled=false);
     }
   }
+  root.addEventListener("submit",event=>{
+    if (!event.target.matches("form[data-runtime=resolve]")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const field=event.target.elements.reason;
+    const reason=field.value.trim();
+    if (!reason || reason.length>500) {
+      field.setCustomValidity("请填写 1 至 500 字的确认理由");
+      field.reportValidity();
+      field.addEventListener("input",()=>field.setCustomValidity(""),{once:true});
+      return;
+    }
+    if (view) void checkImplementation("resolve",reason);
+  });
   root.addEventListener("click",event=>{
+    if (event.target.closest("[data-runtime=copy]")) {
+      const panel=event.target.closest(".tm-collector");
+      const input=panel.querySelector("textarea"), note=panel.querySelector("[role=status]");
+      input.select();
+      if (!navigator.clipboard?.writeText) {
+        note.textContent="已选中，请手动复制。";
+        return;
+      }
+      return navigator.clipboard.writeText(input.value).then(()=>{note.textContent="已复制采集单。";},
+        ()=>{note.textContent="已选中，请手动复制。";});
+    }
     const check=event.target.closest("button[data-code]");
-    if (view && check && Object.hasOwn(codeActions,check.dataset.code)) return checkImplementation(check.dataset.code);
+    if (view && check && check.dataset.code!=="resolve" && Object.hasOwn(codeActions,check.dataset.code))
+      return checkImplementation(check.dataset.code);
     if (event.target.closest("[data-memory=open]")) return read(true);
     const ruleButton=event.target.closest("button[data-rule][data-row]");
     if (ruleButton && view?.governance) {

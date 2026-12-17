@@ -4,12 +4,13 @@ from copy import deepcopy
 import json
 
 from . import access, maintenance, managed_qwen, models, model_transport, rule_conflicts, rule_evidence
-from . import manual_completion, rule_semantics, team_evidence, team_memory
-from .domain import PlatformError, activity, now
+from . import manual_completion, rule_runtime, rule_semantics, team_evidence, team_memory
+from .domain import PlatformError, activity, now, text
 
 SCAN = "audit_rule_code"
 RETEST = "retest_rule_code"
-ACTIONS = {SCAN, RETEST}
+RESOLVE = "resolve_runtime_rule"
+ACTIONS = {SCAN, RETEST, RESOLVE}
 LABELS = {"accepted_at": "券状态以首次受理时间为准。", "paid_at": "券状态以支付回执时间为准。"}
 LEDGER = "team_code_reviews"
 CLOCKS = {"acceptedAt": "accepted_at", "paidAt": "paid_at"}
@@ -30,9 +31,29 @@ def _pins(state, run):
     return selected
 
 
+def _source(db, state, run):
+    if run.get("kind") != "tracked":
+        return None
+    return rule_runtime.source(db, state["workspace"], access.project_for_run(state, run))
+
+
+def _required(db, state, run):
+    if not _source(db, state, run):
+        return False
+    version = state["requirements"][run["requirement"]]["revisions"][run["version"]-1]
+    return bool(_policies(version, run))
+
+
 def _valid(db, state, run, record):
     project = access.project_for_run(state, run)
     try:
+        collector = _source(db, state, run)
+        if (collector or {}).get("id") != record.get("source"):
+            return False
+        ruling = record.get("resolver")
+        if ruling and not access.execution_allowed(db, state, ruling, project, environment="test",
+                                                   permission="test", repos=access.repositories(run)):
+            return False
         return (_pins(state, run) == record["employees"] and
                 access.execution_allowed(db, state, record["actor"], project, environment="test",
                                          repos=access.project_repositories(state["projects"][project])))
@@ -74,6 +95,8 @@ def _verified(db, state, run, record, receipt):
 
 def blocks_completion(db, state, run):
     record = _record(state, run)
+    if _required(db, state, run) and not (record and record.get("source")):
+        return True
     if not record or not (record["findings"] or record.get("java")):
         return False
     return (not _valid(db, state, run, record) or _basis(state, run) != record["basis"]
@@ -92,9 +115,19 @@ def for_repository(rows, task, paths):
             if r["repo"] == task["repo"] and r["commit"] == task["base"] and r["path"] in paths]
 
 
+def guard_delivery(db, state, run):
+    if _source(db, state, run) or (_record(state, run) or {}).get("source"):
+        require_current(db, state, run)
+
+
 def require_current(db, state, run):
     record = _record(state, run)
-    if record and record["findings"] and (not _valid(db, state, run, record) or record["basis"] != _basis(state, run)):
+    if _required(db, state, run) and not (record and record.get("source")):
+        raise PlatformError("请先核对本轮运行回执和静态实现", 409)
+    if record and record["status"] == "disputed":
+        raise PlatformError("运行结果存在差异，请在产品团队裁决后再继续交付", 409)
+    if (record and (record["findings"] or record.get("source"))
+            and (not _valid(db, state, run, record) or record["basis"] != _basis(state, run))):
         raise PlatformError("规则修复的授权或依据已变化，请重新核对", 403)
 
 
@@ -148,6 +181,9 @@ def view(db, state, actor, req, version, conflicts):
         blocked = "已标记上线，请在新版本核对"
     elif (run.get("workflow") or {}).get("status") == "active":
         blocked = "交付执行中，完成后可核对"
+    collector = _source(db, state, run)
+    if collector and not blocked and not access.allowed(state, actor, project, environment="test", permission="test"):
+        blocked = "运行核对和裁决需本项目测试执行权限"
     status, tasks = "ready", []
     if record:
         status = record["status"]
@@ -167,13 +203,23 @@ def view(db, state, actor, req, version, conflicts):
         can_retest, blocked = False, "缺少本项目测试执行权限"
     if not blocked and needs_check and not receipt:
         blocked = "等待本轮提交与检查通过，多仓须研发和测试对同组联调"
+    can_resolve = not blocked and status == "disputed" and bool(collector)
     token = team_memory.digest([_basis(state, run), access.subject(db, state, actor, project), staff, receipt,
+                                collector["id"] if collector else None,
                                 run.get("code_revision"), record, status, blocked])
     shown = record if record and status != "stale" else {}
     verified = receipt if status == "verified" else {}
     if shown and not shown.get("java") and "coupon" in facts:
         facts = {"coupon": facts["coupon"]}
+    runtime = None
+    if collector:
+        ticket = rule_runtime.challenge(collector, state["workspace"], project, run, facts, token,
+                                        receipt if can_retest else None) if can_scan or can_retest else None
+        runtime = dict(challenge=ticket, static=shown.get("static", []), decision=shown.get("decision"),
+                       differences=shown.get("differences", []),
+                       candidate_static=shown.get("candidate_static", []) if verified else [])
     return dict(token=token, run=run["key"], status=status, rule=_summary(facts), can_scan=can_scan,
+                runtime=runtime, can_resolve=can_resolve,
                 policies=facts, reason=shown.get("reason", ""), locations=shown.get("rows", []) if shown.get("java") else [],
                 can_retest=can_retest, blocked=blocked, tasks=tasks, model=shown.get("model", ""),
                 usage=shown.get("usage", {}), checked=shown.get("checked", 0), limited=shown.get("limited", False),
@@ -214,9 +260,46 @@ def _select(model, rule, authorize, *, java=None):
         raise PlatformError("本机 Qwen 没有返回与裁决一致的字段，未写入结果或切换模型", 502) from None
 
 
+def _compare_runtime(material, captured, ticket, facts):
+    if (not material.get("java") or material["limited"]
+            or sorted(r["kind"] for r in material["rows"]) != sorted(facts)
+            or not material.get("executed")):
+        raise PlatformError(material.get("reason") or "请核对静态与运行路径的提交、方法和行号", 409)
+    for row in material["executed"]:
+        row["probe"] = captured["traces"][row["kind"]]["probe"]
+    static = material["rows"]
+    material.update(rows=material.pop("executed"), static=static, source=ticket["source"],
+                    capture=captured["digest"], collected=captured["collected"])
+    material["differences"] = sorted({r["kind"] for r in [*material["rows"], *static]
+                                      if r["actual"] != facts[r["kind"]]["value"]})
+
+
+def _resolve(db, state, member, run, payload):
+    reason = text(payload, "reason", 500)
+    if team_evidence._SENSITIVE.search(reason):
+        raise PlatformError("请移除理由中的敏感信息", 400)
+    record = _record(state, run)
+    expected = record["expected"]
+    findings = {}
+    for row in [*record["static"], *record["rows"]]:
+        value = expected[row["kind"]]
+        if row["actual"] != value:
+            key = row["kind"], row["repo"], row["path"], row["line"], row["anchor"]
+            findings[key] = dict(row, expected=value)
+    if not findings:
+        raise PlatformError("本轮没有待裁决的运行差异", 409)
+    record.update(status="repair", findings=list(findings.values()),
+                  resolver=access.subject(db, state, member, access.project_for_run(state, run)),
+                  decision=dict(reason=reason, by=member.name, at=now()))
+    activity(state, "已确认按业务裁决修复执行路径，并安排同组复验", run["key"], run["key"], actor=member)
+
+
 def apply(platform, actor, action, payload):
     from . import product_teams
-    if set(payload) != {"requirement", "version", "token"}:
+    keys = {"requirement", "version", "token"}
+    if action == RESOLVE:
+        keys.add("reason")
+    if set(payload) != keys:
         raise PlatformError("请从产品团队的当前版本核对实现", 400)
     address = {k: payload[k] for k in ("requirement", "version")}
     scan = action == SCAN
@@ -228,14 +311,27 @@ def apply(platform, actor, action, payload):
             raise PlatformError("工作区已变化", 404)
         board = product_teams.preview(db, state, member, address)
         info = board.get("implementation")
-        if not info or payload["token"] != info["token"] or not info["can_scan" if scan else "can_retest"]:
+        capability = {SCAN:"can_scan", RETEST:"can_retest", RESOLVE:"can_resolve"}[action]
+        if not info or payload["token"] != info["token"] or not info[capability]:
             raise PlatformError("授权、规则或提交证据已变化，或尚未满足核对条件", 409)
         return member, state, state["runs"][info["run"]], info
 
+    if action == RESOLVE:
+        with platform.store.transaction() as db:
+            member, state, run, _ = read(db)
+            _resolve(db, state, member, run, payload)
+            platform.store.save(db, actor.workspace, state)
+            return product_teams.preview(db, state, member, address)
+
     with platform.store.transaction(write=False) as db:
         _, state, run, info = read(db)
+        ticket = (info["runtime"] or {}).get("challenge")
+        captured = rule_runtime.read(db, ticket) if ticket else None
     facts = info["policies"]
-    material = rule_evidence.inspect(platform.tracked, actor.workspace, run, candidate=not scan, policies=facts)
+    material = rule_evidence.inspect(platform.tracked, actor.workspace, run, candidate=not scan, policies=facts,
+                                     traces=captured["traces"] if captured else None)
+    if captured:
+        _compare_runtime(material, captured, ticket, facts)
     if scan:
         from . import development
         model = development.default_model(platform.models, actor.workspace)
@@ -270,22 +366,43 @@ def apply(platform, actor, action, payload):
     with platform.store.transaction() as db:
         member, state, run, info = read(db)
         project = access.project_for_run(state, run)
+        if captured:
+            rule_runtime.consume(db, ticket, captured)
         if scan:
             previous = _record(state, run)
-            if previous and (previous["findings"] or previous.get("java")) and (
+            if captured and previous:
+                prior = previous.get("static", previous["rows"])
+                if previous.get("source") and not rule_evidence.corrected(
+                        previous["rows"], material["rows"], {r["kind"]:r["actual"] for r in previous["rows"]}):
+                    raise PlatformError("同一基线的运行路径或实测判定已变化，请重新核实交付范围", 409)
+                if prior and prior != material["static"]:
+                    raise PlatformError("已登记的静态证据不一致，请核对基线", 409)
+            elif previous and (previous["findings"] or previous.get("java")) and (
                     previous.get("java") != material.get("java") or
                     (previous["rows"] and previous["rows"] != material["rows"])):
                 raise PlatformError("已登记的基线证据不一致，请重新核对")
             status = "repair" if findings else "matched" if material["rows"] and not material["limited"] else "unknown"
+            if captured and material["differences"]:
+                status, findings = "disputed", []
             state.setdefault(LEDGER, {})[run["key"]] = dict(
                 **material, status=status, findings=findings, expected=expected, usage=usage, model=model["id"],
                 basis=_basis(state, run), employees=_pins(state, run), actor=access.subject(db, state, member, project), at=now())
             label = "已交研发修复并安排测试复验" if findings else "完成规则实现核对"
+            if status == "disputed":
+                label = "运行或静态实现与业务规则不符，等待裁决"
         else:
             record = _record(state, run)
             if (material["limited"] or material.get("java") != record.get("java")
                     or not rule_evidence.corrected(record["rows"], material["rows"], record["expected"])):
                 raise PlatformError("候选实现仍有差异或原判断位置缺失，不能通过复验")
+            if captured:
+                if rule_runtime.inputs(record["rows"]) != rule_runtime.inputs(material["rows"]):
+                    raise PlatformError("复验必须使用与基线一致的探针输入", 409)
+                if (material["differences"] or not rule_evidence.corrected(record["static"], material["static"], record["expected"])
+                        or {r["trace"] for r in record["rows"]} & {r["trace"] for r in material["rows"]}):
+                    raise PlatformError("请核对同组静态实现，并重新采集实际执行路径", 409)
+                record.update(candidate_static=material["static"], candidate_capture=material["capture"],
+                              candidate_collected=material["collected"])
             record.update(proof=_proof(state, run), corrections=material["rows"], tested_at=now(),
                           tester=access.subject(db, state, member, project))
             label = "规则修复已通过同组复验"
