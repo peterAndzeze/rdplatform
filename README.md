@@ -5,7 +5,7 @@ ai 自动化开发平台
 
 面向需求、产品、研发、测试的 AI Agent 开发平台。在「产品团队」登记一条业务线产品，即可组建四岗团队，关联多个项目，按需求版本共享标准产出。支持本机 Qwen 起草、多人文档协作、多仓交付、模型接力、联调和 Skill 进化。真实交付交给既有 CI/CD 发布，平台保留人工上线确认。默认仅监听回环地址。
 
-[业务线登记与四岗交付指南](docs/product-teams.md) · [团队知识库与长期记忆](docs/team-memory.md) · [规则裁决与跨项目晋升](docs/team-rules.md) · [当前范围与剩余工作](docs/product-coverage.md) · [三版设计与参考资料逐项核对](docs/requirements-audit.md)
+[业务线登记与四岗交付指南](docs/product-teams.md) · [团队知识库与长期记忆](docs/team-memory.md) · [规则裁决与跨项目晋升](docs/team-rules.md) · [从需求原文定位到 Git 实现](docs/rule-evidence.md) · [当前范围与剩余工作](docs/product-coverage.md) · [三版设计与参考资料逐项核对](docs/requirements-audit.md)
 
 ## 启动
 

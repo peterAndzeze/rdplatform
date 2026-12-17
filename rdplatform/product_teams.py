@@ -3,7 +3,7 @@
 from copy import deepcopy
 from uuid import uuid4
 
-from . import access, document_review, rule_conflicts, team_evidence, team_memory, team_rules, workflow
+from . import access, document_review, rule_code, rule_conflicts, team_evidence, team_memory, team_rules, workflow
 from .domain import PlatformError, activity, entity, now, text
 
 REGISTER = "register_product"
@@ -243,6 +243,7 @@ def _preview(db, state, actor, payload, *, scopes=None):
         upstream.append(dict(role=role, revision=revision))
     return dict(product=product["id"], project=project, requirement=req["id"], version=number,
                 latest=latest, editable=editable, stages=stages, governance=governance,
+                implementation=rule_code.view(db, state, actor, req, version, library.conflicts.get((req["id"], number), [])),
                 memory=dict(items=library.items, reviews=library.reviews))
 
 

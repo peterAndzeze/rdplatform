@@ -22,7 +22,7 @@ from . import access, deployments, development, dispatch_maintenance, handoff, m
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
 from . import alert_delivery, subscription_monitor, documents, manual_completion, document_review
-from . import product_teams, team_rules, rule_conflicts, cross_retest, delivery_metrics, iteration, release_evidence, service_catalog, service_map, service_rollout, workbench
+from . import product_teams, team_rules, rule_code, rule_conflicts, cross_retest, delivery_metrics, iteration, release_evidence, service_catalog, service_map, service_rollout, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
@@ -31,7 +31,7 @@ from .tracked import RepoBinding, TrackedDelivery, configured_integrations, defa
 
 
 EDITOR = {
-    product_teams.PREVIEW, product_teams.SAVE, product_teams.DRAFT, team_rules.RESOLVE, team_rules.PROPOSE,
+    *rule_code.ACTIONS, product_teams.PREVIEW, product_teams.SAVE, product_teams.DRAFT, team_rules.RESOLVE, team_rules.PROPOSE,
     manual_completion.COMPLETE,
     alert_delivery.ACK,
     service_catalog.PREVIEW, service_map.PREVIEW, *cross_retest.ACTIONS,
@@ -529,6 +529,8 @@ class Platform:
             return self._sync_git_repository(actor, payload)
         if action in cross_retest.ACTIONS:
             return cross_retest.apply(self, actor, action, payload)
+        if action in rule_code.ACTIONS:
+            return rule_code.apply(self, actor, action, payload)
         if action == product_teams.DRAFT:
             from . import team_drafting
             return team_drafting.generate(self, actor, payload)

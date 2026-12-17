@@ -117,10 +117,12 @@ def _draft(req, version, project, sheet, *, dependencies, compatibility, release
                "based_on": based_on, "tasks": tasks, "clauses": clauses, "compatibility": compatibility, "release": release}
     if rules:
         for c in rules:
-            if not any(c["new"] in row["text"] for row in clauses):
+            if not any(c.get("proposal", c["new"]) in row["text"] and row["repos"]
+                       and (not c.get("lines") or row["start_line"] <= c["lines"][-1] <= row["end_line"])
+                       for row in clauses):
                 raise PlatformError("请先采纳并分配已裁决的业务条款")
         for row in clauses:
-            row["text"] = rule_conflicts.effective(row["text"], rules)
+            row["text"] = rule_conflicts.effective(row["text"], rules, start_line=row["start_line"])
         details["rulings"] = rule_conflicts.required(rules)
     if sheet.get("service_context"):
         details["catalog_sha256"] = sheet["service_context"]["sha256"]

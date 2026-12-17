@@ -109,6 +109,7 @@ def view(db, state, actor, product, req, version, library):
     conflicts = []
     for c in library.conflicts.get((rid, number), []):
         conflicts.append(dict(_row(c, ("id", "subject", "old", "new", "origin", "ambiguous")),
+                              **{k: c[k] for k in ("kind", "lines", "evidence", "proposal") if k in c},
                               decision=_decision(c["decision"]), can_decide=editable and not locked and not c["ambiguous"],
                               can_propose=bool(editable and targets and c["decision"] and shared and not c["imported"])))
     promotions = []

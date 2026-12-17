@@ -53,6 +53,9 @@ def blocker(db, state, run, actor, group):
             or any((run.get(stage) or {}).get("passed") is False
                    for stage in ("integration_review", "integration_validation"))):
         return "当前提交组验证失败，请先修复并重新验证。"
+    from . import rule_code
+    if rule_code.blocks_completion(db, state, run):
+        return "规则实现有差异，请先由研发修复并通过本轮提交组的测试复验。"
     if not release_evidence.eligible(run):
         return "本轮要求研发和测试核对接口契约与验收场景，请先补齐同一提交组的通过回执。"
     flow = run.get("workflow") or {}

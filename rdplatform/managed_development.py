@@ -8,7 +8,7 @@ from copy import copy, deepcopy
 from . import development, field_examples, model_handoff_context, model_transport, quality_scan, record_fields, repair_skills
 from .development import Development
 from .domain import PlatformError
-from .models import is_local
+from .models import QWEN_ID, is_local
 
 
 REPOSITORY_HEADING = re.compile(r"##[ \t]+([a-z0-9-]+)([ \t]*仓(?:库)?)?[ \t]*")
@@ -220,7 +220,12 @@ class ManagedDevelopment(Development):
         tasks = snapshot.get("tasks", ())
         scoped = self._scoped(workspace, tasks)
         targets = snapshot.get("record_fields") if self.propose in (development.propose, model_handoff_context.propose) else None
-        if scoped is self and (targets or snapshot.get("requirement", {}).get("quality_gate_feedback")):
+        fixes = snapshot.get("rule_repairs")
+        if fixes:
+            model = self.models.get(snapshot["development"]["model"]["id"])
+            if not is_local(model) or model.get("id") != QWEN_ID or model.get("runtime") != "managed-qwen":
+                raise PlatformError("规则修复仅允许使用受管本机 Qwen", 403)
+        if scoped is self and (targets or fixes or snapshot.get("requirement", {}).get("quality_gate_feedback")):
             scoped = copy(self)
         if scoped is not self:
             scoped._record_targets = targets
@@ -234,6 +239,13 @@ class ManagedDevelopment(Development):
             def propose(model, requirement, base, files, **options):
                 if is_local(model) and requirement.get("repository") in aliases and isinstance(requirement.get("source"), str):
                     requirement = {**requirement, "source": _legacy_repository_headings(requirement["source"], aliases)}
+                if fixes and not snapshot.get("repair") and not snapshot.get("precheck_feedback"):
+                    from . import rule_code
+                    # Attach evidence only after the worker has opened its authorized files.
+                    repo = requirement.get("repository") or (tasks[0]["repo"] if len(tasks) == 1 else None)
+                    task = next((t for t in tasks if t["repo"] == repo and t["base"] == base), None)
+                    if task and (rows := rule_code.for_repository(fixes, task, files)):
+                        requirement = {**requirement, "rule_repairs": rows}
                 if quality := requirement.get("quality_gate_feedback"):
                     repo = requirement.get("repository")
                     requirement = {**requirement, "quality_gate_feedback": {**quality, "findings": [

@@ -765,6 +765,9 @@ class Dispatcher:
         if stage == "development":
             snapshot.update(key=run["key"], requirement=requirement_design.delivery_requirement(state, run),
                             development=deepcopy(run["workflow"]["development"]))
+            from . import rule_code
+            if findings := rule_code.repairs(state, run):
+                snapshot["rule_repairs"] = findings
             if feedback := quality_gates.feedback(run):
                 snapshot["requirement"]["quality_gate_feedback"] = feedback
                 if skill := flow["quality_retry"].get("skill"):
@@ -952,6 +955,8 @@ class Dispatcher:
                 raise PlatformError(RECOVERY_AUTHORIZATION_CHANGED, 403)
 
     def _model_authority(self, db, state, run):
+        from . import rule_code
+        rule_code.require_current(db, state, run)
         require_initiator(db, state, run)
         iteration.require_current(state, run)
         step = next(row for row in run["workflow"]["stages"] if row["id"] == "development")

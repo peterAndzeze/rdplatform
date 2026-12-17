@@ -285,6 +285,16 @@ function compareRules(row,esc,choose=false) {
   return `<div class="tm-compare">${choices.join("")}</div>`;
 }
 
+function proposalSource(row,esc) {
+  const lines=row.lines || [], evidence=row.evidence || [];
+  if (!lines.length || lines.length!==evidence.length ||
+      !lines.every(i=>Number.isSafeInteger(i) && i>0)) return "";
+  return `<details class="tm-rule-source">
+    <summary>${esc(row.kind || "本版依据")} · 原文第 ${lines.join("、")} 行</summary>
+    ${evidence.map((source,i)=>`<p><b>${lines[i]}</b><span>${esc(source)}</span></p>`).join("")}
+  </details>`;
+}
+
 function rulingDetails(d,{esc,time}) {
   return `<p class="tm-ruling"><strong>${choiceName(d.choice)}</strong> · ${esc(d.reason)}<small>${esc(d.by)} · ${esc(time(d.at))} · 第 ${esc(d.revision)} 次裁决</small></p>`;
 }
@@ -337,7 +347,7 @@ function rulePanel(view,ctx,ui) {
         "请核对产品规格，将选定的规则单独成行后再共享。":"";
     return `<article data-rule="conflict">
       <header><strong>${esc(c.subject)}</strong> <span class="tm-state ${c.decision?"tm-shared":"tm-stale"}">${c.decision?"已裁决":"待裁决"}</span></header>
-      ${compareRules(c,esc)}
+      ${compareRules(c,esc)}${proposalSource(c,esc)}
       ${c.decision?rulingDetails(c.decision,ui):""}
       ${hint?`<p class="micro">${hint}</p>`:""}
       ${ruleButtons(c,i,view,ctx)}
@@ -364,7 +374,7 @@ export function ruleForm(action,row,view,ctx,ui) {
     <textarea name="${name}" required class="compact" maxlength="500" placeholder="${placeholder}"></textarea></label>`;
   let contents;
   if (action==="resolve") {
-    contents=`<fieldset><legend>选择本版采用的规则</legend>${compareRules(row,esc,true)}</fieldset>
+    contents=`<fieldset><legend>选择本版采用的规则</legend>${compareRules(row,esc,true)}</fieldset>${proposalSource(row,esc)}
       ${reason("裁决理由","reason","说明适用条件、判断依据与例外情况")}
       <p class="micro">${row.decision?"重新裁决会使依赖原结论的岗位重新复核。":"裁决后，请在产品规格中核对并共享选定的规则。"}</p>`;
   } else if (action==="promote") {
@@ -401,10 +411,19 @@ export function insertRuling(text,row) {
   const previous=row.decision.choice==="old"?row.new:row.old;
   const lines=text.split("\n");
   const content=line=>line.trim().replace(/^[-*+]\s+/,"");
-  if (lines.some(line=>content(line)===selected)) return text;
-  if (lines.some(line=>content(line)===previous)) {
-    return lines.map(line=>content(line)===previous?line.replace(previous,()=>selected):line).join("\n");
+  const replaces=[previous,row.proposal].filter(v=>v && v!==selected);
+  const hasRule=lines.some(line=>content(line)===selected);
+  if (lines.some(line=>replaces.includes(content(line)))) {
+    let written=hasRule;
+    return lines.flatMap(line=>{
+      const value=content(line);
+      if (!replaces.includes(value)) return [line];
+      if (written) return [];
+      written=true;
+      return [line.replace(value,()=>selected)];
+    }).join("\n");
   }
+  if (hasRule) return text;
   return (text.trim()?text.trimEnd()+"\n":"")+selected;
 }
 
@@ -517,6 +536,67 @@ function outputHistory(stage,ctx,ui) {
       <p class="micro">${referenceNames(row,roles,ui.esc)}</p>${pinned(row,ui)}${values(role,row.fields,ui.esc)}</details>`).join("")}</details>`;
 }
 
+const codeStates={
+  ready:["待核对","draft"], repair:["待修复","stale"], matched:["实现匹配","draft"],
+  verified:["复验通过","shared"], unknown:["需人工核对","stale"], stale:["依据已变更","stale"]
+};
+const codeActions={
+  scan:["audit_rule_code","本机 Qwen 核对实现","正在核对规则与 Git 代码…"],
+  retest:["retest_rule_code","复验修复","正在核对修复提交和双岗回执…"]
+};
+
+export function implementationPayload(view) {
+  return {requirement:view.requirement,version:view.version,token:view.implementation.token};
+}
+
+function canCheck(view,action) {
+  const impl=view.implementation;
+  return view.latest && view.editable && impl?.token && impl["can_"+action]===true;
+}
+
+function implementationPanel(view,{esc}) {
+  const impl=view.implementation;
+  if (!impl) return "";
+  const [status,tone]=codeStates[impl.status] || codeStates.unknown;
+  const actions=Object.keys(codeActions).filter(k=>canCheck(view,k)).map(k=>
+    `<button type="button" class="btn small primary" data-code="${k}">${codeActions[k][1]}</button>`);
+  const findings=(impl.findings||[]).map(row=>`<article class="tm-code-finding">
+    <div><strong>${esc(row.repo)}</strong><code>${esc(row.path)}:${esc(row.line)}</code>
+      <span class="tm-code-change">${esc(row.actual)} → ${esc(row.expected)}</span></div>
+    <p class="tm-code-before"><span>原实现</span><code>${esc(row.original)}</code></p>
+    <p class="tm-code-after"><span>修复建议</span><code>${esc(row.replacement)}</code></p>
+    <details><summary>基线提交 · ${esc(row.commit.slice(0,12))}</summary><code>${esc(row.commit)}</code></details>
+  </article>`).join("");
+  const tasks=(impl.tasks||[]).map(t=>`<div><b>${t.role==="engineering"?"研发":"测试"}</b>
+    <span>${esc(t.label)}</span><strong>${esc(t.status)}</strong></div>`).join("");
+  const group=impl.group?`<details class="tm-code-group"><summary>提交组 · ${esc(impl.group.slice(0,16))} · ${impl.commits.length} 仓</summary>
+    <p><b>提交组</b><code>${esc(impl.group)}</code></p>
+    ${impl.commits.map(c=>`<p><b>${esc(c.repo)}</b><code>${esc(c.commit)}</code></p>
+      ${(impl.corrections||[]).filter(r=>r.repo===c.repo && r.commit===c.commit).map(r=>
+        `<div class="tm-code-after">复验位置 · ${esc(r.path)}:${esc(r.line)}<code>${esc(r.original)}</code></div>`).join("")}`).join("")}
+  </details>`:"";
+  return `<section data-code="panel" class="card tm-code" aria-label="代码实现核对">
+    <header><h3>代码实现核对</h3><span class="tm-state tm-${tone}">${status}</span>
+      ${impl.status==="ready"?"":`<small>已检查 ${esc(impl.checked)} 个文件</small>`}
+      ${impl.limited?'<span class="tm-state tm-stale">扫描范围受限</span>':""}
+    </header>
+    <p>本版规则 · ${esc(impl.rule)}</p>
+    ${findings}
+    ${tasks?`<div class="tm-code-tasks">${tasks}</div>`:""}
+    ${group}
+    ${impl.blocked?`<p class="micro">${esc(impl.blocked)}</p>`:""}
+    <footer>
+      <p class="micro" role="status">${impl.status==="verified"?(impl.commits.length>1?"已核对同组研发和测试回执。":"已核对该提交的仓库检查回执。"):
+        impl.status==="ready"?"仅在本机分析授权仓库的固定提交。":findings?"修复建议不会直接修改仓库。":""}</p>
+      <div class="actions">
+        ${impl.run?`<a class="btn small" href="#delivery/${encodeURIComponent(impl.run)}">查看交付</a>`:""}
+        <button type="button" class="btn small" data-team-refresh>刷新核对结果</button>
+        ${actions.join("")}
+      </div>
+    </footer>
+  </section>`;
+}
+
 export function teamOutput(view,ctx,ui) {
   const {esc,btn}=ui;
   const {role,roles}=ctx;
@@ -547,7 +627,7 @@ export function teamOutput(view,ctx,ui) {
       ${!restricted && stage.sources.length?`<section><h3>本版依据</h3>${stage.sources.map(s=>`<p>${esc(s)}</p>`).join("")}</section>`:""}
       ${positionSummary(ctx,ui)}</aside>
     </div>`;
-  return memories(view,ctx,ui)+rulePanel(view,ctx,ui)+positions(ctx,esc,view)+active;
+  return memories(view,ctx,ui)+rulePanel(view,ctx,ui)+implementationPanel(view,ui)+positions(ctx,esc,view)+active;
 }
 
 export function teamEditBody(view,ctx,stage,ui) {
@@ -611,7 +691,46 @@ export async function mountTeam(root,ctx,ui) {
       root.innerHTML=`<p class="tm-tip" role="alert">${ui.esc(error.message)}</p>`;
     }
   }
+  async function checkImplementation(action) {
+    const snapshot=view;
+    if (!canCheck(snapshot,action) || root.querySelector(".tm-code[aria-busy=true]")) return;
+    const request=++pending;
+    const panel=root.querySelector("[data-code=panel]");
+    const note=panel.querySelector("footer p");
+    note.setAttribute("role","status");
+    const [verb,,progress]=codeActions[action];
+    const buttons=[...root.querySelectorAll("button:enabled")];
+    buttons.forEach(el=>el.disabled=true);
+    panel.setAttribute("aria-busy","true");
+    note.textContent=progress;
+    try {
+      const result=await ui.request(verb,implementationPayload(snapshot));
+      if (!root.isConnected || request!==pending || snapshot!==view) return;
+      if (result.product!==team.id || result.requirement!==key.requirement || result.version!==key.version)
+        return read();
+      view=result;
+      root.innerHTML=teamOutput(view,ctx,ui);
+      root.querySelector("[data-code=panel]")?.scrollIntoView({block:"nearest"});
+      ui.notify(view.implementation?.status==="verified"?"已完成同组复验。":"代码核对结果已更新。");
+    } catch (e) {
+      if (!root.isConnected || request!==pending) return;
+      if (e.status===401) return ui.expire();
+      if ([403,404].includes(e.status)) return ui.denied();
+      if (e.status===409) {
+        ui.notify(e.message+" 请按最新证据核对。");
+        root.innerHTML='<p role="status">正在刷新依据…</p>';
+        return read();
+      }
+      note.setAttribute("role","alert");
+      note.textContent=e.message;
+    } finally {
+      panel.removeAttribute("aria-busy");
+      buttons.forEach(el=>el.disabled=false);
+    }
+  }
   root.addEventListener("click",event=>{
+    const check=event.target.closest("button[data-code]");
+    if (view && check && Object.hasOwn(codeActions,check.dataset.code)) return checkImplementation(check.dataset.code);
     if (event.target.closest("[data-memory=open]")) return read(true);
     const ruleButton=event.target.closest("button[data-rule][data-row]");
     if (ruleButton && view?.governance) {

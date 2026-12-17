@@ -1,0 +1,145 @@
+"""Bounded, read-only evidence from Python comparisons in pinned Git objects."""
+import ast
+from collections import Counter
+import re
+
+from . import team_evidence, tracked_knowledge
+from .domain import PlatformError
+
+
+CLOCKS = {"accepted_at", "paid_at"}
+EXPIRY = {"expires_at", "coupon_expires_at", "voucher_expires_at"}
+CONTEXT = re.compile(r"coupon|voucher|返券|优惠券|券状态", re.I)
+MAX_FINDINGS = 64
+
+
+def _literal_keys(tree):
+    # A single module constant, never a shadowed parameter or reassigned local.
+    bindings = Counter()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            bindings[node.id] += 1
+        elif isinstance(node, ast.arg):
+            bindings[node.arg] += 1
+        elif isinstance(node, ast.alias):
+            bindings[node.asname or node.name.split(".")[0]] += 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bindings[node.name] += 1
+    return {stmt.targets[0].id: stmt.value.value for stmt in tree.body
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+            and bindings[stmt.targets[0].id] == 1 and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str) and stmt.value.value in CLOCKS}
+
+
+def _key(node, constants):
+    if isinstance(node, ast.Subscript):
+        if isinstance(node.slice, ast.Constant):
+            return node.slice
+        if isinstance(node.slice, ast.Name) and node.slice.id in constants:
+            return ast.copy_location(ast.Constant(value=constants[node.slice.id]), node.slice)
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+            and len(node.args) == 1 and isinstance(node.args[0], ast.Constant)):
+        return node.args[0]
+    return None
+
+
+def locations(source):
+    """Compare keys at the same decision point. Comments, docstrings and fixtures aren't proof."""
+    tree = ast.parse(source)
+    constants = _literal_keys(tree)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    lines = source.split("\n")
+    results = []
+    for test in ast.walk(tree):
+        if not isinstance(test, ast.Compare) or len(test.ops) != 1 or not isinstance(
+                test.ops[0], (ast.Gt, ast.GtE, ast.Lt, ast.LtE)):
+            continue
+        left, right = _key(test.left, constants), _key(test.comparators[0], constants)
+        if not left or not right or not isinstance(left.value, str) or not isinstance(right.value, str):
+            continue
+        reverse = right.value in CLOCKS
+        field, expiry = (right, left) if reverse else (left, right)
+        if field.value not in CLOCKS or expiry.value not in EXPIRY or field.lineno != field.end_lineno:
+            continue
+        scope, node, branch = [], test, None
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                scope.append(node.name)
+            if isinstance(node, (ast.IfExp, ast.If)) and node.test is test:
+                branch = node
+        if not scope or any(name.startswith("test_") for name in scope):
+            continue
+        effects = {n.value for n in ast.walk(branch) if isinstance(n, ast.Constant)
+                   and isinstance(n.value, str)} if branch else set()
+        if not (CONTEXT.search(" ".join([*scope, expiry.value])) or {"closed", "returned"} <= effects):
+            continue
+        line = lines[field.lineno-1].rstrip("\r")
+        # AST column offsets are UTF-8 byte offsets, not Unicode string indices.
+        token = line.encode()[field.col_offset:field.end_col_offset].decode()
+        alias = constants.get(token) == field.value
+        if (not alias and token not in {repr(field.value), '"'+field.value+'"'} or len(line) > 500
+                or team_evidence._SENSITIVE.search(line)):
+            continue
+        column = len(line.encode()[:field.col_offset].decode()) + (0 if alias else 1)
+        results.append(dict(line=field.lineno, column=column, original=line, actual=field.value,
+                            scope=".".join(reversed(scope)), expiry=expiry.value,
+                            operator=type(test.ops[0]).__name__, reverse=reverse, alias=token if alias else ""))
+    return results
+
+
+def replace_field(row, target):
+    if target not in CLOCKS:
+        raise ValueError
+    start = row["column"]
+    if row["alias"]:
+        return row["original"][:start] + '"' + target + '"' + row["original"][start + len(row["alias"]):]
+    return row["original"][:start] + target + row["original"][start + len(row["actual"]):]
+
+
+def corrected(before, after, expected):
+    def anchors(rows):
+        return Counter(tuple(row.get(k) for k in ("repo", "path", "scope", "expiry", "operator", "reverse"))
+                       for row in rows)
+    return bool(before and anchors(before) == anchors(after) and all(r["actual"] == expected for r in after))
+
+
+def inspect(tracked, workspace, run, *, candidate=False):
+    rows, checked, limited = [], 0, False
+    for task in run["tasks"]:
+        if candidate:
+            binding = tracked_knowledge._fixed(tracked, workspace, run, task)
+            commit = task["change"]["commit"]
+        else:
+            binding = tracked.binding_for_task(workspace, task)
+            tracked.require_source(binding, task)
+            commit = task["base"]
+        try:
+            files, partial = tracked_knowledge._baseline_files(binding.path, commit, ["coupon", "order", "voucher"])
+            limited |= partial
+            selected = []
+            for path, oid, size in files:
+                if not path.endswith(".py") or path.startswith("tests/") or "/tests/" in path:
+                    continue
+                if (not path.isprintable() or team_evidence._SENSITIVE.search(path)
+                        or path.rsplit("/", 1)[-1].startswith("test_")):
+                    continue
+                selected.append((path, oid, size))
+            for path, blob in tracked_knowledge.baseline_blobs(binding.path, selected):
+                try:
+                    code = blob.decode()
+                    if "expires_at" not in code:
+                        checked += 1
+                        continue
+                    matches = locations(code)
+                except (SyntaxError, RecursionError, UnicodeError, ValueError):
+                    limited = True
+                    continue
+                checked += 1
+                for row in matches:
+                    if len(rows) == MAX_FINDINGS:
+                        raise PlatformError("可核对的位置过多，请缩小本次交付范围", 409)
+                    rows.append(dict(row, repo=task["repo"], path=path, commit=commit))
+        except tracked_knowledge.READ_ERRORS as error:
+            raise PlatformError("无法读取已固定的 Git 证据，请核对仓库来源与提交", 409) from error
+    return dict(rows=rows, checked=checked, limited=limited)
