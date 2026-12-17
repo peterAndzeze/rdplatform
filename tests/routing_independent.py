@@ -1,0 +1,37 @@
+"""Six held-out documents. Expected owners and answers are evaluation data only."""
+INDEPENDENT = [
+    ("联赛计分与排行榜", ["ranking-service", "venue-service", "score-service"],
+     ["同一场比赛的最终比分只允许登记一次。", "比赛结束后应尽快刷新联赛排行榜。"],
+     ["AC-13 完赛后排行榜展示最新排名", "AC-35 拒绝重复登记同场比赛的最终比分"],
+     ["ranking-service", "score-service"],
+     [(2, "deadline", "自比赛结束起三分钟内刷新联赛排行榜。")]),
+    ("播客音频转码与节目发布", ["comment-service", "transcoding-service", "publishing-service"],
+     ["音频转码失败后应重试若干次。", "缺少节目标题时禁止发布。"],
+     ["AC-21 音频转码失败后重新转码", "AC-09 拒绝发布无标题节目"],
+     ["transcoding-service", "publishing-service"],
+     [(1, "count", "同一音频转码失败后最多重试三次，仍失败则标记为转码失败。")]),
+    ("气象观测与天气预报", ["forecast-service", "observation-service", "map-service"],
+     ["同一气象站在同一时刻只保留一条气温观测记录。", "各城市的天气预报应定期更新。"],
+     ["AC-06 重复上报不新增相同时刻的气温观测记录", "AC-24 按周期更新各城市的天气预报"],
+     ["observation-service", "forecast-service"],
+     [(2, "interval", "每天零点首次更新各城市的天气预报，此后每隔六小时更新一次。")]),
+    ("公益捐款与电子收据", ["receipt-service", "campaign-service", "donation-service"],
+     ["大额捐款须进入人工复核。", "同一捐款编号只能开具一张电子收据。"],
+     ["AC-32 重复申请不再开具第二张电子收据", "AC-10 达到复核门槛的捐款进入人工复核"],
+     ["receipt-service", "donation-service"],
+     [(1, "threshold", "单笔捐款金额达到或超过一万元时进入人工复核。")]),
+    ("社区发帖与评论", ["profile-service", "post-service", "comment-service"],
+     ["帖子标题不得超过四十个汉字。", "评论发布后十分钟内允许作者撤回，满十分钟禁止撤回。"],
+     ["AC-18 拒绝提交标题含四十一个汉字的帖子", "AC-05 评论发布满十分钟后作者不能撤回评论"],
+     ["post-service", "comment-service"], []),
+    ("航班选座与行李托运", ["seat-service", "baggage-service", "flight-service"],
+     ["同一航班的同一座位禁止分配给两名旅客。", "单件托运行李的重量不得超过二十三公斤。"],
+     ["AC-02 拒绝托运重量为二十四公斤的单件行李", "AC-27 拒绝为第二名旅客分配已占用的座位"],
+     ["baggage-service", "seat-service"], []),
+]
+
+RULE_SCENARIOS = {
+    "联赛计分与排行榜": [1, 0], "播客音频转码与节目发布": [0, 1],
+    "气象观测与天气预报": [0, 1], "公益捐款与电子收据": [1, 0],
+    "社区发帖与评论": [0, 1], "航班选座与行李托运": [1, 0],
+}

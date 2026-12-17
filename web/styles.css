@@ -261,3 +261,58 @@ p + p{margin-top:6px}
 .doc-origin li a { color:#2252bb; font-weight:600; text-decoration:underline; text-underline-offset:3px }
 .doc-origin li p { white-space:pre-line; max-height:10em; overflow:auto }
 @media(max-width:600px) { .doc-origin {padding:14px} .do-head>div {flex-direction:column;align-items:flex-start;gap:2px} }
+
+/* Document decisions and design annotations */
+.do-check { margin-top:12px; padding-top:12px; border-top:1px solid #dce6f4 }
+.do-check .do-head>div { flex-direction:column; align-items:flex-start; gap:2px }
+.do-check small,.do-entry small { font-size:12px; color:var(--muted) }
+.do-check .do-target { color:var(--blue); font-weight:600 }
+.do-check .do-note,.do-source-notes { padding:7px 10px; border-left:3px solid #72b8aa; background:#eff9f7; color:#1b584d; overflow-wrap:anywhere }
+.do-source-notes { margin:8px 0; border-radius:0 8px 8px 0; font-size:13px }
+.do-source-notes p { margin:4px 0; white-space:pre-line }
+
+.dialog.impact-panel:has([data-form=document-check]) { overflow:hidden; max-height:calc(100dvh - 24px) }
+.dialog.impact-panel .inner:has([data-form=document-check]) {
+  display:grid; grid-template-rows:auto minmax(0,1fr); gap:0; padding:0; max-height:calc(100dvh - 28px)
+}
+.dialog .inner:has([data-form=document-check])>.card-head { padding:12px 20px; border-bottom:1px solid var(--edge); margin:0 }
+[data-form=document-check] { display:grid; grid-template-rows:minmax(0,1fr) auto; min-height:0; min-width:0; overflow-wrap:anywhere }
+.do-scroll { background:var(--bg); overflow:auto; padding:12px 20px 18px; overscroll-behavior:contain }
+.do-title { margin:0; font-size:13px; color:var(--muted) }
+.do-section,.do-group { margin:15px 0 5px }
+.do-group,.do-line,.do-line>div,.do-repos,[data-form=document-check] footer,.do-progress { display:flex; flex-wrap:wrap; align-items:center; gap:8px }
+.do-group,.do-line { justify-content:space-between }
+.do-section,.do-group h3 { font-size:15px; color:var(--navy) }
+.do-group h3,.do-group+.micro { margin:0 }
+.do-entry { margin-top:10px; background:#fff; padding:13px 15px; border:1px solid #d9e2ee; border-radius:12px; box-shadow:var(--shadow) }
+.do-entry.is-ready { border-color:#bcdfd5; box-shadow:inset 3px 0 #439a84 }
+.do-entry.is-invalid { border-color:#c65524; box-shadow:0 0 0 2px #ffe3cb }
+.do-entry h3 { font-size:14px; font-weight:600; line-height:1.6; margin:7px 0; white-space:pre-line }
+.do-excerpt { padding-left:9px; margin:8px 0; border-left:2px solid #ccd9e9; color:var(--muted); font-size:13px }
+.do-entry fieldset { margin:0 0 10px; padding:0; border:0; min-width:0 }
+.do-entry legend { color:var(--muted); padding:0 0 6px; font-size:13px }
+.do-entry legend small { margin-left:9px; color:var(--blue); white-space:nowrap }
+.do-entry textarea,.do-entry select { font-size:14px; min-height:35px; padding:5px 10px; background:#fff; border:1px solid #ccd7e6; border-radius:7px }
+.do-entry select { min-width:94px; cursor:pointer }
+.do-entry textarea { display:block; width:100%; resize:vertical; line-height:1.6; field-sizing:content }
+.do-entry textarea::placeholder { color:#66778e }
+.do-repos label { display:flex; align-items:center; gap:7px; border:1px solid var(--edge); border-radius:8px; padding:6px 10px; max-width:100%; cursor:pointer; font-size:13px }
+.do-repos label:hover,.do-repos label:focus-within { border-color:#89a5dc }
+.do-repos label:has(:checked) { background:var(--blue-pale); color:#1b44af; border-color:#b7cef8 }
+.do-repos input { width:16px; height:16px; margin:0; flex:none; accent-color:var(--blue) }
+[data-form=document-check] footer { padding:12px 20px; background:#fff; border-top:1px solid var(--edge); justify-content:flex-end }
+[data-check-error] { flex-basis:100%; color:#9d3e12; background:#fff3e7; margin:0; padding:6px 10px; border-radius:6px; font-size:13px }
+.do-progress { flex:1; color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums }
+.do-progress progress { width:100px; height:12px; accent-color:var(--teal) }
+@media(max-width:600px) {
+  .do-check .btn { width:100% }
+  .dialog.impact-panel:has([data-form=document-check]) { width:calc(100% - 12px) }
+  .dialog .inner:has([data-form=document-check])>.card-head,.do-scroll,[data-form=document-check] footer { padding:10px 12px }
+  .do-entry { padding:11px }
+  .do-entry select,.do-entry textarea { font-size:16px; min-height:41px }
+  .do-repos label { min-height:42px }
+  .do-line>div { flex:1; gap:3px 6px }
+  .do-progress { flex-basis:100% }
+  .do-progress progress { flex:1 }
+  [data-form=document-check] footer .btn { flex:1; min-height:42px }
+}

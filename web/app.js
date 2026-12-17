@@ -24,7 +24,7 @@ import {completionCard, completionDialog, completionLabel, rehearsalOptions, reh
 import {activeRelease, bindCanaryOption, bindContractFilters, bindReuseOption, deploymentState, liveGroup, releaseEvidenceCard, releaseVerdict,
   reuseOption, serviceRollout, stagedPolicy, stagedServicesOption} from "./release-evidence.js";
 
-import {documentOrigin} from "./document-origin.js";
+import {bindDocumentCheck, documentCheckPanel, documentCheckPayload, documentOrigin} from "./document-origin.js";
 import {mountOfflineDocument, bindDrafts, purgeDrafts} from "./doc-offline.js";
 import {mountDocuments, streamingDocument, resetDocuments, canLeaveDocuments, refreshDocumentLibrary} from "./documents.js";
 
@@ -221,6 +221,10 @@ function next(run, req) {
     ? "已有项目可以登记需求，案例交付在门店研发空间运行。"
     : "先登记一个业务项目，再录入需求。"};
   const latest = req.revisions.at(-1);
+  const source=data.document_links?.[req.id+"/"+latest.number];
+  if (latest.status==="draft" && Array.isArray(source?.facts)) return {
+    detail:"先核对评审文档中的规则、澄清问题与仓库分工，再确认需求。",
+    button:link("查看需求", "requirements/"+encodeURIComponent(req.id)+"/"+latest.number, "primary")};
   if (latest.status === "draft") return {detail: `v${latest.number} 待产品确认，确认后可以开始对应版本的交付。`,
     button: btn(`确认 v${latest.number}`, "confirm", {requirement: req.id, version: latest.number}, "primary", canEdit())};
   if (!run || run.version !== req.active) return {detail: "固定需求版本，创建三个仓库任务及本地 Git 变更。",
@@ -376,7 +380,8 @@ function requirements() {
     project?.delivery_repositories_accessible !== false ?
     `<label class="dm-classify">需求类型<select id="confirm-type"><option value="">未分类</option>
       ${Object.entries(workTypes).map(([key, text]) => `<option value="${key}">${text}</option>`).join("")}</select></label>` : "";
-  const confirm = latest.status === "draft" && rev.number === latest.number ?
+  const needsCheck = Array.isArray(fromDoc?.facts) && (!fromDoc.check || fromDoc.check_stale);
+  const confirm = latest.status === "draft" && rev.number === latest.number && !needsCheck ?
     btn(`确认 v${rev.number}`, "confirm", {requirement: req.id, version: rev.number}, "primary",
       canEdit() && !fromDoc?.requires_review && project?.delivery_repositories_accessible !== false) : "";
   const design = btn("需求核对与设计", "preview_requirement_design", {requirement: req.id, version: rev.number, impact: true}, "",
@@ -2395,7 +2400,8 @@ async function action(name, payload, button) {
   try {
     if (name === "confirm") {
       const origin = data.document_links?.[payload.requirement + "/" + payload.version];
-      if (origin) payload = {...payload, document_digest:origin.confirmation};
+      if (origin) payload = {...payload, document_digest:origin.confirmation,
+        ...(origin.check ? {check_revision:origin.check.revision} : {})};
     }
     const inMap = name === "preview_service_map" || name === "review_service_map";
     const from = location.hash;
@@ -2520,7 +2526,7 @@ async function action(name, payload, button) {
     }
     render();
     if (result?.access_token) showMaintenanceToken(result, {esc, btn});
-    const success = {complete_delivery: "已记录人工上线确认", sync_git_repository: "已同步 Git 分支并固定提交",
+    const success = {review_document_suggestions:"核对已保存，请确认需求版本", complete_delivery: "已记录人工上线确认", sync_git_repository: "已同步 Git 分支并固定提交",
       acknowledge_canary_alert: "已认领灰度告警",
       record_delivery_feedback: "人工反馈已保存",
       review_delivery_friction: "摩擦复核已保存",
@@ -2571,6 +2577,18 @@ async function action(name, payload, button) {
       dialog?.close();
       dialog?.replaceChildren();
     }
+    if (name==="review_document_suggestions") {
+      const panel=button?.closest("dialog");
+      if ([403,404,409].includes(error.status)) {
+        panel?.close();
+        panel?.replaceChildren();
+      } else if (panel?.open) {
+        const warning=panel.querySelector("[data-check-error]");
+        warning.hidden=false;
+        warning.textContent=error.message;
+        return;
+      }
+    }
     if (name === "review_service_catalog" && [400,409,422].includes(error.status)) {
       const feedback = document.querySelector("[data-catalog-error]");
       if (feedback) {
@@ -2598,7 +2616,7 @@ async function action(name, payload, button) {
         return;
       }
     }
-    const refreshOnConflict = ["review_service_map","preview_service_map","complete_delivery", "restore_directory_grant", "revoke_access_grant", "set_access_grant", "set_member_status", "accept_handoff", "activate_release_skill", "rollback_release_skill",
+    const refreshOnConflict = ["review_document_suggestions","confirm","review_service_map","preview_service_map","complete_delivery", "restore_directory_grant", "revoke_access_grant", "set_access_grant", "set_member_status", "accept_handoff", "activate_release_skill", "rollback_release_skill",
       "acknowledge_canary_alert",
       "approve_repair_skill", "rollback_repair_skill", "approve_precheck_skill", "rollback_precheck_skill",
       "request_precheck_evaluation", "preview_precheck_evaluation",
@@ -2873,7 +2891,18 @@ app.addEventListener("click", async (event) => {
     }
     return notify("已复制完整 Git 提交号");
   }
-  if (name === "ui:close") document.getElementById("dialog").close();
+  if (name==="ui:review_document_suggestions") {
+    const body=documentCheckPanel(data,payload.requirement,payload.version,esc);
+    if (!body) return notify("当前版本不可核对，请刷新后重试",true);
+    evidenceDialog("核对规则与仓库",body);
+    bindDocumentCheck(document.getElementById("dialog"));
+    return;
+  }
+  if (name === "ui:close") {
+    const panel=document.getElementById("dialog");
+    if (panel.querySelector("[data-form=document-check]") && !panel.dispatchEvent(new Event("cancel",{cancelable:true}))) return;
+    panel.close();
+  }
   if (name === "ui:version") { selectedVersion = payload.version; render(); }
   if (name === "ui:requirement") { selectedRequirement = payload.id; selectedVersion = null; render(); }
   if (name === "ui:run") { selectedRun = payload.key; render(); }
@@ -2963,6 +2992,16 @@ app.addEventListener("submit", async (event) => {
   const form = event.target;
   if (!form.matches("[data-form]")) return;
   event.preventDefault();
+  if (form.dataset.form==="document-check") {
+    if (busy || form.inert) return;
+    const payload=documentCheckPayload(form);
+    if (!payload) return;
+    form.inert=true;
+    try {
+      await action("review_document_suggestions",payload,form.querySelector("button[type=submit]"));
+    } finally {form.inert=false;}
+    return;
+  }
   const fields = new FormData(form);
   if (form.dataset.form === "knowledge") {
     await loadKnowledge(Object.fromEntries(fields));
@@ -3171,7 +3210,7 @@ async function refreshWorkflows() {
   const retesting = !!document.querySelector("dialog[open] [data-cross-retest]");
   if (!data || (busy && !retesting) || refreshingWorkflow || document.hidden) return;
   const restricted = retesting || currentPage() === "documents" || data.actor.role !== "owner" || !!data.maintenance?.directory
-    || !!document.querySelector("dialog[open] [data-service-map]");
+    || !!document.querySelector("dialog[open] [data-service-map],dialog[open] [data-form=document-check]");
   if (!restricted && document.querySelector("dialog[open]")) return;
   const original = data;
   const route = location.hash;

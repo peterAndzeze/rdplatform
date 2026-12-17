@@ -74,6 +74,105 @@ class DocumentAnalysisTests(unittest.TestCase):
         self.assertEqual(schema["properties"]["questions"].get("minItems", 0), 0)
         self.assertIn("questions", schema["required"])
 
+    def test_unambiguous_deadlines_and_examples_do_not_generate_speculative_questions(self):
+        rows = ["失败应尽快告知，最迟不超过五分钟。", "高额付款（单笔超过 1000 元）需要复核。",
+                "每隔一段时间（间隔为 30 分钟）重试。", "不得使用“尽快”作为验收标准。"]
+        self.document["blocks"] = [{"type":"paragraph", "text":s} for s in rows]
+        self.answer = dict(rules=[1,2,3,4], tasks={"pay":1}, questions=[])
+        self.assertEqual(self.analyze(repositories=["pay"])["questions"], [])
+
+    def test_missing_decision_boundaries_survive_empty_model_questions_and_rule_omissions(self):
+        self.document["blocks"] = [{"type":"paragraph","text":
+            "高额转账需要二次审核。\n失败后重试若干次。\n系统定期清理。\n账号冻结后尽快通知。"}]
+        self.answer = dict(rules=[2,3], tasks={"audit":1,"notification":4}, questions=[])
+        report=self.analyze(repositories=["audit","notification"])
+        self.assertEqual([q["line"] for q in report["questions"]], [1,2,3,4])
+        for q,term in zip(report["questions"],["阈值","次数","间隔","时限"], strict=True):
+            self.assertIn(term, q["text"])
+            self.assertEqual(q["excerpt"], self.document["blocks"][0]["text"].splitlines()[q["line"]-1])
+        self.assertEqual(len(report["rules"]),4)
+        self.assertEqual(report["rule_repos"],[["audit"],[],[],["notification"]])
+        self.assertEqual(report["review_protocol"],1)
+
+    def test_source_specific_question_kept_once_and_explicit_repository_beats_wrong_position(self):
+        self.document["blocks"] = [{"type":"paragraph","text":
+            "到期尽快告知。\nAC-09 由 account-api 更新余额；AC-01 由 account-api 核对同一流水"}]
+        self.answer = dict(rules=[1], tasks={"receipt":0,"account-api":1},
+                           questions=[{"source":1,"text":"到期通知时限是多少？"}],
+                           tests={"AC-09":"receipt","AC-01":"account-api"})
+        report=self.analyze(repositories=["receipt","account-api"])
+        self.assertEqual(len(report["questions"]),1)
+        self.assertEqual([r["repo"] for r in report["scenarios"]],["account-api","account-api"])
+        self.assertEqual([t["repo"] for t in report["tasks"]],["account-api"])
+
+    def test_align_scenario_to_a_uniquely_supported_rule_not_just_one_shared_term(self):
+        self.document["blocks"] = [{"type":"paragraph","text":
+            "挂失的借阅卡禁止注销。\n锁定状态不能预约新书。\nAC-27 拒绝注销挂失借阅卡；AC-04 注销后清退押金"}]
+        self.answer = dict(rules=[1,2],tasks={"cards":1,"reserve":2,"deposit":0},questions=[],
+                           tests={"AC-27":"reserve","AC-04":"deposit"})
+        result=self.analyze(repositories=["cards","reserve","deposit"])
+        self.assertEqual([s["repo"] for s in result["scenarios"]], ["cards","deposit"])
+        self.assertEqual(result["tasks"][0]["scenarios"],["AC-27"])
+        self.answer["tasks"]["deposit"]=1
+        conflict=self.analyze(repositories=["cards","reserve","deposit"])
+        self.assertEqual(conflict["scenarios"][0]["repo"],"reserve")
+
+    def test_positional_task_list_is_not_a_reason_to_split_one_scenario_owner(self):
+        self.document["blocks"] = [{"type": "paragraph", "text":
+            "仅支持当日送达。\n相同运单只允许派送一次。\n失败派送应记录时间。\nAC-01 当日送达；AC-08 相同运单禁止二次派送"}]
+        self.answer = dict(rules=[1, 2, 3], questions=[], tasks={"shipping": 1, "order": 2, "bill": 3},
+                           tests={"AC-01": "shipping", "AC-08": "shipping"})
+        result = self.analyze(repositories=["shipping", "order", "bill"])
+        self.assertEqual([s["repo"] for s in result["scenarios"]], ["shipping", "shipping"])
+        self.assertEqual(result["rule_repos"], [["shipping"], [], []])
+        self.assertEqual([t["repo"] for t in result["tasks"]], ["shipping"])
+
+    def test_do_not_replace_the_only_evidence_for_a_service_by_indirect_inference(self):
+        self.document["blocks"] = [{"type": "paragraph", "text":
+            "补发运单前需要核验地址。\nAC-01 补发运单前核验地址"}]
+        self.answer = dict(rules=[1], questions=[], tasks={"order": 1, "shipping": 0},
+                           tests={"AC-01": "shipping"})
+        result = self.analyze(repositories=["order", "shipping"])
+        self.assertEqual(result["scenarios"][0]["repo"], "shipping")
+        self.assertEqual(result["rule_repos"], [[]])
+        self.assertEqual([t["repo"] for t in result["tasks"]], ["shipping"])
+
+    def test_explicit_rule_assignment_consistent_across_rule_scenario_and_task(self):
+        self.document["blocks"] = [{"type": "paragraph", "text":
+            "由 dispatch-worker 校验运单地址。\nAC-03 校验运单地址"}]
+        self.answer = dict(rules=[1], questions=[], tasks={"dispatch-worker": 0, "store": 1},
+                           tests={"AC-03": "store"})
+        result = self.analyze(repositories=["dispatch-worker", "store"])
+        self.assertEqual(result["scenarios"][0]["repo"], "dispatch-worker")
+        self.assertEqual(result["rule_repos"], [["dispatch-worker"]])
+        self.assertEqual([t["repo"] for t in result["tasks"]], ["dispatch-worker"])
+
+    def test_no_inferred_owner_from_negated_repository_or_shared_order_identifiers(self):
+        self.document["blocks"] = [{"type":"paragraph","text":
+            "落库到采集服务。\nAC-07 不由 sync-worker 处理；AC-09 失败不影响 sync-worker"}]
+        self.answer = dict(rules=[1], tasks={"collect":1,"sync-worker":0},questions=[],
+                           tests={"AC-07":"collect","AC-09":"collect"})
+        report=self.analyze(repositories=["collect","sync-worker"])
+        self.assertEqual([s["repo"] for s in report["scenarios"]],["collect","collect"])
+
+    def test_period_word_in_a_noun_and_negation_are_not_unresolved_schedules(self):
+        self.document["blocks"] = [{"type":"paragraph","text":"定期存款到期后自动转出。\n记录未及时处理的消息。"}]
+        self.answer = dict(rules=[1,2], tasks={"cash":1}, questions=[])
+        self.assertEqual(self.analyze(repositories=["cash"])["questions"],[])
+
+    def test_payment_unit_does_not_fill_in_unrelated_notification_deadline(self):
+        self.document["blocks"] = [{"type":"paragraph","text":"退订后保留数据七天，尽快向用户发送确认短信。"}]
+        self.answer = dict(rules=[1], tasks={"push":1}, questions=[])
+        self.assertEqual(len(self.analyze(repositories=["push"])["questions"]),1)
+
+    def test_missing_boundary_in_acceptance_uses_its_own_anchor(self):
+        self.document["blocks"] = [{"type":"paragraph","text":"按户对账。\nAC-74 差异需及时反馈给客服"}]
+        self.answer = dict(rules=[1], tasks={"audit":1}, questions=[], tests={"AC-74":"audit"})
+        result = self.analyze(repositories=["audit"])
+        self.assertEqual(len(result["questions"]),1)
+        self.assertEqual(result["questions"][0]["excerpt"], "差异需及时反馈给客服")
+        self.assertEqual(result["questions"][0]["line"],2)
+
     def test_transfer_keeps_advice_on_the_reviewed_lines_without_adopting_it(self):
         with tempfile.TemporaryDirectory() as directory:
             platform = Platform(directory, tracked_repos={})
@@ -111,7 +210,14 @@ class DocumentAnalysisTests(unittest.TestCase):
             self.assertEqual(world["requirements"][req]["revisions"][0]["source"],
                              "# 对账\n按账期出单。\n\n付款后发出通知。\n```\ntimeout = 30\n```\n重复通知只记一次。")
             payload = {"requirement": req, "version": 1}
-            platform.apply(author, "confirm", {**payload, "document_digest": link["confirmation"]})
+            confirmation = {**payload, "document_digest": link["confirmation"]}
+            with self.assertRaises(PlatformError):
+                platform.apply(author,"confirm",confirmation)
+            check = platform.apply(author, "review_document_suggestions", dict(**confirmation, expected_revision=0,
+                decisions=[dict(decision="adopted",repos=[REPOS[0]],note="") for _ in link["facts"]],
+                answers=[dict(decision="answered",note="超时仅重试一次")]))
+            platform.apply(author, "confirm", {**confirmation, "check_revision":check["revision"]})
+            link = platform.view(author)["document_links"][req + "/1"]
             design = platform.apply(author, "preview_requirement_design", payload)
             self.assertTrue(design["items"])
             self.assertTrue(all(row["decision"] == "pending" for row in design["items"]))

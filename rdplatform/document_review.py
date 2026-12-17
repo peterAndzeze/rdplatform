@@ -4,13 +4,14 @@ from hashlib import sha256
 import json
 from uuid import uuid4
 
-from . import access, document_blocks, document_catalog, documents, maintenance
+from . import access, document_blocks, document_catalog, document_decisions, documents, maintenance
 from .domain import CASE_V2, PlatformError, activity, now, seed, text
 
 ANALYZE = "analyze_document"
 APPROVE = "approve_document"
 TRANSFER = "transfer_document"
-ACTIONS = {ANALYZE, APPROVE, TRANSFER}
+CHECK = "review_document_suggestions"
+ACTIONS = {ANALYZE, APPROVE, TRANSFER, CHECK}
 
 
 def initialize(store):
@@ -258,13 +259,40 @@ def _transfer(platform, db, state, actor, doc):
                      "transferred_by": actor.name, "transferred_at": now(), "model": analysis["model_name"],
                      "rules": located(analysis.get("rules", [])), "questions": located(analysis.get("questions", [])),
                      "tasks": located(analysis["tasks"]), "scenarios": located(analysis["scenarios"])}
+    if analysis.get("review_protocol") == 1 and not req.get("sample"):
+        links[target]["facts"] = document_decisions.facts(links[target], analysis, _scope(state, doc))
     if doc.get("catalog"):
         links[target]["filing_revision"] = doc["catalog"]["revision"]
     activity(state, "文档评审已转入需求草稿", f"{req['id']} · v{version['number']}", req["id"], actor=actor)
     platform.store.save(db, actor.workspace, state)
 
 
+def _check(platform, actor, payload):
+    fields = {"requirement", "version", "document_digest", "expected_revision", "decisions", "answers"}
+    if (payload.keys() != fields or type(payload["version"]) is not int
+            or not isinstance(payload["requirement"], str)):
+        raise PlatformError("请提供当前需求版本和完整核对结果", 400)
+    with platform.store.transaction() as db:
+        actor = maintenance.check_actor(db, actor, registered=True)
+        state = platform.store.load(db, actor.workspace) or seed(actor.workspace)
+        req = state["requirements"].get(payload["requirement"])
+        if not req or not accessible(state, actor, req):
+            raise PlatformError("需求不存在或超出授权范围", 404)
+        current = req["revisions"][-1]
+        link = state.get("document_links", {}).get(f"{req['id']}/{payload['version']}")
+        if not link or "facts" not in link or current["number"] != payload["version"] or current["status"] != "draft":
+            raise PlatformError("请核对最新转入的需求草稿")
+        _guard_source(db, state, actor, payload, link, current)
+        check = document_decisions.record(db, state, actor, state["projects"][req["project"]], link, payload)
+        activity(state, "文档建议已核对", f"{req['id']} · v{current['number']} · 第 {check['revision']} 次",
+                 req["id"], actor=actor)
+        platform.store.save(db, actor.workspace, state)
+        return check
+
+
 def apply(platform, actor, action, payload):
+    if action == CHECK:
+        return _check(platform, actor, payload)
     fields = {"document", "version"}
     if "edit_token" in payload:
         fields.add("edit_token")
@@ -305,6 +333,16 @@ def guard_confirmation(db, state, actor, payload):
     current = state["requirements"][link["requirement"]]["revisions"][link["number"]-1]
     if current["status"] == "confirmed":
         return
+    _guard_source(db, state, actor, payload, link, current)
+    if "facts" in link:
+        project = state["projects"][state["requirements"][link["requirement"]]["project"]]
+        if (type(payload.get("check_revision")) is not int
+                or payload["check_revision"] != link.get("check", {}).get("revision")
+                or not document_decisions.valid(db, state, project, link)):
+            raise PlatformError("文档建议未核对或核对授权已变化，请重新核对后再确认")
+
+
+def _guard_source(db, state, actor, payload, link, current):
     doc = documents._read(db, state, actor, link["document"])
     review = doc["review"]
     if (link["version"] != doc["version"] or link["digest"] != review["digest"]
@@ -321,13 +359,16 @@ def attachments(db, state, actor):
         if not accessible(state, actor, req):
             continue
         row = dict(link)
+        row.pop("check_subject", None)
         if link.get("filing_revision"):
             row["catalog"] = document_catalog.filing(state, actor, link["document"], revision=link["filing_revision"])
             row["inherited_catalog"] = document_catalog.inherited_filing(state, actor, link)
-        if req["revisions"][link["number"] - 1]["status"] == "draft":
+        current = req["revisions"][link["number"] - 1]
+        if current["status"] == "draft":
+            if "check" in link and not document_decisions.valid(db, state, state["projects"][req["project"]], link):
+                row["check_stale"] = True
             try:
-                guard_confirmation(db, state, actor, {"requirement": req["id"], "version": link["number"],
-                                                      "document_digest": link["confirmation"]})
+                _guard_source(db, state, actor, {"document_digest": link["confirmation"]}, link, current)
             except PlatformError:
                 row["requires_review"] = True
         visible[key] = row

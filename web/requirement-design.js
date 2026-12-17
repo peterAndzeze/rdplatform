@@ -210,11 +210,13 @@ function reviewItem(item, view, payload, open, ui) {
   const {esc, badge} = ui;
   const headline = item.text.split("\n")[0].slice(0, 80);
   const line = item.start_line === item.end_line ? item.start_line : `${item.start_line}–${item.end_line}`;
-  const terms = [kinds[item.kind],item.text,item.note,...item.proposed_repos,...item.repos].join(" ");
+  const notes = item.document_notes ?? [];
+  const terms = [kinds[item.kind],item.text,item.note,...item.proposed_repos,...item.repos,...notes].join(" ");
   return `<details class="details" data-design-row="${esc(terms)}" data-decision="${esc(item.decision)}"${open ? " open" : ""}><summary>
       ${esc(kinds[item.kind] ?? item.kind)} · ${esc(headline)} ${badge(decisions[item.decision] ?? item.decision)}</summary>
     <p class="micro">第 ${esc(line)} 行 · <code class="mono">${esc(item.id)}</code></p>
     ${item.text === headline ? "" : `<p class="body-text">${esc(item.text)}</p>`}
+    ${notes.length ? `<div class="do-source-notes"><strong>文档核对依据</strong>${notes.map(note=>`<p>${esc(note)}</p>`).join("")}</div>` : ""}
     ${serviceReferences(item.references, ui)}
     ${item.proposed_repos.length ? `<p class="micro">建议仓库 · ${esc(item.proposed_repos.join("、"))}</p>` : ""}
     ${view.editable ? itemEditor(item, view, payload, ui) : `

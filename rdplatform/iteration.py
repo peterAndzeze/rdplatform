@@ -8,7 +8,7 @@ from .domain import PlatformError
 def _scope(design, repo):
     # Keep order, repeated clauses, human notes and the complete set of recipients.
     # Generated row IDs and source line numbers alone are not business changes.
-    return [(c["kind"], c["text"], c["note"], sorted(c["repos"])) for c in design["clauses"]
+    return [(c["kind"], c["text"], c["note"], c.get("document_notes", []), sorted(c["repos"])) for c in design["clauses"]
             if not c["repos"] or repo in c["repos"]]
 
 

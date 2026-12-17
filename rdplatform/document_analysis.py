@@ -2,7 +2,7 @@
 import json
 import re
 
-from . import development, document_blocks, managed_qwen, model_transport, models
+from . import development, document_blocks, document_clarifications, managed_qwen, model_transport, models
 from .domain import PlatformError
 
 
@@ -12,15 +12,15 @@ _SYSTEM = (
     "rules 列出业务规则的原文编号，保留全部边界和异常规则，AC 验收项已由平台提取，无需重复。"
     "questions 只针对原文中确有歧义的地方提出最多三条具体问题，引用对应原文编号。没有疑问时填 []，切勿擅自给答案。"
     "tasks 选择每个仓库涉及的关键规则原文编号，无关仓库填 0。tests 根据每条验收场景的业务类型与仓库名称，指定最相关的主责仓库。"
+    "同一业务的多个验收项可以归到同一个主责仓库，禁止按编号顺序分配或为了覆盖仓库而平均分配。"
+    "只有缺少必要判定条件时才提问。已明确的规则无需另问能否改变。"
 )
-# Show the small model the distinction between source indices and user-defined acceptance IDs.
-_EXAMPLE = {"title": "开通会员", "sources": {"1": "用户可在客户端查询本人会员等级。",
-                                        "2": "付费完成后会员服务激活资格，账单仅可入账一次。"},
-            "scenarios": {"AC-01": "支付成功", "AC-02": "重复入账", "AC-03": "等级查询"},
-            "repositories": ["member-service", "billing-service", "app"]}
-_SELECTION = {"rules": [1, 2], "questions": [{"source": 2, "text": "支付回调延迟时，会员资格从何时开始生效？"}],
-              "tasks": {"member-service": 2, "billing-service": 2, "app": 1},
-              "tests": {"AC-01": "member-service", "AC-02": "billing-service", "AC-03": "app"}}
+# Avoid a positional example in which scenario n always goes to repository n.
+_EXAMPLE = {"title": "会员等级变更", "sources": {"1": "会员等级按上个自然月的积分调整。", "2": "重复计算同月等级不再更新。"},
+            "scenarios": {"AC-06": "等级取上月积分", "AC-12": "重复计算不更新"},
+            "repositories": ["billing-service", "member-service", "app"]}
+_SELECTION = {"rules": [1, 2], "questions": [], "tasks": {"billing-service": 0, "member-service": 1, "app": 0},
+              "tests": {"AC-06": "member-service", "AC-12": "member-service"}}
 
 
 def _evidence(document, repos):
@@ -75,6 +75,34 @@ def _schema(sources, scenarios, repos):
     return _object(fields)
 
 
+def _explicit(row, repos):
+    # Match complete identifiers only, never substrings or unregistered names.
+    tokens = {s.rstrip(".") for s in re.findall(
+        r"(?<![不未非])(?:由|交给|主责仓库[：:]?|负责仓库[：:]?)\s*`?([a-zA-Z0-9_][a-zA-Z0-9_.-]*)", row["text"])}
+    return [repo for repo in repos if repo in tokens]
+
+
+def _aligned_rule(text, phrases):
+    """Require two non-overlapping, source-specific phrases and one supported destination."""
+    if len(text) < 4:
+        return None
+    matches = set()
+    first = {}
+    # Each phrase must distinguish exactly one source. Do not promote evidence
+    # shared by two rules, a repeated word or two adjacent overlapping pairs.
+    for pos in range(len(text)-1):
+        pair = text[pos:pos+2]
+        if pair not in phrases or not re.fullmatch(r"[\u4e00-\u9fff]{2}", pair):
+            continue
+        index = phrases[pair]
+        if index is None:
+            continue
+        anchor, token = first.setdefault(index, (pos, pair))
+        if pos >= anchor + 2 and pair != token:
+            matches.add(index)
+    return matches.pop() if len(matches) == 1 else None
+
+
 def _project(selection, sources, scenarios, repos, schema):
     def source(index):
         if type(index) is not int or not 1 <= index <= len(sources):
@@ -92,7 +120,6 @@ def _project(selection, sources, scenarios, repos, schema):
             or not isinstance(selection["questions"], list) or len(selection["questions"]) > 3):
         raise ValueError
     indexed = {i: source(i) for i in selection["rules"]}
-    rules = [indexed[i] for i in sorted(indexed)]
     questions = []
     for row in selection["questions"]:
         exact(row, ("source", "text"))
@@ -102,17 +129,62 @@ def _project(selection, sources, scenarios, repos, schema):
         text.encode()
         evidence = source(row["source"])
         questions.append({**evidence, "excerpt": evidence["text"], "text": text.strip()})
+    for i in document_clarifications.complete(sources, scenarios, questions):
+        indexed[i] = source(i)
+    rules = [indexed[i] for i in sorted(indexed)]
+    anchors = selection["tasks"].copy()
+    for index in anchors.values():
+        if type(index) is not int or not 0 <= index <= len(sources):
+            raise ValueError
+    votes = list(selection.get("tests", {}).values())
+    if any(repo not in repos for repo in votes):
+        raise ValueError
+    # A complete n -> n assignment can just mirror the order of the input.
+    # If all ACs name one service, let reviewers resolve unsupported extra tasks.
+    if (len(votes) > 1 and len(set(votes)) == 1 and len(repos) == len(sources)
+            and [anchors[r] for r in repos] == list(range(1, len(sources) + 1))):
+        for repo in repos:
+            if repo != votes[0] and repo not in _explicit(source(anchors[repo]), repos):
+                anchors[repo] = 0
+    named = {i: _explicit(rule, repos) for i, rule in indexed.items()}
+    for repo, index in anchors.items():
+        if named.get(index) and repo not in named[index]:
+            anchors[repo] = 0
+    for index, specified in named.items():
+        for repo in specified:
+            if not anchors[repo]:
+                anchors[repo] = index
+    owners = {i: named[i] or [repo for repo in repos if anchors[repo] == i] for i in indexed}
+    phrases = {}
+    for i, rule in indexed.items():
+        for pos in range(len(rule["text"])-1):
+            pair = rule["text"][pos:pos+2]
+            if phrases.setdefault(pair, i) != i:
+                phrases[pair] = None
+    unresolved = set()
     for key, scenario in scenarios.items():
         repo = selection["tests"][key]
-        if repo not in repos:
-            raise ValueError
+        explicit = _explicit(scenario, repos)
+        rule = _aligned_rule(scenario["text"], phrases) if not explicit else None
+        candidates = explicit or owners.get(rule, [])
+        if len(candidates) == 1 and candidates[0] != repo:
+            # A rule anchor is weaker than the only direct reference to a
+            # service. Keep that AC and abstain on the disputed rule.
+            if not explicit and not named[rule] and not anchors[repo] and votes.count(repo) == 1:
+                unresolved.add(rule)
+            else:
+                repo = candidates[0]
         scenario["repo"] = repo
+    for index in unresolved:
+        for repo in owners[index]:
+            anchors[repo] = 0
+        owners[index] = []
     # The model selects sources, never writes obligations, repository names or AC text.
     tasks = []
     for repo in repos:
-        index = selection["tasks"][repo]
+        index = anchors[repo]
         cases = [key for key, s in scenarios.items() if s["repo"] == repo]
-        if type(index) is int and index == 0:
+        if index == 0:
             if not cases:
                 continue
             evidence = scenarios[cases[0]]
@@ -124,7 +196,9 @@ def _project(selection, sources, scenarios, repos, schema):
                 detail += "，验证 " + "、".join(cases)
         tasks.append({"repo": repo, "block": evidence["block"], "text": detail, "scenarios": cases,
                       **({"line": evidence["line"]} if "line" in evidence else {})})
-    return {"rules": rules, "scenarios": list(scenarios.values()), "questions": questions, "tasks": tasks}
+    rule_repos = [owners[i] for i in sorted(indexed)]
+    return {"rules": rules, "scenarios": list(scenarios.values()), "questions": questions, "tasks": tasks,
+            "rule_repos": rule_repos, "review_protocol": 1}
 
 
 def analyze(platform, workspace, document, repositories, authorize):
