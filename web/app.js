@@ -14,6 +14,7 @@ import {frozenRequirementDesign, githubIssueActions, githubIssueDialog, githubIs
 import {accessDialog, approvedTestRelease, grantPayload, managedBaselineActions, managedBaselineCard, managedBaselineDialog,
   managedBaselineFollowers, projectAccessCard,
   repositoryWritePermission, runPermission, testApprovalCard, testApprovalRequest, updateRepositoryAccess} from "./access.js";
+import {mountTeam, productField, teamContext, teamDialog, teamPage, teamRoute} from "./teams.js";
 import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
 import {navIcon, searchable, filterList, deliverySections} from "./navigation.js";
@@ -30,6 +31,7 @@ import {mountDocuments, streamingDocument, resetDocuments, canLeaveDocuments, re
 
 const views = {
   home: ["交付工作台", "⌂", "按需求版本查看研发任务、模型接力和发布状态。"],
+  teams: ["产品团队", "◎", "按业务线产品管理岗位、项目与标准交付物。"],
   projects: ["项目管理", "▱", "创建业务项目，管理仓库基线和工单。"],
   requirements: ["需求中心", "▤", "录入需求文档，确认规则版本并追踪变更。"],
   documents: ["文档中心", "▥", "编写项目文档，按需求版本追溯。"],
@@ -386,6 +388,9 @@ function requirements() {
       canEdit() && !fromDoc?.requires_review && project?.delivery_repositories_accessible !== false) : "";
   const design = btn("需求核对与设计", "preview_requirement_design", {requirement: req.id, version: rev.number, impact: true}, "",
     !req.sample && project?.delivery_repositories_accessible !== false);
+  const team=data.product_teams?.find(t=>t.projects.includes(req.project));
+  const outputs=team ? link("岗位交付物",teamRoute(team.id,req.id,rev.number)) :
+    btn("登记产品团队","ui:team_register",{project:req.project},"",isOwner());
   const writeDoc = data.document_projects?.includes(req.project)
     ? link("编写文档", `documents/${routeKey}/${rev.number}`) : "";
   const related = (data.documents ?? []).filter(doc =>
@@ -408,7 +413,7 @@ function requirements() {
     `<div class="stack">
       ${card("需求版本", `<div class="actions">${versions}</div><div class="actions lead">
         ${isCase && rev.number === 2 ? link("对比 v1 和 v2", anchor + "/versions") +
-          link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${classify}${confirm}${design}${serviceMapEntry(project)}${writeDoc}${start}</div>${setupMessage}
+          link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${classify}${confirm}${design}${serviceMapEntry(project)}${writeDoc}${outputs}${start}</div>${setupMessage}
         ${related.length ? '<div class="actions lead">关联文档' + related.map(doc =>
           link(doc.title + " · v" + doc.version, "documents/" + encodeURIComponent(doc.id), "small")).join("") + "</div>" : ""}`,
         badge(rev.status), (req.active ? `当前已确认版本 v${req.active}` : "等待产品确认") +
@@ -437,7 +442,8 @@ function projects() {
         {project:project.id,repo:repo.name},"small sc-open") : "";
     const download = btn("下载恢复包", "ui:export_recovery", {project:project.id}, "small",
       index === 0 && canExportRecovery(data, project.id));
-    const controls = catalog + (index === 0 ? serviceMapEntry(project) : "") + intake + download;
+    const team=index===0 && data.product_teams?.find(t=>t.projects.includes(project.id));
+    const controls = (team ? link("产品团队",teamRoute(team.id),"small") : "") + catalog + (index === 0 ? serviceMapEntry(project) : "") + intake + download;
     const restored = recovery && data.recovery.project === project.id;
     return [`<span>${esc(project.name)}</span>${controls ? `<div class="actions">${controls}</div>` : ""}`,
       project.mode === "new" ? "从模板创建" : "接入已有业务",
@@ -2046,7 +2052,8 @@ function render({followCapabilityLink = false} = {}) {
   const focusedEvidence = !followCapabilityLink && activeElement?.matches("[data-release-evidence] > summary")
     ? activeElement.parentElement.dataset.releaseEvidence : null;
   const page = currentPage();
-  const view = {home: dashboard, requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings,
+  const ctx=page==="teams" ? teamContext(data,pathParts()) : null;
+  const view = {home: dashboard, teams:()=>teamPage(data,ctx,caseUI()), requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings,
     documents: () => '<div id="documents"></div>',
     metrics: () => renderMetrics(data, readSelection(pathParts()), {esc, heading})}[page];
   const section = parentViews[page] ?? page;
@@ -2064,6 +2071,15 @@ function render({followCapabilityLink = false} = {}) {
       <div class="actions">${badge("本地研发环境")} ${btn("新建需求", "ui:create", {}, "small", canEdit() && !!Object.keys(data.projects).length)}
         ${btn("退出登录", "ui:logout", {}, "small subtle sign-out")}</div>
     </header><div class="content">${view()}</div></main></div><dialog class="dialog" aria-labelledby="dialog-title" id="dialog"></dialog>`;
+  const board=app.querySelector("[data-team-board]");
+  if (board) void mountTeam(board,ctx,{...caseUI(), notify, evidenceDialog,
+    expire:()=>showLogin({expired:true}),
+    denied:async()=>{
+      clearWorkspace();
+      try { await boot(await api("/api/workspace")); }
+      catch { await showLogin({expired:true}); }
+    },
+    request: async (action,payload)=>(await api("/api/actions",{action,payload})).result});
   if (page === "documents") {
     mountDocuments(document.getElementById("documents"), {
       data, esc, time, notify, refreshWorkspace:refreshWorkflows, expire: () => showLogin({expired:true}), openRequirement: openDocumentRequirement,
@@ -2335,14 +2351,15 @@ function modelDialog(name, payload) {
   return true;
 }
 
-function projectPreview(result) {
+function projectPreview(result, product) {
   const rows = result.repos.map((repo) => [esc(repo.name), esc(repo.branch), esc(repo.baseline || "待接入"), esc(repo.gaps.join("、"))]);
   dialog("核对业务基线", "create_project", `<p>${esc(result.name)} · 模板 ${esc(result.template.id)} v${result.template.version}</p>
+    <p>产品团队 · ${esc(data.product_teams.find(t=>t.id===product)?.name || "随项目新建同名团队")}</p>
     ${table(["仓库", "分支", "固定基线", "证据缺口"], rows)}
     <details class="details"><summary>查看继承的模板节点</summary>
     ${result.template.nodes.map((node) => `<p>${esc(node.label)} · ${esc(node.options?.find((item) => item.value === node.inherited)?.label || node.inherited)}</p>`).join("")}</details>`,
     {name: result.name, mode: result.mode, repos: result.repos.map((repo) => repo.name).join(","),
-      template_version: result.template.version,
+      ...(product ? {product} : {}), template_version: result.template.version,
       baseline_commits: Object.fromEntries(result.repos.map((repo) => [repo.name, repo.baseline])),
       git_sources: Object.fromEntries(result.repos.map((repo) => [repo.name, repo.git_source ?? null]))},
     result.mode === "new" ? "确认创建" : "确认接入");
@@ -2428,7 +2445,7 @@ async function action(name, payload, button) {
       return;
     }
     if (name === "preview_project") {
-      projectPreview(result);
+      projectPreview(result,payload.product);
       return;
     }
     if (name === "preview_service_catalog" || name === "review_service_catalog") {
@@ -2486,6 +2503,8 @@ async function action(name, payload, button) {
       return;
     }
     let destination;
+    if (["register_product","link_product_project"].includes(name)) destination=teamRoute(result.id);
+    if (name==="create_project" && currentPage()==="teams" && payload.product) destination=teamRoute(payload.product);
     if (name === "create_requirement") {
       selectedRequirement = result.id;
       selectedVersion = null;
@@ -2526,7 +2545,8 @@ async function action(name, payload, button) {
     }
     render();
     if (result?.access_token) showMaintenanceToken(result, {esc, btn});
-    const success = {review_document_suggestions:"核对已保存，请确认需求版本", complete_delivery: "已记录人工上线确认", sync_git_repository: "已同步 Git 分支并固定提交",
+    const success = {register_product:"业务线产品已登记，四岗模板已建立",link_product_project:"项目已关联",
+      review_document_suggestions:"核对已保存，请确认需求版本", complete_delivery: "已记录人工上线确认", sync_git_repository: "已同步 Git 分支并固定提交",
       acknowledge_canary_alert: "已认领灰度告警",
       record_delivery_feedback: "人工反馈已保存",
       review_delivery_friction: "摩擦复核已保存",
@@ -2576,6 +2596,17 @@ async function action(name, payload, button) {
       const dialog = button?.closest("dialog");
       dialog?.close();
       dialog?.replaceChildren();
+    }
+    if (["register_product","link_product_project"].includes(name) && [400,409].includes(error.status)) {
+      const form=button?.form;
+      if (form) {
+        const message=form.querySelector("[role=alert]") || document.createElement("p");
+        message.setAttribute("role","alert");
+        message.textContent=error.message;
+        form.append(message);
+        message.scrollIntoView({block:"nearest"});
+        return;
+      }
     }
     if (name==="review_document_suggestions") {
       const panel=button?.closest("dialog");
@@ -2722,6 +2753,9 @@ app.addEventListener("click", async (event) => {
     payload.work_type = document.getElementById("confirm-type").value;
   }
   if (!name.startsWith("ui:")) return action(name, payload, target);
+  if (["ui:team_register","ui:team_link"].includes(name) && isOwner())
+    return teamDialog(name,data,payload,{esc,dialog});
+  if (name==="ui:team_edit") return; // Handled by the mounted version panel.
   const requestedAction = name.slice(3);
   if (name === "ui:export_recovery" && canExportRecovery(data, payload.project)) {
     return evidenceDialog("下载项目恢复包", recoveryPrompt(data.projects[payload.project], caseUI()));
@@ -2900,7 +2934,7 @@ app.addEventListener("click", async (event) => {
   }
   if (name === "ui:close") {
     const panel=document.getElementById("dialog");
-    if (panel.querySelector("[data-form=document-check]") && !panel.dispatchEvent(new Event("cancel",{cancelable:true}))) return;
+    if (panel.querySelector("[data-form=document-check],[data-form=team-output]") && !panel.dispatchEvent(new Event("cancel",{cancelable:true}))) return;
     panel.close();
   }
   if (name === "ui:version") { selectedVersion = payload.version; render(); }
@@ -2940,7 +2974,7 @@ app.addEventListener("click", async (event) => {
   if (name === "ui:project") {
     const mode = payload.mode === "new" ? "new" : "existing";
     dialog(mode === "new" ? "从模板创建" : "接入已有业务", "preview_project",
-      `<label>项目名称<input name="name" required maxlength="100"></label>
+      `${productField(data,payload.product,esc)}<label>项目名称<input name="name" required maxlength="100"></label>
         <label>仓库名称<input name="repos" required maxlength="600" placeholder="store-order,stock-service,promotion-service"></label>`,
       {mode}, "预览基线");
   }
@@ -3035,6 +3069,7 @@ app.addEventListener("submit", async (event) => {
       note: fields.get("note")}, form.querySelector("button[type=submit]"));
   }
   const payload = {...stored, ...Object.fromEntries(fields)};
+  if (form.dataset.verb === "register_product") payload.projects=fields.getAll("projects");
   if (form.dataset.verb === "subscribe_github_issue") payload.issue = Number(payload.issue);
   if (form.dataset.verb === "review_template_followup" && payload.resolution === "dismiss") delete payload.recovery;
   if (form.dataset.verb === "record_native_recovery_followup") {
@@ -3096,6 +3131,17 @@ app.addEventListener("input", (event) => {
 });
 
 app.addEventListener("change", (event) => {
+  if (event.target.id==="team-product") {
+    location.hash=teamRoute(event.target.value);
+    return;
+  }
+  if (event.target.id==="team-requirement" || event.target.id==="team-version") {
+    const ctx=teamContext(data,pathParts());
+    const req=event.target.id==="team-requirement"?data.requirements[event.target.value]:ctx.requirement;
+    const version=event.target.id==="team-version"?event.target.value:req.revisions.at(-1).number;
+    location.hash=teamRoute(ctx.team.id,req.id,version,ctx.role.id);
+    return;
+  }
   if (event.target.dataset.metric) {
     const field = event.target.dataset.metric;
     const next = {...readSelection(pathParts()), [field]: event.target.value};
@@ -3173,6 +3219,8 @@ function visibleWorkflowRuns(workspace) {
   }
   const page = currentPage();
   const issues = workspace.github_issues;
+  if (page==="teams") return [workspace.product_teams, Object.values(workspace.requirements)
+    .map(r=>[r.id,r.revisions.length,r.revisions.at(-1)?.status])];
   if (page === "projects" || page === "requirements") {
     const visible = issues?.sources.length || issues?.subscriptions.length ? [issues] : [];
     if (page === "requirements") {
@@ -3258,6 +3306,11 @@ async function refreshWorkflows() {
 window.addEventListener("hashchange", event => {
   if (!data) return;
   const from = new URL(event.oldURL).hash.slice(1).split("/");
+  const teamPanel=document.querySelector("dialog[open]:has([data-form=team-output])");
+  if (teamPanel && !teamPanel.dispatchEvent(new Event("cancel",{cancelable:true}))) {
+    history.replaceState(null,"",event.oldURL);
+    return;
+  }
   if (from[0] === "documents" && !canLeaveDocuments()) {
     history.replaceState(null, "", event.oldURL);
     return;

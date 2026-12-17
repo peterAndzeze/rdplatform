@@ -1,0 +1,112 @@
+/* Product teams share one version of the upstream work. */
+@media (min-width:581px) { .sidebar .nav {min-height:0;overflow:auto} }
+.tm,.tm :where(section,article,div,label,select),.tm-checks,.tm-scroll {min-width:0;overflow-wrap:anywhere}
+.tm-select,.tm-intro>div,.tm-profile,.tm-document>header,.tm-projects>div,.tm-suggest,
+[data-form=team-output] footer>div {display:flex;gap:8px 12px;align-items:center;flex-wrap:wrap}
+.tm-select,.tm-filter label {color:var(--muted);font-size:13px;font-weight:600}
+.tm select {display:block;max-width:100%;border:1px solid #d5deea;color:var(--ink);background:white;border-radius:8px;
+  text-overflow:ellipsis;padding:7px 9px;font-size:14px;min-height:37px}
+.tm-select select {max-width:min(210px,100%)}
+.tm-welcome,.tm-profile {border:1px solid #d4e1f6;padding:18px 20px;border-radius:14px;
+  background:linear-gradient(105deg,#f0f5ff 20%,#f6faff 66%,#e5f5f1)}
+.tm-profile,.tm-document>header,.tm-suggest {justify-content:space-between}
+.tm-intro {flex:1 1 300px}
+.tm-intro h2 {font-size:20px;color:var(--navy)}
+.tm-intro span {font-size:12px;color:#435f84}
+.tm-profile .actions {gap:6px}
+.tm-profile p,.tm-welcome p,.tm-context p {margin-top:5px;color:#4e6179}
+.tm-welcome {margin-top:12px}
+.tm-welcome .btn {margin-top:12px}
+.tm-filter {display:grid;grid-template-columns:minmax(0,1fr) minmax(8rem,auto) auto;align-items:end;gap:12px;margin-top:18px}
+.tm-filter .actions {align-self:end;min-height:37px}
+.tm-filter label {display:grid;gap:4px;grid-template-columns:minmax(0,1fr)}
+.tm-roles {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:15px 0}
+.tm-role {position:relative;padding:13px 15px;border-radius:12px;border:1px solid var(--edge);background:white;color:var(--ink)}
+.tm-intake {--tone:#086c74}
+.tm-product {--tone:#5c42b5}
+.tm-engineering {--tone:#1d5fbd}
+.tm-qa {--tone:#147451}
+.tm-role>div {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:5px 8px}
+.tm-role>div>span:first-child {display:flex;gap:6px;align-items:center;font-size:13px;font-weight:650;color:var(--tone)}
+.tm-role strong {display:block;margin-top:7px;font-size:16px}
+.tm-role p {margin-top:5px;color:var(--muted);font-size:13px}
+a.tm-role:hover {border-color:#adc1ed}
+.tm-role[aria-current] {border-color:var(--tone);box-shadow:inset 0 0 0 1px var(--tone);background:color-mix(in srgb,var(--tone) 4%,white)}
+.tm-state {display:inline-flex;padding:2px 7px;vertical-align:middle;font-size:11px;letter-spacing:.01em;
+  border-radius:6px;font-weight:650;color:#495e75;background:#f1f4f7}
+.tm-shared {background:#e1f5ef;color:#126249}
+.tm-draft {background:#e7efff;color:#254da9}
+.tm-stale {background:#fff0d8;color:#8a4b0a}
+.tm-work {display:grid;grid-template-columns:minmax(0,1.8fr) minmax(275px,1fr);gap:12px;align-items:start}
+.tm-document>header {border-bottom:1px solid var(--edge);padding-bottom:13px}
+.tm-document h2 {font-size:19px;margin-bottom:6px}
+.tm-values {margin:12px 0 3px;overflow-wrap:anywhere}
+.tm-values dt {font-size:13px;font-weight:700;line-height:1.6;color:#334d72}
+.tm-values dd {white-space:pre-wrap;margin:4px 0 0}
+.tm-values dd+dt {margin-top:15px}
+.tm-template dd {font-size:13px;color:#52647a}
+.tm-context {font-size:13px}
+.tm-context section+section,.tm-history {border-top:1px solid var(--edge);padding-top:14px;margin-top:15px}
+.tm-context .tm-owner {color:#314b70;margin-top:10px;font-weight:600}
+.tm summary,[data-team-inputs] summary {font-weight:640;color:#214591;cursor:pointer}
+.tm-projects {margin-top:14px}
+.tm-projects>div {font-size:13px;margin-top:12px;padding-top:10px;border-top:1px solid var(--edge)}
+.tm-projects>div>span {color:var(--muted);flex:1 1 50%}
+.tm-projects .actions {margin-left:auto}
+.tm-history details,[data-team-inputs] details {padding:10px 12px;margin-top:9px;font-size:13px;
+  border:1px solid var(--edge);background:#f8fafc;border-radius:8px;overflow-wrap:anywhere}
+[data-team-inputs] .micro {margin-top:5px}
+[data-team-inputs] .tm-values dt {font-size:12px}
+.tm-tip,.tm-refs,[data-team-stale] {font-size:13px;color:#244b91;background:#eff5ff;padding:9px 11px;border-radius:8px;margin-top:10px}
+[data-team-stale] {background:#fff4e4;color:#804511}
+.tm-checks {border-radius:8px;border:1px solid var(--edge);max-height:185px;overflow:auto}
+.form .tm-checks label {display:flex;align-items:center;gap:6px;font-weight:500}
+.form .tm-checks input {min-height:25px;width:auto}
+.dialog:has([data-form=team-output]) {overflow:hidden;max-height:calc(100dvh - 18px);width:min(710px,calc(100% - 18px))}
+.dialog .inner:has([data-form=team-output]) {display:grid;grid-template-rows:auto minmax(0,1fr);max-height:calc(100dvh - 22px);gap:0;padding:0}
+.dialog .inner:has([data-form=team-output])>.card-head {border-bottom:1px solid var(--edge);padding:12px 20px;margin:0}
+.form[data-form=team-output] {grid-template-rows:minmax(0,1fr) auto;grid-template-columns:minmax(0,1fr);gap:0}
+.tm-scroll {overflow:auto;padding:17px 20px}
+.tm-scroll label,.tm-scroll [data-team-inputs] {margin-top:12px}
+.tm-scroll [data-team-inputs]>details {max-height:240px;overflow:auto}
+.tm-scroll textarea[data-team-field] {min-height:75px;font-weight:400;line-height:1.6}
+.tm-suggest {margin-top:14px;background:#f1f6ff;padding:9px 12px;border-radius:9px}
+.tm-suggest>span {flex:1 1 160px}
+[data-form=team-output] footer {border-top:1px solid var(--edge);padding:12px 20px}
+[data-form=team-output] footer>div {justify-content:flex-end;gap:8px}
+[data-form=team-output] footer .micro {margin-right:auto}
+[data-form=team-output] [role=alert],:is([data-verb=register_product],[data-verb=link_product_project]) [role=alert] {
+  color:#8b372f;overflow-wrap:anywhere;margin-bottom:8px}
+@media(max-width:1110px){
+  .tm-roles {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .tm>.heading {flex-wrap:wrap}
+}
+@media(max-width:900px){
+  .tm-filter {grid-template-columns:minmax(0,1fr) auto}
+  .tm-filter .actions {grid-column:1/-1}
+  .tm-work {grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:580px){
+  .tm-role,.tm-profile {padding:11px}
+  .tm-role strong {font-size:14px;margin-top:6px}
+  .tm-roles {gap:7px}
+  .tm-role>div>span:first-child {font-size:12px}
+  .tm-filter {gap:6px 10px}
+  .tm-filter>label:first-child {grid-column:1/-1}
+  .tm-filter .actions {grid-column:2}
+  .tm-filter .btn.small {padding:5px 7px}
+  .tm-intro h2 {font-size:18px}
+  .tm-select select {max-width:160px}
+  .tm-scroll,[data-form=team-output] footer,.dialog .inner:has([data-form=team-output])>.card-head {padding:10px 12px}
+  [data-form=team-output] footer .micro {width:100%}
+  [data-form=team-output] footer .btn {flex:1}
+}
+@media(max-width:370px){
+  .tm-role>div>span:first-child {flex-basis:100%}
+  .tm-filter .actions {grid-column:1/-1}
+  .tm-filter label {grid-column:1/-1}
+}
+.tm-note {margin-top:10px}
+.tm-document>header .actions {gap:12px}
+.tm-profile .btn,.tm-heading .btn,.tm .heading .btn {max-width:100%;white-space:normal}
+.tm-scroll textarea[data-team-field] {scroll-margin:16px}

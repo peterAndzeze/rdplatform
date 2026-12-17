@@ -1,5 +1,8 @@
 """Human checks of versioned document proposals, prior to requirement confirmation."""
 
+from collections import Counter
+from hashlib import sha256
+
 from . import access
 from .domain import PlatformError, now
 from .requirement_review import MAX_NOTE
@@ -69,6 +72,40 @@ def record(db, state, actor, project, link, payload):
 def valid(db, state, project, link):
     return bool(link.get("check") and link.get("check_subject") and access.execution_allowed(
         db, state, link["check_subject"], project["id"], repos=access.project_repositories(project)))
+
+
+def prior_assignments(db, state, req, link):
+    """Read-only comparison with exactly the preceding confirmed document transfer."""
+    current = link.get("facts", [])
+    number = link["number"] - 1
+    previous = state.get("document_links", {}).get(f"{req['id']}/{number}")
+    project = state["projects"][req["project"]]
+    if (not previous or number < 1 or number != req.get("active")
+            or req["revisions"][number - 1]["status"] != "confirmed"
+            or previous.get("requirement") != req["id"] or link["requirement"] != req["id"]
+            or previous.get("number") != number or previous["document"] != link["document"]
+            or previous["version"] >= link["version"]
+            or previous["source_sha256"] != sha256(req["revisions"][number - 1]["source"].encode()).hexdigest()
+            or not valid(db, state, project, previous)):
+        return current
+    old = previous.get("facts", [])
+    decisions = previous["check"]["decisions"]
+    if len(decisions) != len(old):
+        return current
+
+    def key(row):
+        return row["kind"], row.get("id"), row["text"]
+
+    before, after = Counter(map(key, old)), Counter(map(key, current))
+    known = set(access.project_repositories(project))
+    hints = {}
+    for fact, decision in zip(old, decisions, strict=True):
+        token = key(fact)
+        repos = decision["repos"]
+        if (before[token] == after[token] == 1 and decision["decision"] == "adopted"
+                and repos and set(repos) <= known):
+            hints[token] = {"version": number, "repos": list(repos)}
+    return [dict(fact, prior=hints[key(fact)]) if key(fact) in hints else fact for fact in current]
 
 
 def annotate(items, link, repos):

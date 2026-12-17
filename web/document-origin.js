@@ -115,7 +115,10 @@ function checkSummary(data, requirement, version, origin, key, esc, time) {
 
 function checkRow(row, i, saved, repos, esc) {
   const question=!repos;
-  const suggested=question ? [] : repos.filter(repo=>row.proposed_repos.includes(repo));
+  const proposed=question ? [] : repos.filter(repo=>row.proposed_repos.includes(repo));
+  const previous=question ? [] : repos.filter(repo=>row.prior?.repos.includes(repo));
+  const changed=previous.length && (previous.length!==proposed.length || previous.some(repo=>!proposed.includes(repo)));
+  const suggested=changed ? [] : proposed;
   const choice=saved?.decision ?? (question ? "answered" : "");
   const selected=choice==="adopted" ? saved.repos : suggested;
   const label=question ? "问题 "+(i+1) : factName(row);
@@ -131,6 +134,11 @@ function checkRow(row, i, saved, repos, esc) {
     <h3>${esc(row.text)}</h3>
     ${question ? row.excerpt ? `<p class="do-excerpt">原文「${esc(row.excerpt)}」</p>` : "" :
       `<fieldset><legend>${suggested.length ? "建议仓库 · "+esc(suggested.join("、")) : "请手动选择仓库"}<small>可多选</small></legend>
+        ${previous.length?`<div class="do-prior">
+          <span>v${esc(row.prior.version)} 已核对 · ${esc(previous.join("、"))}</span>
+          ${changed?`<span>本次建议 · ${esc(proposed.join("、")||"未指定")}，请重新核对</span>
+            <button type="button" class="btn small light" data-check-prior="${esc(JSON.stringify(previous))}">选用上版分工</button>`:""}
+        </div>`:""}
         <div class="do-repos">${repos.map(repo=>`<label><input type="checkbox" name="repos" value="${esc(repo)}"${selected.includes(repo)?" checked":""}${suggested.includes(repo)?" data-proposed":""}>
           <span>${esc(repo)}</span></label>`).join("")}</div>
       </fieldset>`}
@@ -242,6 +250,16 @@ export function bindDocumentCheck(panel) {
     if (!row) return;
     inspectRow(row);
     updated();
+  });
+  form.querySelectorAll("[data-check-prior]").forEach(button=>{
+    button.addEventListener("click",()=>{
+      const row=button.closest(".do-entry");
+      const names=JSON.parse(button.dataset.checkPrior);
+      row.querySelectorAll('input[name="repos"]').forEach(input=>{ input.checked=names.includes(input.value); });
+      row.querySelector("select").value="adopted";
+      inspectRow(row);
+      updated();
+    });
   });
   adopt?.addEventListener("click",()=>{
     for (const row of form.querySelectorAll(".can-adopt")) {

@@ -22,7 +22,7 @@ from . import access, deployments, development, dispatch_maintenance, handoff, m
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
 from . import alert_delivery, subscription_monitor, documents, manual_completion, document_review
-from . import cross_retest, delivery_metrics, iteration, release_evidence, service_catalog, service_map, service_rollout, workbench
+from . import product_teams, cross_retest, delivery_metrics, iteration, release_evidence, service_catalog, service_map, service_rollout, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
@@ -31,6 +31,7 @@ from .tracked import RepoBinding, TrackedDelivery, configured_integrations, defa
 
 
 EDITOR = {
+    product_teams.PREVIEW, product_teams.SAVE, product_teams.DRAFT,
     manual_completion.COMPLETE,
     alert_delivery.ACK,
     service_catalog.PREVIEW, service_map.PREVIEW, *cross_retest.ACTIONS,
@@ -44,6 +45,7 @@ EDITOR = {
 } | delivery_knowledge.EDITOR_ACTIONS | improvement_events.ACTIONS | recovery_improvements.ACTIONS | template_improvements.EDITOR_ACTIONS | {
     pr_review_automation.RETRY, requirement_design.PREVIEW, requirement_design.REVIEW, requirement_design.SAVE} | set(managed_baselines.OPERATIONS)
 OWNER = {
+    product_teams.REGISTER, product_teams.LINK,
     service_catalog.REVIEW, service_map.REVIEW,
     "preview_project", "create_project", "sync_git_repository", "promote_skill", "rollback_skill",
     "publish_template", "set_policy", "model_probe", "start_workflow", "retry_workflow", "configure_employees",
@@ -257,6 +259,7 @@ class Platform:
                      "model_approval_eligible": maintenance.independently_configured(db, actor.workspace, actor.identity)},
                      "maintenance": membership, "access": access.public(state, actor), "projects": projects,
                      "requirements": requirements, "runs": {}, "auto_promote": state["auto_promote"] if owner else False}
+        workspace.update(product_teams.workspace(state, actor))
         workspace.update(documents.workspace_view(db, state, actor))
         workspace["document_links"] = document_review.attachments(db, state, actor)
         if owner and "recovery" in state:
@@ -526,6 +529,14 @@ class Platform:
             return self._sync_git_repository(actor, payload)
         if action in cross_retest.ACTIONS:
             return cross_retest.apply(self, actor, action, payload)
+        if action == product_teams.DRAFT:
+            from . import team_drafting
+            return team_drafting.generate(self, actor, payload)
+        if action == product_teams.PREVIEW:
+            with self.store.transaction(write=False) as db:
+                actor = maintenance.refresh_actor(db, actor)
+                state = self.store.load(db, actor.workspace) or seed(actor.workspace)
+                return product_teams.preview(db, state, actor, payload)
         if action == service_map.PREVIEW:
             with self.store.transaction(write=False) as db:
                 actor = maintenance.refresh_actor(db, actor)
@@ -590,6 +601,15 @@ class Platform:
             try:
                 if action in access.ACTIONS:
                     result = access.apply(db, state, actor, action, payload)
+                elif action == product_teams.REGISTER:
+                    result = product_teams.register(state, actor, payload)
+                elif action == product_teams.LINK:
+                    result = product_teams.link(state, actor, payload)
+                elif action == product_teams.SAVE:
+                    result = product_teams.save(db, state, actor, payload)
+                elif action == "create_project":
+                    result = self.create_project(state, payload)
+                    product_teams.provision(state, actor, result, payload)
                 elif action == manual_completion.COMPLETE:
                     run = self.tracked.find(state, payload.get("run"))
                     with self.tracked.validation_slot(actor.workspace, run["key"]) as slot:
@@ -985,6 +1005,7 @@ class Platform:
             raise PlatformError("无法登记远程 Git 基线，请重试同步", 502) from error
 
     def preview_project(self, state, payload):
+        product_teams.selected(state, payload)
         name = text(payload, "name", 100)
         mode = payload.get("mode")
         if mode not in ("new", "existing"):

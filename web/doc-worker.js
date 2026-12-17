@@ -2,7 +2,7 @@
 // In particular, the regular "/" response may establish a session. Never store it.
 const shell = "/doc-shell.html";
 const prefix = "rd-doc-shell-";
-const cacheName = prefix + "5";
+const cacheName = prefix + "6";
 const assets = new Set([
   shell, "/mark.svg", "/app.js", "/styles.css",
   ...["access","case-knowledge","case-requirement","document-collaboration","document-origin",
@@ -12,7 +12,7 @@ const assets = new Set([
   ...["case-delivery","cross-retest","delivery-metrics","doc-catalog","doc-image","doc-library",
     "doc-live","doc-mentions","doc-offline","doc-outline","doc-stream","doc-table","doc-version-diff",
     "documents","drawing","manual-completion","release-evidence","rich-text","service-catalog",
-    "service-map","workbench"].flatMap(name=>["/"+name+".js","/"+name+".css"]),
+    "service-map","workbench","teams"].flatMap(name=>["/"+name+".js","/"+name+".css"]),
 ]);
 
 self.addEventListener("install",event=>event.waitUntil((async()=>{

@@ -371,6 +371,9 @@ def attachments(db, state, actor):
                 _guard_source(db, state, actor, {"document_digest": link["confirmation"]}, link, current)
             except PlatformError:
                 row["requires_review"] = True
+            else:
+                if "facts" in link and not row.get("check_stale") and actor.role in {"owner", "editor"}:
+                    row["facts"] = document_decisions.prior_assignments(db, state, req, link)
         visible[key] = row
     return visible
 

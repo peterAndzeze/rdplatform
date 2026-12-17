@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from rdplatform import iteration, maintenance, requirement_design
+from rdplatform import document_decisions, iteration, maintenance, requirement_design
 from rdplatform.domain import Actor, PlatformError
 from rdplatform.platform import Platform
 from tests.workspace_cleanup import cleanup_workspace
@@ -93,6 +93,72 @@ class DocumentDecisionTests(unittest.TestCase):
         self.act("confirm", **self.base, check_revision=replaced["revision"])
         with self.assertRaises(PlatformError):
             self.check(expected_revision=2)
+
+    def next_document(self):
+        self.check()
+        self.act("confirm", **self.base, check_revision=1)
+        self.blocks[0]["text"] = "结算二期"
+        self.transfer(document=self.doc["document"], expected_version=1)
+        self.assertEqual(self.req["version"], 2)
+
+    def test_prior_assignments_are_hints_only_and_require_continuous_authorization(self):
+        self.decisions[2] = dict(decision="adopted", repos=["billing", "messages"], note="")
+        self.suggestion["scenarios"][0]["repo"] = "legacy"
+        self.next_document()
+        facts = self.link["facts"]
+        self.assertEqual(facts[0]["prior"], {"version": 1, "repos": ["billing"]})
+        self.assertEqual(facts[2]["prior"], {"version": 1, "repos": ["billing", "messages"]})
+        self.assertEqual(facts[2]["proposed_repos"], ["legacy"])
+        self.assertNotIn("check", self.link)
+        with self.platform.store.transaction(write=False) as db:
+            state = self.platform.store.load(db, self.author.workspace)
+            self.assertNotIn("prior", str(state["document_links"]))
+        with self.assertRaises(PlatformError):
+            self.act("confirm", **self.base, check_revision=1)
+        self.grant(self.product, ["billing"])
+        self.grant(self.product, self.repos)
+        self.assertNotIn("prior", str(self.read()["facts"]))
+
+    def test_prior_excludes_changed_dismissed_and_reopened_sources(self):
+        self.blocks[1]["text"] = self.suggestion["rules"][0]["text"] = "月末生成账单。"
+        self.next_document()
+        facts = self.link["facts"]
+        self.assertNotIn("prior", facts[0])
+        self.assertEqual(facts[1]["prior"]["repos"], ["messages"])
+        self.assertNotIn("prior", facts[2])
+        self.act("add_document_comment", **self.doc, text="请复查通知规则")
+        self.assertNotIn("prior", str(self.read()["facts"]))
+
+    def test_prior_excludes_ambiguous_repeat_in_new_draft(self):
+        self.blocks.append(self.blocks[2].copy())
+        self.suggestion["rules"].append(dict(self.suggestion["rules"][1], block=5))
+        self.next_document()
+        facts = self.link["facts"]
+        self.assertIn("prior", facts[0])
+        self.assertNotIn("prior", facts[1])
+        self.assertNotIn("prior", facts[2])
+
+    def test_prior_requires_same_source_unique_previous_clause_and_in_scope_repositories(self):
+        self.next_document()
+        req_id = self.req["requirement"]
+        with self.platform.store.transaction(write=False) as db:
+            state = self.platform.store.load(db, self.author.workspace)
+            old = state["document_links"][f"{req_id}/1"]
+            current = state["document_links"][f"{req_id}/2"]
+
+            def hints():
+                return document_decisions.prior_assignments(db, state, state["requirements"][req_id], current)
+
+            self.assertIn("prior", hints()[0])
+            self.assertNotIn("prior", current["facts"][0])
+            old["check"]["decisions"][0]["repos"] = ["billing", "foreign"]
+            self.assertNotIn("prior", hints()[0])
+            old["facts"][0] = dict(old["facts"][1])
+            self.assertNotIn("prior", hints()[1])
+            old["facts"][0]["text"] = "不重复"
+            self.assertIn("prior", hints()[1])
+            old["document"] = "DOC-other"
+            self.assertNotIn("prior", hints()[1])
 
     def test_incomplete_answers_foreign_repos_injected_notes_and_empty_decisions_fail_closed(self):
         invalid = [dict(answers=[]), dict(answers=None), dict(answers=[dict(decision="answered", note="   ")]),

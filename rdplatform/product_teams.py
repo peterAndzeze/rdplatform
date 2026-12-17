@@ -1,0 +1,264 @@
+"""One product spans projects. Its team shares versioned work, never implicit grants."""
+
+from copy import deepcopy
+from hashlib import sha256
+import json
+from uuid import uuid4
+
+from . import access, document_review, team_evidence, workflow
+from .domain import PlatformError, activity, entity, now, text
+
+REGISTER = "register_product"
+LINK = "link_product_project"
+PREVIEW = "preview_team_outputs"
+SAVE = "save_team_output"
+DRAFT = "draft_team_output"
+ENVIRONMENT_ROLES = {"engineering", "qa"}
+
+
+def _plain(value, limit):
+    if not isinstance(value, str) or len(value) > limit or "\0" in value:
+        raise PlatformError(f"请填写不超过 {limit} 字的文本", 400)
+    try:
+        value.encode()
+    except UnicodeError:
+        raise PlatformError("请检查文本中的特殊字符", 400) from None
+    return value.strip()
+
+
+def _author(actor):
+    return {"id": actor.identity, "name": actor.name}
+
+
+def _hash(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _assigned(state, project):
+    return next((row for row in state.get("product_teams", {}).values() if project in row["projects"]), None)
+
+
+def _full(state, actor, project):
+    return access.allowed(state, actor, project, repos=access.project_repositories(state["projects"][project]))
+
+
+def _ready(state, staff, project, role):
+    repos = access.project_repositories(state["projects"][project])
+    options = {"repos": repos}
+    if role == "业务系统开发":
+        options.update(write_repos=repos)
+    if role == "测试":
+        options.update(environment="test", permission="test")
+    return any(person["role"] == role and access.employee_allowed(state, person, project, **options)
+               for person in staff)
+
+
+def _team(state, actor, product):
+    projects = [pid for pid in product["projects"] if _full(state, actor, pid)]
+    owner = actor.role == "owner"
+    if not projects and not owner:
+        return None
+    positions = []
+    for template in team_evidence.ROLES:
+        staff = [{"id": access.employee_id(row), "name": row["name"], "role": row["role"]}
+                 for row in state["agents"] if row["role"] in template["roles"] and
+                 (owner or any(access.employee_allowed(state, row, pid) for pid in projects))]
+        ready = [pid for pid in projects if all(_ready(state, staff, pid, role) for role in template["roles"])]
+        positions.append(dict(template, employees=staff, ready=ready))
+    return {**product, "projects": projects, "positions": positions}
+
+
+def workspace(state, actor):
+    teams = [_team(state, actor, product) for product in state.get("product_teams", {}).values()]
+    return {"product_teams": [team for team in teams if team], "team_roles": deepcopy(team_evidence.ROLES)}
+
+
+def _register(state, actor, name, purpose, projects):
+    if not isinstance(projects, list) or any(not isinstance(pid, str) for pid in projects) or len(set(projects)) != len(projects):
+        raise PlatformError("请选择不同的业务项目", 400)
+    for pid in projects:
+        entity(state["projects"], pid, "项目")
+        if _assigned(state, pid):
+            raise PlatformError("项目已有归属，请在原产品团队中查看")
+    workflow.configure_employees(state, actor)
+    pid = "PROD-" + uuid4().hex[:12].upper()
+    product = dict(id=pid, name=name, purpose=purpose, projects=list(projects),
+                   revision=1, owner=_author(actor), created=now())
+    state.setdefault("product_teams", {})[pid] = product
+    activity(state, "产品研发团队已登记", name, pid, actor=actor)
+    return product
+
+
+def register(state, actor, payload):
+    if payload.keys() - {"name", "purpose", "projects"}:
+        raise PlatformError("请核对产品登记内容", 400)
+    name = _plain(text(payload, "name", 100), 100)
+    purpose = _plain(text(payload, "purpose", 1000), 1000)
+    if any(p["name"].casefold() == name.casefold() for p in state.get("product_teams", {}).values()):
+        raise PlatformError("本空间已登记同名业务线产品")
+    return _team(state, actor, _register(state, actor, name, purpose, payload.get("projects", [])))
+
+
+def _link(state, actor, product, project):
+    if _assigned(state, project):
+        raise PlatformError("该项目已有所属的产品团队")
+    product["projects"].append(project)
+    product["revision"] += 1
+    activity(state, "产品团队接入项目", f"{product['name']} · {project}", product["id"], actor=actor)
+
+
+def link(state, actor, payload):
+    if payload.keys() != {"product", "project", "expected_revision"}:
+        raise PlatformError("请核对业务线、项目和登记版本", 400)
+    product = entity(state.get("product_teams", {}), payload["product"], "产品")
+    project = entity(state["projects"], payload["project"], "项目")
+    if type(payload["expected_revision"]) is not int or payload["expected_revision"] != product["revision"]:
+        raise PlatformError("产品归属已更新，请刷新后重试")
+    _link(state, actor, product, project["id"])
+    return _team(state, actor, product)
+
+
+def selected(state, payload):
+    if payload.get("product", "") == "":
+        return None
+    return entity(state.get("product_teams", {}), payload["product"], "产品")
+
+
+def provision(state, actor, project, payload):
+    """Old projects remain unassigned until explicitly linked; never infer links by name."""
+    product = selected(state, payload)
+    if product:
+        _link(state, actor, product, project["id"])
+    else:
+        name = project["name"]
+        if any(row["name"].casefold() == name.casefold() for row in state.get("product_teams", {}).values()):
+            name = name[:87] + " · " + project["id"]
+        _register(state, actor, name, "", [project["id"]])
+
+
+def _context(state, actor, payload):
+    req = entity(state["requirements"], payload.get("requirement"), "需求")
+    project = req["project"]
+    access.require(state, actor, project, repos=access.project_repositories(state["projects"][project]))
+    product = _assigned(state, project)
+    if product is None:
+        raise PlatformError("请先由负责人将该项目关联到业务线产品")
+    number = payload.get("version")
+    if type(number) is not int or not 1 <= number <= len(req["revisions"]):
+        raise PlatformError("请选择有效需求版本", 400)
+    return req, req["revisions"][number-1], product
+
+
+def _drafters(state, project, template):
+    repos = access.project_repositories(state["projects"][project])
+    assigned = []
+    for role in template["roles"]:
+        try:
+            person = access.require_employee_role(state, role, project, repos=repos,
+                                                   environment="test" if role == "测试" else None)
+        except PlatformError:
+            return []
+        assigned.append([person["id"], access.grant_generation(state, project, "employee", person["id"])])
+    return assigned
+
+
+def _review_issue(db, state, actor, req, version, link):
+    if link and version["status"] == "draft":
+        try:
+            document_review.guard_confirmation(db, state, actor, {
+                "requirement": req["id"], "version": version["number"], "document_digest": link["confirmation"],
+                "check_revision": link.get("check", {}).get("revision")})
+        except PlatformError:
+            return "请先核对当前文档、评审授权与仓库建议"
+    return ""
+
+
+def _preview(db, state, actor, payload, *, scopes=None):
+    req, version, product = _context(state, actor, payload)
+    project, number = req["project"], version["number"]
+    latest = number == req["revisions"][-1]["number"]
+    editable = latest and actor.role in {"owner", "editor"}
+    environment = access.allowed(state, actor, project, environment="test")
+    proof = team_evidence.evidence(state, req, version)
+    key = f"{req['id']}/{number}"
+    ledger = state.get("team_outputs", {}).get(key, {})
+    issue = _review_issue(db, state, actor, req, version, state.get("document_links", {}).get(key))
+    subject = access.subject(db, state, actor, project)
+    stages, upstream, missing = [], [], ""
+    for template in team_evidence.ROLES:
+        role = template["id"]
+        if role in ENVIRONMENT_ROLES and not environment:
+            stages.append(dict(role=role, revision=0, status="restricted", can_edit=False, can_share=False,
+                               can_draft=False, draft_blocked="需本项目测试环境读取权限",
+                               blocked="需本项目测试环境读取权限", token="", suggestions={}, sources=[], history=[]))
+            continue
+        record = proof[role]
+        history = ledger.get(role, [])
+        last = history[-1] if history else None
+        revision = len(history)
+        scope = _hash([state["workspace"], product["id"], project, req["id"], number, version["source"],
+                       template, record["fingerprint"]])
+        if scopes is not None:
+            scopes[role] = scope
+        status = last["status"] if last else "empty"
+        if last and (last["scope"] != scope or last["upstream"] != upstream or
+                     (status == "shared" and (issue or missing))):
+            status = "stale"
+        reason = (("历史版本只读" if not latest else "当前身份只读") if not editable else
+                  issue or (f"请先共享最新的{missing}" if missing else ""))
+        # Bind the form to the reviewer and to every preceding revision, even unpublished edits.
+        staff = _drafters(state, project, template)
+        draft_blocked = reason or ("" if staff else "请先为当前项目配置本岗 AI 员工的读取权限")
+        token = _hash([scope, revision, upstream, missing, subject, latest, staff, issue])
+        stages.append(dict(role=role, revision=revision, status=status, can_edit=editable,
+                           can_share=not reason, blocked=reason, token=token,
+                           can_draft=not draft_blocked, draft_blocked=draft_blocked,
+                           suggestions=record["suggestions"], sources=record["sources"],
+                           history=[{k: v for k, v in item.items() if k != "scope"} for item in history]))
+        if status != "shared" and not missing:
+            missing = template["output"]
+        upstream.append(dict(role=role, revision=revision))
+    return dict(product=product["id"], project=project, requirement=req["id"], version=number,
+                latest=latest, editable=editable, stages=stages)
+
+
+def preview(db, state, actor, payload):
+    if payload.keys() != {"requirement", "version"}:
+        raise PlatformError("请指定需求和版本", 400)
+    return _preview(db, state, actor, payload)
+
+
+def save(db, state, actor, payload):
+    keys = {"requirement", "version", "role", "fields", "token", "expected_revision", "status"}
+    if payload.keys() != keys or payload["status"] not in ("draft", "shared"):
+        raise PlatformError("请核对产出内容和提交方式", 400)
+    role, fields = payload["role"], payload["fields"]
+    template = next((row for row in team_evidence.ROLES if row["id"] == role), None)
+    if not template or not isinstance(fields, dict) or set(fields) != {f["id"] for f in template["fields"]}:
+        raise PlatformError("请按本岗位的全部标准栏目填写", 400)
+    scopes = {}
+    view = _preview(db, state, actor, payload, scopes=scopes)
+    index = team_evidence.ROLES.index(template)
+    stage = view["stages"][index]
+    if not stage["can_edit"]:
+        raise PlatformError(stage["blocked"], 403 if view["latest"] else 409)
+    if (type(payload["expected_revision"]) is not int or payload["expected_revision"] != stage["revision"]
+            or payload["token"] != stage["token"]):
+        raise PlatformError("版本、上游依据或授权已变化，请刷新后核对")
+    if payload["status"] == "shared" and not stage["can_share"]:
+        raise PlatformError(stage["blocked"])
+    values = {k: _plain(value, 2000) for k, value in fields.items()}
+    if not any(values.values()) or (payload["status"] == "shared" and not all(values.values())):
+        raise PlatformError("草稿至少填写一项，共享前请补全全部栏目", 400)
+    key = f"{view['requirement']}/{view['version']}"
+    history = state.setdefault("team_outputs", {}).setdefault(key, {}).setdefault(role, [])
+    upstream = [dict(role=s["role"], revision=s["revision"]) for s in view["stages"][:index]]
+    scope = scopes[role]
+    if history and view["stages"][index]["status"] == payload["status"] and history[-1]["fields"] == values:
+        raise PlatformError("内容已保存，无需重复提交")
+    history.append(dict(revision=len(history)+1, status=payload["status"], fields=values, author=_author(actor),
+                        at=now(), scope=scope, upstream=upstream, sources=stage["sources"]))
+    label = "已共享" if payload["status"] == "shared" else "草稿已保存"
+    activity(state, template["output"] + label, f"{view['requirement']} v{view['version']} · 第 {len(history)} 版",
+             view["requirement"], actor=actor)
+    return _preview(db, state, actor, payload)

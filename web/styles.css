@@ -316,3 +316,16 @@ p + p{margin-top:6px}
   .do-progress progress { flex:1 }
   [data-form=document-check] footer .btn { flex:1; min-height:42px }
 }
+
+.do-prior {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  margin: 4px 0 9px;
+  padding: 8px 10px;
+  background: #f0f5ff;
+  border-left: 3px solid #7295dc;
+  color: #334e7d;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}

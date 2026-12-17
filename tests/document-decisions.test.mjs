@@ -84,3 +84,14 @@ test("交付页保留人工核对结果并分开展示原始建议，不把建�
   assert.match(html,/原始建议/);
   assert.doesNotMatch(html,/已拆分|ui:review_document_suggestions/);
 });
+
+test("未改原文的上版核对与新建议分开展示，仓库冲突不得预选或批量采纳",()=>{
+  const form=documentUI.documentCheckPanel(workspace({facts:[
+    {...fact,prior:{version:1,repos:["orders","printer"]}}
+  ]}),"R",2,esc);
+  assert.match(form,/v1 已核对/);
+  assert.match(form,/本次建议/);
+  assert.match(form,/orders、printer/);
+  assert.match(form,/data-check-prior/);
+  assert.doesNotMatch(form,/value="orders" checked|data-proposed|value="adopted" selected/);
+});
