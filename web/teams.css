@@ -341,3 +341,32 @@ a.tm-role:hover {border-color:#adc1ed}
   .tm-runtime-decision .btn {justify-self:stretch}
   .tm-runtime-decision textarea {font-size:16px}
 }
+
+/* Show arrival time and transport delay separately, in received order. */
+.tm-messages {border:1px solid #d9e5f6;border-radius:9px;margin:4px 0 8px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.tm-messages summary {cursor:pointer;color:#2459ad}
+.tm-messages>summary {background:#f5f9ff;padding:10px 12px;border-radius:8px}
+.tm-messages>summary b {font-size:13px}
+.tm-messages>summary span {display:inline-block;color:#415977;margin-left:12px}
+.tm-messages>p {display:flex;align-items:baseline;gap:2px 8px;flex-wrap:wrap;padding:8px 12px;color:#526480;font-size:12px}
+.tm-messages>p code {font-size:12px;color:#234a85;min-width:0}
+.tm-messages ol {margin:0;padding:0 12px;list-style:none}
+.tm-messages li {display:flex;gap:3px 12px;align-items:baseline;flex-wrap:wrap;padding:8px 0;border-top:1px solid #e3ebf7;color:#344b6b;font-size:12px}
+.tm-messages li>span {min-width:0}
+.tm-messages .tm-applied {background:#e1f5ef;color:#126249}
+.tm-messages li>span:first-child {min-width:5.25em;justify-content:center}
+.tm-messages li>span:nth-child(2) {min-width:6em}
+.tm-messages li>span:nth-child(3) {min-width:4em}
+.tm-messages li>span:nth-child(4) {min-width:8em}
+.tm-messages li details {margin-left:auto;min-width:0}
+.tm-messages li details[open] {width:100%}
+.tm-messages li summary {padding:3px 0}
+.tm-messages li small {display:block;margin-top:2px}
+@media(max-width:580px) {
+  .tm-messages>summary span {display:block;margin:2px 0 0 14px}
+  .tm-messages li {display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 10px}
+  .tm-messages li>span {justify-self:start}
+  .tm-messages li>span:nth-child(2),.tm-messages li>span:nth-child(4) {min-width:0}
+  .tm-messages li details {grid-column:1/-1;width:100%}
+  .tm-messages li summary {padding:6px 0}
+}

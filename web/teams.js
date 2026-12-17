@@ -575,6 +575,25 @@ function sameLocation(a,b) {
     a.method===b.method && a.anchor===b.anchor && a.service===b.service && a.transport===b.transport;
 }
 
+// Confirm that the two visible timelines describe a fresh replay of the same case.
+// Delivery times may change. Neither service routes nor effect counts may drift.
+function sameMessageCase(base,row) {
+  const a=base.message,b=row.message;
+  if (!a && !b) return !row.chain.some(h=>h.transport==="consume");
+  if (!a?.channel || a.channel!==b?.channel || !row.chain.some(h=>h.transport==="consume") ||
+      !a.deliveries?.length || a.deliveries.length!==b.deliveries?.length) return false;
+  const previous=new Set(a.deliveries.map(d=>d.id));
+  const seen=new Map();
+  return b.deliveries.every(({id,seq,status,effects,sent},i)=>{
+    const old=a.deliveries[i];
+    if (!id || previous.has(id) || old.seq!==seq || old.status!==status || old.effects!==effects) return false;
+    const first=seen.get(id);
+    if (first) return status==="duplicate" && !effects && first.seq===seq && first.sent===sent;
+    seen.set(id,{seq,sent});
+    return (status==="applied" && effects===1) || (status==="stale" && effects===0);
+  });
+}
+
 // A successful runtime recheck requires both paths on the exact same commit group.
 function runtimeVerified(impl) {
   const {runtime,policies,commits}=impl;
@@ -588,12 +607,13 @@ function runtimeVerified(impl) {
       && row.chain?.length && row.chain.length===base.chain?.length
       && row.chain.every((hop,i)=>sameLocation(base.chain[i],hop));
     const [base,source,actual,inferred]=sets.map(rows=>rows.find(r=>r.kind===kind));
-    return actual?.trace && !impl.locations.some(r=>r.trace===actual.trace) && valid(base,actual) && valid(source,inferred);
+    return actual?.trace && !impl.locations.some(r=>r.trace===actual.trace) && valid(base,actual) && valid(source,inferred)
+      && sameMessageCase(base,actual);
   });
 }
 
 function javaChain(row,esc,live=false) {
-  const transport={entry:"入口",rpc:"RPC",dynamic:"动态调用",local:"本地调用"};
+  const transport={entry:"入口",rpc:"RPC",consume:"消息消费",dynamic:"动态调用",local:"本地调用"};
   return `<ol class="tm-chain" aria-label="${live?"实际执行路径":"Java 调用链"}">${row.chain.map((step,i)=>`<li>
     <span>${esc(step.repo)}</span>
     <div>
@@ -615,6 +635,34 @@ function runtimeProbe({kind,probe},esc) {
     <b>返回值 ${esc(probe.result)}${unit}</b></p>`;
 }
 
+const deliveryLabels={applied:"已生效",duplicate:"重复拦截",stale:"乱序忽略"};
+
+function messageTimeline({message,chain},esc) {
+  if (!message?.deliveries?.length) return "";
+  const {channel,deliveries}=message;
+  const consumer=chain.findIndex(h=>h.transport==="consume");
+  const route=consumer>0?`${esc(chain[consumer-1].service)} → ${esc(chain[consumer].service)}`:"";
+  const start=deliveries[0].received;
+  const effects=deliveries.reduce((total,d)=>total+d.effects,0);
+  const longest=Math.max(...deliveries.map(d=>d.received-d.sent));
+  return `<details class="tm-messages">
+    <summary><b>消息时间线</b> <span>${deliveries.length} 次投递 · ${esc(effects)} 次生效</span>
+      <span>最长延迟 ${esc(longest)} ms</span></summary>
+    <p>通道 <code>${esc(channel)}</code> <span>${route}</span></p>
+    <ol aria-label="按到达顺序排列的消息">${deliveries.map((d,i)=>`<li>
+      <span class="tm-state ${d.status==="applied"?"tm-applied":"tm-draft"}">${esc(deliveryLabels[d.status] || d.status)}</span>
+      <span>${i?"+"+esc(d.received-start)+" ms":"首次到达"}</span>
+      <span>序号 ${esc(d.seq)}</span>
+      <span>延迟 ${esc(d.received-d.sent)} ms</span>
+      <span>生效 ${esc(d.effects)} 次</span>
+      <details><summary>消息 ID · ${esc(d.id.slice(0,8))}</summary>
+        <code>${esc(d.id)}</code>
+        <small>发送 ${esc(d.sent)} ms · 收到 ${esc(d.received)} ms</small>
+      </details>
+    </li>`).join("")}</ol>
+  </details>`;
+}
+
 function runtimePaths(actual,inferred,policy,esc) {
   const value=row=>esc(policyText(actual.kind,row.actual));
   return `<div class="tm-runtime-values">
@@ -623,6 +671,7 @@ function runtimePaths(actual,inferred,policy,esc) {
     <div><span>裁决规则</span><b>${esc(policyText(actual.kind,policy.value))}</b></div>
   </div>
   ${runtimeProbe(actual,esc)}
+  ${messageTimeline(actual,esc)}
   ${inferred?`<details class="tm-previous"><summary>静态调用链 · ${inferred.actual===policy.value?"符合规则":"存在差异"}</summary>
     ${javaChain(inferred,esc)}
     <code>${esc(inferred.original)}</code>
@@ -642,6 +691,7 @@ function runtimeControls(view,{esc,time}) {
   return `${canExport?`<details class="tm-collector">
     <summary>本机采集单 · ${challenge.phase==="candidate"?"复验提交":"基线提交"}</summary>
     <p class="micro">将采集单交给本机采集器。收到同组回执后，再核对实现或复验修复。</p>
+    ${challenge.channels?`<p class="micro">消息通道 · ${Object.keys(challenge.channels).map(name=>esc(name)).join("、")}。请一并采集延迟、重复及乱序投递。</p>`:""}
     <textarea aria-label="采集单 JSON" readonly rows="5" spellcheck="false">${esc(JSON.stringify(challenge,null,2))}</textarea>
     <button type="button" class="btn small" data-runtime="copy">复制采集单</button>
     <span role="status"></span>
@@ -650,7 +700,7 @@ function runtimeControls(view,{esc,time}) {
     <p>${esc(decision.reason)}</p><small>${esc(decision.by)} · ${esc(time(decision.at))}</small></div>`:""}
   ${impl.status==="disputed"?`<div class="tm-runtime-decision">
     <strong>${esc(labels)}需核对执行路径</strong>
-    <p>请对照原文与两条路径。确认后，研发按裁决修复所有差异点，测试用同组提交复验。</p>
+    <p>请对照原文${impl.locations?.some(r=>r.message)?"、消息时间线":""}与两条路径。确认后，研发按裁决修复所有差异点，测试用同组提交复验。</p>
     ${canCheck(view,"resolve")?`<form data-runtime="resolve" class="form">
       <label>确认理由<textarea name="reason" class="compact" maxlength="500" required
         placeholder="说明选择依据，请勿填写密钥等敏感信息"></textarea></label>
@@ -727,7 +777,7 @@ function implementationPanel(view,ui) {
       ${impl.status==="ready"?"":`<small>已检查 ${esc(impl.checked)} 个文件</small>`}
       ${impl.limited?'<span class="tm-state tm-stale">扫描范围受限</span>':""}
     </header>
-    ${traces?`<p class="micro">展开规则，查看原文、执行依据和每一跳的提交。</p>`:`<p>本版规则 · ${esc(impl.rule)}</p>`}
+    ${traces?`<p class="micro">展开规则，查看原文、${impl.locations.some(r=>r.message)?"消息时间线、":""}执行依据和每一跳的提交。</p>`:`<p>本版规则 · ${esc(impl.rule)}</p>`}
     ${impl.reason?`<p class="tm-tip">${esc(impl.reason)}</p>`:""}
     ${findings}
     ${runtimeControls({...view,implementation:impl},ui)}
@@ -823,6 +873,12 @@ export async function mountTeam(root,ctx,ui) {
   const key={requirement:requirement.id,version:revision.number};
   let view;
   let pending=0;
+  function clearDenied(status) {
+    // Drop the old evidence before the workspace reload, including open collection tickets.
+    view=null;
+    root.replaceChildren();
+    return status===401?ui.expire():ui.denied();
+  }
   async function read(library=false) {
     const request=++pending;
     try {
@@ -835,8 +891,7 @@ export async function mountTeam(root,ctx,ui) {
       if (library && !document.querySelector("dialog[open]")) openMemory(view.memory.items,ctx,ui);
     } catch (error) {
       if (!root.isConnected || request!==pending) return;
-      if (error.status===401) return ui.expire();
-      if ([403,404].includes(error.status)) return ui.denied();
+      if ([401,403,404].includes(error.status)) return clearDenied(error.status);
       root.innerHTML=`<p class="tm-tip" role="alert">${ui.esc(error.message)}</p>`;
     }
   }
@@ -865,8 +920,7 @@ export async function mountTeam(root,ctx,ui) {
       ui.notify(verified?"已完成同组复验。":action==="resolve"?"已记录确认理由，请在交付页查看修复进度。":"代码核对结果已更新。");
     } catch (e) {
       if (!root.isConnected || request!==pending) return;
-      if (e.status===401) return ui.expire();
-      if ([403,404].includes(e.status)) return ui.denied();
+      if ([401,403,404].includes(e.status)) return clearDenied(e.status);
       if (e.status===409 && action!=="resolve" && snapshot.implementation.runtime?.challenge) {
         note.setAttribute("role","alert");
         note.textContent=e.message+" 补齐本轮回执后重试。若授权或版本已变化，请刷新核对结果。";

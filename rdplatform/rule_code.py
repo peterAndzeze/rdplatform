@@ -266,7 +266,10 @@ def _compare_runtime(material, captured, ticket, facts):
             or not material.get("executed")):
         raise PlatformError(material.get("reason") or "请核对静态与运行路径的提交、方法和行号", 409)
     for row in material["executed"]:
-        row["probe"] = captured["traces"][row["kind"]]["probe"]
+        trace = captured["traces"][row["kind"]]
+        row["probe"] = trace["probe"]
+        if "message" in trace:
+            row["message"] = trace["message"]
     static = material["rows"]
     material.update(rows=material.pop("executed"), static=static, source=ticket["source"],
                     capture=captured["digest"], collected=captured["collected"])

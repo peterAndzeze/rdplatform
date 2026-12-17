@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {teamOutput, implementationPayload} from "../web/teams.js";
-import {fixture} from "./rule-runtime-browser.cjs";
+import {fixture,messageFixture} from "./rule-runtime-browser.cjs";
 
 const ui={esc:value=>String(value ?? "").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll('"',"&quot;"),
   time:v=>v,btn:label=>label,isOwner:()=>true,canEdit:()=>true};
@@ -103,4 +103,45 @@ test("采集单、成员说明和服务名按纯文本展示",()=>{
   assert.match(html,/&lt;img/);
   assert.match(html,/&lt;b>理由/);
   assert.doesNotMatch(html,/<img |<script>|<b>理由/);
+});
+
+test("消息时间线区分延迟、重复和乱序，多层派发可回到原文与代码",()=>{
+  const data=messageFixture();
+  const html=show(data.verified);
+  for (const label of ["复验通过","消息时间线","order.cancelled","3 次投递","1 次生效","18 ms","19 ms",
+      "350 ms","已生效","重复拦截","乱序忽略","消息消费","demo.Router.route","BR-03","动态调用"])
+    assert.ok(html.includes(label),label);
+  for (const receipt of [data.verified.corrections[0],data.disputed.locations[0]])
+    for (const item of receipt.message.deliveries) assert.ok(html.includes(item.id));
+  assert.match(show(data.ready),/消息通道/);
+  assert.doesNotMatch(show(data.ready,{editable:false}),/order.cancelled|消息通道/);
+  assert.doesNotMatch(show(verified),/消息时间线|消息消费/);
+});
+
+test("消息复验不能混用通道、消息标识和提交，缺失投递或产生重复效果时隐藏通过结论",()=>{
+  for (const change of [
+    row=>delete row.message,
+    row=>row.message.channel="order2",
+    row=>row.message.deliveries.pop(),
+    row=>row.message.deliveries[0].seq=9,
+    row=>row.message.deliveries[2].id="c".repeat(32),
+    row=>row.message.deliveries[1].effects=1,
+    row=>row.message.deliveries[1].id="f".repeat(32),
+    row=>row.chain[2].commit="f".repeat(40),
+    row=>row.chain[1].transport="rpc"
+  ]) {
+    const data=messageFixture();
+    change(data.verified.corrections[0]);
+    noSuccess(show(data.verified));
+  }
+});
+
+test("消息通道与标识只渲染为文本",()=>{
+  const data=messageFixture();
+  const message=data.disputed.locations[0].message;
+  message.channel="<b>topic</b>";
+  message.deliveries[0].id="<img onerror=alert()>";
+  const html=show(data.disputed);
+  assert.match(html,/&lt;b>topic/);
+  assert.doesNotMatch(html,/<img|<b>topic/);
 });

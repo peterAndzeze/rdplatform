@@ -86,7 +86,7 @@ def inspect(files, expected, *, traces=None):
 
 
 def _trace(files, expected, report, traces=None):
-    sites, overrides = defaultdict(list), defaultdict(set)
+    sites, targets = defaultdict(list), defaultdict(set)
     methods, decisions = {}, {}
     calls = defaultdict(list)
     incoming = set()
@@ -100,9 +100,9 @@ def _trace(files, expected, report, traces=None):
         elif tag == "site":
             caller, callee, line, mode = args
             sites[caller, int(line)].append((callee, mode))
-        elif tag == "override":
-            signature, declared = args
-            overrides[signature].add(declared)
+        elif tag == "target":
+            caller, line, signature = args
+            targets[caller, int(line)].add(signature)
         elif tag in {"edge", "excluded"}:
             caller, callee, line = args
             incoming.add(callee)
@@ -148,10 +148,10 @@ def _trace(files, expected, report, traces=None):
         return _limited("未找到完整的 Java 跨仓调用链或可核验的规则返回值。", rows)
     result = dict(rows=rows, limited=False, reason="")
     if traces:
-        result["executed"] = _executed(traces, methods, sites, overrides, decisions, expected)
+        result["executed"] = _executed(traces, methods, sites, targets, decisions, expected)
     return result
 
-def _executed(traces, methods, sites, overrides, decisions, expected):
+def _executed(traces, methods, sites, targets, decisions, expected):
     """Join signed spans to the compiler's source positions, including virtual targets."""
     index = defaultdict(list)
     for signature, (file, _) in methods.items():
@@ -160,26 +160,37 @@ def _executed(traces, methods, sites, overrides, decisions, expected):
     rows = []
     for kind, trace in traces.items():
         chain = []
+        transports = [step["transport"] for step in trace["chain"]]
+        if "consume" in transports and (transports.count("consume") != 1
+                                        or "dynamic" not in transports[transports.index("consume")+1:]):
+            raise ValueError("missing consumer dispatch")
         for step in trace["chain"]:
+            via = step["transport"]
+            if chain:
+                last = chain[-1]
+                cross = last["service"] != step["service"]
+                if via not in ({"rpc", "consume"} if cross else {"local", "dynamic"}):
+                    raise ValueError("runtime transport")
+                origin = last["anchor"], last["line"]
+                if via == "consume":
+                    # The signed channel joins two processes. Require a unique
+                    # boundary invocation, not an ordinary in-tree direct call.
+                    if len(sites[origin]) != 1 or sites[origin][0][0] in methods:
+                        raise ValueError("publisher site")
+            elif via != "entry":
+                raise ValueError("missing entry")
             key = tuple(step[k] for k in ("repo","commit","path","method"))
             choices = []
             for signature in index[key]:
-                origin = signature, step["line"]
                 decision = decisions.get(signature)
-                if not sites[origin] and not (decision and decision[2] == step["line"]):
+                if not sites[signature, step["line"]] and not (decision and decision[2] == step["line"]):
                     continue
-                via = step["transport"]
                 if via == "entry" and not methods[signature][1]:
                     continue
-                if via in {"local", "dynamic"}:
-                    last = chain[-1]
-                    calls = sites[last["anchor"], last["line"]]
-                    if via == "local" and (signature, "bound") not in calls:
-                        continue
-                    if via == "dynamic" and not any(
-                            mode == "virtual" and (method in overrides[signature] or method == signature)
-                            for method, mode in calls):
-                        continue
+                if via == "local" and (signature, "bound") not in sites[origin]:
+                    continue
+                if via == "dynamic" and signature not in targets[origin]:
+                    continue
                 choices.append(signature)
             if len(choices) != 1 or not sites[choices[0], step["line"]] and step != trace["chain"][-1]:
                 raise ValueError("runtime site")

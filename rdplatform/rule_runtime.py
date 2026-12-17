@@ -13,14 +13,14 @@ import secrets
 import sqlite3
 import time
 
-from . import access, team_evidence
+from . import access, rule_collector, team_evidence
 from .domain import PlatformError
 
 
 TTL = 900
 LIMIT = 128_000
 VALUES = {"refund": r"[1-9][0-9]{0,4}", "stock": "orderQty|cancelledQty", "coupon": "paidAt|acceptedAt"}
-FIELDS = {"service", "repo", "path", "method", "line", "commit", "transport", "span", "parent"}
+FIELDS = rule_collector.SITE
 
 
 def _check(ok, message="运行回执与授权范围或调用链不符，请重新采集"):
@@ -49,7 +49,7 @@ def _local(data_dir):
         yield db
 
 
-def configure(data_dir, workspace, project, services):
+def configure(data_dir, workspace, project, services, *, channels=None):
     """Bind/rotate a project-specific trusted local source, outside the web process."""
     with _local(data_dir) as db:
         raw = db.execute("SELECT state FROM workspace WHERE id=?", (workspace,)).fetchone()
@@ -61,22 +61,36 @@ def configure(data_dir, workspace, project, services):
         for name, scope in services.items():
             _check(_identifier(name, r"[A-Za-z][A-Za-z0-9_.-]{0,79}") and not team_evidence._SENSITIVE.search(name))
             _check(isinstance(scope, list) and scope and all(isinstance(r, str) and r in repos for r in scope))
+        if channels is not None:
+            _check(isinstance(channels,dict) and 1 <= len(channels) <= 64)
+            for channel, pair in channels.items():
+                _check(_identifier(channel,r"[A-Za-z][A-Za-z0-9_.-]{0,99}")
+                       and not team_evidence._SENSITIVE.search(channel))
+                _check(isinstance(pair,list) and len(pair)==2 and pair[0]!=pair[1]
+                       and all(isinstance(s,str) and s in services for s in pair))
         db.execute("""CREATE TABLE IF NOT EXISTS runtime_sources(
             workspace TEXT, project TEXT, source TEXT, services TEXT, secret BLOB,
             PRIMARY KEY(workspace,project))""")
         db.execute("""CREATE TABLE IF NOT EXISTS runtime_receipts(
             nonce TEXT PRIMARY KEY, payload TEXT NOT NULL, signature TEXT NOT NULL, expires INTEGER NOT NULL)""")
         db.execute("CREATE TABLE IF NOT EXISTS runtime_consumed (fingerprint TEXT PRIMARY KEY)")
-        db.execute("INSERT OR REPLACE INTO runtime_sources VALUES (?,?,?,?,?)",
-                   (workspace,project,secrets.token_hex(16),_json(services),secrets.token_bytes(32)))
+        if "channels" not in {r[1] for r in db.execute("PRAGMA table_info(runtime_sources)")}:
+            db.execute("ALTER TABLE runtime_sources ADD COLUMN channels TEXT")
+        db.execute("""INSERT OR REPLACE INTO runtime_sources
+                      (workspace,project,source,services,secret,channels) VALUES (?,?,?,?,?,?)""",
+                   (workspace,project,secrets.token_hex(16),_json(services),secrets.token_bytes(32),
+                    _json(channels) if channels else None))
 
 
 def source(db, workspace, project):
     if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_sources'").fetchone():
         return None
-    row = db.execute("SELECT source,services,secret FROM runtime_sources WHERE workspace=? AND project=?",
-                     (workspace,project)).fetchone()
-    return dict(id=row[0], services=json.loads(row[1]), key=row[2]) if row else None
+    cursor = db.execute("SELECT * FROM runtime_sources WHERE workspace=? AND project=?", (workspace,project))
+    row = cursor.fetchone()
+    if row:
+        values = dict(zip((col[0] for col in cursor.description),row))
+        return dict(id=values["source"], services=json.loads(values["services"]), key=values["secret"],
+                    channels=json.loads(values.get("channels") or "{}"))
 
 
 def challenge(binding, workspace, project, run, facts, token, receipt):
@@ -87,11 +101,21 @@ def challenge(binding, workspace, project, run, facts, token, receipt):
                   requirement=run["requirement"], version=run["version"],
                   phase="candidate" if receipt else "baseline", policies=sorted(facts), commits=commits,
                   group=receipt["group"] if receipt else "", scope=hashlib.sha256(token.encode()).hexdigest())
+    if binding.get("channels"):
+        ticket["channels"] = binding["channels"]
     return dict(ticket, nonce=_mac(binding["key"], "task:"+_json(ticket)))
 
 
 def inputs(rows):
-    return {r["kind"]: {k:v for k,v in r["probe"].items() if k!="result"} for r in rows}
+    values = {}
+    for row in rows:
+        fields = {k:v for k,v in row["probe"].items() if k!="result"}
+        if "message" in row:
+            msg = row["message"]
+            fields["channel"] = msg["channel"]
+            fields["scenario"] = [(d["seq"],d["status"],d["effects"]) for d in msg["deliveries"]]
+        values[row["kind"]] = fields
+    return values
 
 
 def observed(kind, probe):
@@ -114,15 +138,56 @@ def observed(kind, probe):
     return selected[0]
 
 
+def _message(message, channels, route, identifiers):
+    """One controlled operation, redelivery and an older version arriving after it."""
+    _check(isinstance(message,dict) and set(message)=={"channel","deliveries"})
+    channel, deliveries = message["channel"], message["deliveries"]
+    _check(isinstance(channel,str) and channels.get(channel)==route, "消息通道与登记的生产和消费服务不符")
+    _check(isinstance(deliveries,list) and 3<=len(deliveries)<=32)
+    seen, retries, stale = {}, False, False
+    last = 0
+    for i,d in enumerate(deliveries):
+        _check(isinstance(d,dict) and set(d)=={"id","seq","sent","received","status","effects"})
+        key = d["id"]
+        _check(_identifier(key,r"[a-f0-9]{32}") and key!="0"*32 and key not in identifiers)
+        _check(all(type(d[k]) is int and 0<d[k]<=2**53-1 for k in ("seq","sent","received")))
+        seq, sent, received = d["seq"], d["sent"], d["received"]
+        _check(received>=max(sent,last))
+        last = received
+        if i == 0:
+            _check(received>sent, "需提供实测延迟")
+            applied, latest, published = key, seq, sent
+            status = "applied"
+        elif key in seen:
+            _check(seen[key]==(seq,sent))
+            retries |= key==applied
+            status = "duplicate"
+        else:
+            _check(seq<latest and sent<=published)
+            stale = True
+            status = "stale"
+        _check(status==d["status"] and type(d["effects"]) is int and d["effects"]==int(i==0),
+               "消息存在重复生效或处理顺序不符，不能作为通过依据")
+        seen[key] = seq,sent
+    _check(retries and stale, "请补齐重投和旧消息晚到的实测记录")
+    identifiers.update(seen)
+
+
 def _validate(binding, ticket, traces):
     _check(binding and ticket.get("source")==binding["id"])
     raw = {k:v for k,v in ticket.items() if k != "nonce"}
     _check(_identifier(ticket.get("nonce"),r"[a-f0-9]{64}") and
            hmac.compare_digest(ticket["nonce"],_mac(binding["key"], "task:"+_json(raw))))
     _check(isinstance(traces,dict) and set(traces)==set(ticket["policies"]))
-    seen = set()
+    channels = binding.get("channels") or {}
+    _check(ticket.get("channels",{}) == channels)
+    fields = {"trace","actual","chain","probe"}
+    if channels:
+        fields.add("message")
+    seen, identifiers = set(), set()
     for kind, item in traces.items():
-        _check(isinstance(item,dict) and set(item)=={"trace","actual","chain","probe"})
+        _check(isinstance(item,dict) and set(item)==fields)
+        route = []
         trace, chain = item["trace"], item["chain"]
         _check(_identifier(trace,r"[a-f0-9]{32}") and trace!="0"*32 and trace not in seen)
         seen.add(trace)
@@ -145,11 +210,19 @@ def _validate(binding, ticket, traces):
             if not parent:
                 _check(via=="entry")
             else:
-                _check(via in {"rpc","dynamic","local"} and (via=="rpc") == (service!=hop["service"]))
+                _check(via in {"rpc","consume","dynamic","local"}
+                       and (via in {"rpc","consume"}) == (service!=hop["service"]))
+                if via=="consume":
+                    _check(channels and not route)
+                    route = [service,hop["service"]]
             modes.add(via)
             ids.add(hop["span"])
             parent, service = hop["span"], hop["service"]
-        _check({"rpc","dynamic"} <= modes and len({h["repo"] for h in chain})>1)
+        _check("dynamic" in modes and len({h["repo"] for h in chain})>1)
+        if channels:
+            _message(item["message"],channels,route,identifiers)
+        else:
+            _check("rpc" in modes)
 
 
 def publish(data_dir, ticket, traces):
@@ -172,6 +245,9 @@ def _fingerprints(ticket, traces):
     for entry in traces.values():
         value = _json([ticket["workspace"], ticket["project"], entry["trace"]])
         yield (hashlib.sha256(value.encode()).hexdigest(),)
+        for mid in sorted({d["id"] for d in entry.get("message",{}).get("deliveries",[])}):
+            value = _json([ticket["workspace"],ticket["project"],"message",mid])
+            yield (hashlib.sha256(value.encode()).hexdigest(),)
 
 
 def read(db, ticket):
@@ -201,16 +277,23 @@ def main():
     import argparse
     import sys
     parser = argparse.ArgumentParser(description="本机受信采集器管理，仅限平台运维身份")
-    parser.add_argument("action", choices=("configure","publish"))
+    parser.add_argument("action", choices=("configure","publish","collect"))
     parser.add_argument("--data", required=True)
     args = parser.parse_args()
     try:
         raw = sys.stdin.buffer.read(LIMIT+1)
         _check(len(raw)<=LIMIT)
         form = json.loads(raw)
+        _check(isinstance(form,dict))
         if args.action=="configure":
-            configure(args.data,form["workspace"],form["project"],form["services"])
+            _check(set(form)<={"workspace","project","services","channels"})
+            configure(args.data,form["workspace"],form["project"],form["services"],channels=form.get("channels"))
+        elif args.action=="collect":
+            _check(set(form) in ({"challenge","spans"},{"challenge","spans","events"}))
+            traces = rule_collector.collect(form["challenge"],form["spans"],events=form.get("events"))
+            publish(args.data,form["challenge"],traces)
         else:
+            _check(set(form)=={"challenge","traces"})
             publish(args.data,form["challenge"],form["traces"])
     except (PlatformError, KeyError, TypeError, ValueError, RecursionError) as exc:
         parser.error(str(exc) if isinstance(exc,PlatformError) else "采集输入格式错误")

@@ -26,8 +26,11 @@ public final class RuleTrace extends TreePathScanner<Void, ExecutableElement> {
     private final int index;
     private final String code;
     private static boolean RUNTIME;
-    private static javax.lang.model.util.Elements elements;
     private static final StringBuilder output = new StringBuilder();
+    private record Dispatch(String caller, String line, ExecutableElement method, TypeMirror receiver) {}
+    private record Body(ExecutableElement method, String signature) {}
+    private static final List<Dispatch> dispatches = new ArrayList<>();
+    private static final Map<Name, List<Body>> bodies = new HashMap<>();
 
     private RuleTrace(Trees trees, Types types, CompilationUnitTree unit, int index, String code) {
         this.trees = trees;
@@ -65,23 +68,31 @@ public final class RuleTrace extends TreePathScanner<Void, ExecutableElement> {
         return Long.toString(unit.getLineMap().getLineNumber(start(t)));
     }
 
+    // Resolve after scanning all units. A method implementing a common base
+    // interface is not necessarily callable on this expression's narrower type.
+    // Match before erasure so that compiler-generated bridges are never needed.
+    private static void resolveDispatches(JavacTask task) {
+        var types = task.getTypes();
+        var elements = task.getElements();
+        for (var site : dispatches) {
+            for (var target : bodies.getOrDefault(site.method().getSimpleName(), List.of())) {
+                var owner = (TypeElement) target.method().getEnclosingElement();
+                if (target.method().equals(site.method()) || (types.isAssignable(owner.asType(), site.receiver())
+                        && elements.overrides(target.method(), site.method(), owner))) {
+                    emit("target", site.caller(), site.line(), target.signature());
+                }
+            }
+        }
+    }
+
     @Override public Void visitMethod(MethodTree method, ExecutableElement ignored) {
         if (method.getBody() == null || method.getReturnType() == null) return null;
         if (!(trees.getElement(getCurrentPath()) instanceof ExecutableElement current)) return null;
-        emit("method", Integer.toString(index), signature(current),
+        String signature = signature(current);
+        emit("method", Integer.toString(index), signature,
              Boolean.toString(current.getModifiers().contains(Modifier.PUBLIC)));
         if (RUNTIME) {
-            // A matching method name alone never proves that a dynamic target
-            // implements the actual interface at the call site.
-            var owner = (TypeElement) current.getEnclosingElement();
-            for (var parent : types.directSupertypes(owner.asType())) {
-                if (!(types.asElement(parent) instanceof TypeElement type)) continue;
-                for (var base : elements.getAllMembers(type)) {
-                    if (base instanceof ExecutableElement m && elements.overrides(current, m, owner)) {
-                        emit("override", signature(current), signature(m));
-                    }
-                }
-            }
+            bodies.computeIfAbsent(current.getSimpleName(), key -> new ArrayList<>()).add(new Body(current, signature));
         }
         var body = method.getBody().getStatements();
         if (body.size() == 1 && body.get(0) instanceof ReturnTree ret && ret.getExpression() != null) {
@@ -122,6 +133,11 @@ public final class RuleTrace extends TreePathScanner<Void, ExecutableElement> {
         var flags = callee.getModifiers();
         boolean bound = flags.contains(Modifier.STATIC) || flags.contains(Modifier.PRIVATE)
                 || flags.contains(Modifier.FINAL) || callee.getEnclosingElement().getModifiers().contains(Modifier.FINAL);
+        if (tree.getMethodSelect() instanceof MemberSelectTree select) {
+            var receiver = select.getExpression();
+            bound |= receiver instanceof IdentifierTree name && name.getName().contentEquals("super")
+                    || receiver instanceof MemberSelectTree q && q.getIdentifier().contentEquals("super");
+        }
         boolean excluded = false;
         for (TreePath p = getCurrentPath().getParentPath(); p != null && !(p.getLeaf() instanceof MethodTree); p = p.getParentPath()) {
             if (p.getLeaf() instanceof IfTree branch && unbox(branch.getCondition()) instanceof LiteralTree
@@ -130,6 +146,15 @@ public final class RuleTrace extends TreePathScanner<Void, ExecutableElement> {
                     || p.getLeaf() instanceof AssertTree) excluded = true;
         }
         if (RUNTIME && !excluded && consistentInputs(tree, callee)) {
+            if (!bound) {
+                TypeMirror receiver = caller.getEnclosingElement().asType();
+                if (tree.getMethodSelect() instanceof MemberSelectTree select) {
+                    var calleePath = new TreePath(getCurrentPath(), select);
+                    receiver = trees.getTypeMirror(new TreePath(calleePath, select.getExpression()));
+                }
+                if (receiver instanceof TypeVariable variable) receiver = variable.getUpperBound();
+                dispatches.add(new Dispatch(signature(caller), line(tree.getMethodSelect()), callee, receiver));
+            }
             emit("site", signature(caller), signature(callee), line(tree.getMethodSelect()),
                  bound ? "bound" : "virtual");
         }
@@ -205,12 +230,12 @@ public final class RuleTrace extends TreePathScanner<Void, ExecutableElement> {
                 System.exit(2);
             }
             var trees = Trees.instance(task);
-            elements = task.getElements();
             for (var unit : units) {
                 String file = unit.getSourceFile().toUri().getPath();
                 int index = Integer.parseInt(file.substring(5, file.indexOf('/', 5)));
                 new RuleTrace(trees, task.getTypes(), unit, index, sources.get(index).code).scan(unit, null);
             }
+            if (RUNTIME) resolveDispatches(task);
             System.out.print(output);
         }
     }

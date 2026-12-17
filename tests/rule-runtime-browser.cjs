@@ -48,7 +48,37 @@ function fixture() {
 }
 exports.fixture=fixture;
 
-async function exercise(browser,width) {
+function messageFixture() {
+  const data=fixture();
+  data.view.version=data.ctx.revision.number=8;
+  const {ready,disputed,verified,repair}=data;
+  const channel="order.cancelled";
+  for (const impl of [ready,repair,verified,disputed]) impl.run="req-v8";
+  data.reason=repair.runtime.decision.reason="消息消费经多层派发，按裁决限定本次释放数量。";
+  verified.group=repair.runtime.challenge.group="CG-8";
+  for (const impl of [ready,repair]) {
+    const ticket=impl.runtime.challenge;
+    ticket.channels={[channel]:["store-gateway","inventory-production"]};
+    ticket.run="req-v8";
+  }
+  for (const [i,row] of [disputed.locations[0],verified.corrections[0]].entries()) {
+    const id="ab"[i].repeat(32);
+    row.message={channel,deliveries:[
+      {id,seq:2,sent:2000,received:2018+i,status:"applied",effects:1},
+      {id,seq:2,sent:2000,received:2020,status:"duplicate",effects:0},
+      {id:"cd"[i].repeat(32),seq:1,sent:1900,received:2250,status:"stale",effects:0}
+    ]};
+    const [entry,recv,leaf]=row.chain;
+    row.chain=[entry,{...recv,transport:"consume"},
+      {...recv,transport:"dynamic",method:"demo.Router.route",line:30,span:"4".repeat(16),parent:recv.span},
+      {...leaf,parent:"4".repeat(16)}];
+    row.parent=row.chain.at(-1).parent;
+  }
+  return data;
+}
+exports.messageFixture=messageFixture;
+
+async function exercise(browser,width,asyncMode=false) {
   const page=await browser.newPage({locale:"zh-CN",viewport:{width,height:900},reducedMotion:"reduce"});
   page.setDefaultTimeout(5000);
   const errors=[];
@@ -64,7 +94,7 @@ async function exercise(browser,width) {
   await page.goto(origin);
   for (const css of ["styles.css","teams.css"])
     await page.addStyleTag({path:path.join(__dirname,"../web",css)});
-  const data=fixture();
+  const data=asyncMode?messageFixture():fixture();
   await page.evaluate(async({ctx,view,ready,disputed,repair,verified})=>{
     const {mountTeam}=await import("/teams.js");
     Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>{window.copied=text;}}});
@@ -73,7 +103,9 @@ async function exercise(browser,width) {
     let state=ready;
     const ui={esc:v=>String(v??"").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll('"',"&quot;"),
       time:v=>v,btn:label=>label,isOwner:()=>true,canEdit:()=>true,notify:v=>window.notices.push(v),
+      denied:()=>{window.denied=true;},
       request:async(action,payload)=>{
+        if (window.revoked) throw Object.assign(new Error("权限已撤回"),{status:403});
         window.calls.push({action,payload});
         if (action==="audit_rule_code" || action==="retest_rule_code") {
           if (window.calls.filter(c=>c.action===action).length===1)
@@ -85,6 +117,7 @@ async function exercise(browser,width) {
             throw Object.assign(new Error("请补充理由"),{status:400});
           state=repair;
         }
+        if (window.restore) state=repair;
         if (window.mixed) {
           state=structuredClone(verified);
           state.corrections[0].chain[0].commit="9".repeat(40);
@@ -104,7 +137,7 @@ async function exercise(browser,width) {
     assert.deepEqual(bad,[],[width,phase,JSON.stringify(bad)].join(" "));
     if (process.env.RD_QA_DIR) {
       fs.mkdirSync(process.env.RD_QA_DIR,{recursive:true});
-      await panel.screenshot({path:path.join(process.env.RD_QA_DIR,"runtime-"+phase+"-"+width+".png")});
+      await panel.screenshot({path:path.join(process.env.RD_QA_DIR,(asyncMode?"messages-":"runtime-")+phase+"-"+width+".png")});
     }
   }
   async function collect(action,challenge) {
@@ -125,7 +158,7 @@ async function exercise(browser,width) {
   await trace.locator(":scope > summary").click();
   await trace.locator(".tm-previous > summary").click();
   const actual=trace.locator(".tm-trace-body > .tm-chain > li");
-  assert.equal(await actual.count(),3);
+  assert.equal(await actual.count(),asyncMode?4:3);
   for (const [i,hop] of data.disputed.locations[0].chain.entries()) {
     const node=actual.nth(i);
     await node.locator("details > summary").click();
@@ -134,8 +167,21 @@ async function exercise(browser,width) {
       assert.ok(text.includes(fragment),fragment+" in "+text);
   }
   const source=await trace.innerText();
-  for (const text of [...data.disputed.policies.stock.evidence,"demo.Order.release","RPC","动态","整单数量","本次取消数量"])
+  for (const text of [...data.disputed.policies.stock.evidence,"demo.Order.release",asyncMode?"消息消费":"RPC","动态","整单数量","本次取消数量"])
     assert.ok(source.includes(text),text);
+  if (asyncMode) {
+    assert.equal((source.match(/动态调用/g)||[]).length,2);
+    await trace.locator(".tm-messages > summary").press("Enter");
+    const deliveries=trace.locator(".tm-messages li");
+    assert.equal(await deliveries.count(),3);
+    for (const [i,name] of ["已生效","重复拦截","乱序忽略"].entries()) {
+      const item=deliveries.nth(i);
+      assert.ok((await item.innerText()).includes(name));
+      await item.locator("summary").click();
+      assert.ok((await item.innerText()).includes(data.disputed.locations[0].message.deliveries[i].id));
+    }
+    await layout("timeline");
+  }
   const reason=panel.locator("textarea[name=reason]");
   const resolve=panel.locator("[data-code=resolve]");
   await reason.fill("   ");
@@ -152,6 +198,17 @@ async function exercise(browser,width) {
   await collect("retest",data.repair.runtime.challenge);
   await trace.locator(":scope > summary").click();
   await trace.getByText("查看基线调用链",{exact:true}).click();
+  if (asyncMode) {
+    const timelines=trace.locator(".tm-messages");
+    assert.equal(await timelines.count(),2);
+    for (const [i,delay] of [19,18].entries()) {
+      const timeline=timelines.nth(i);
+      await timeline.locator(":scope > summary").click();
+      const text=await timeline.innerText();
+      for (const label of ["order.cancelled","3 次投递","1 次生效",delay+" ms","350 ms"])
+        assert.ok(text.includes(label),label);
+    }
+  }
   const verified=await panel.innerText();
   for (const value of [data.reason,"复验通过","符合规则","整单 5 件","返回值 5 件","返回值 2 件",
       data.verified.corrections[0].trace,data.disputed.locations[0].trace])
@@ -160,13 +217,26 @@ async function exercise(browser,width) {
   const requests=await page.evaluate(()=>window.calls);
   assert.deepEqual(requests.map(r=>r.action),["preview_team_outputs","audit_rule_code","audit_rule_code",
     "resolve_runtime_rule","resolve_runtime_rule","retest_rule_code","retest_rule_code"]);
-  assert.deepEqual(requests[3].payload,{requirement:"R",version:7,token:data.disputed.token,reason:data.reason});
+  assert.deepEqual(requests[3].payload,{requirement:"R",version:data.view.version,token:data.disputed.token,reason:data.reason});
   await page.evaluate(()=>{window.mixed=true;});
   await panel.locator("[data-team-refresh]").click();
   await panel.getByText(/与本组提交不符/).waitFor();
   assert.equal(await panel.locator(".tm-shared").count(),0);
   assert.doesNotMatch(await panel.innerText(),/复验通过/);
   await layout("mixed");
+  if (asyncMode) {
+    await page.evaluate(()=>{window.restore=true;window.mixed=false;});
+    await panel.locator("[data-team-refresh]").click();
+    await trace.locator(":scope > summary").click();
+    await trace.locator(".tm-messages > summary").click();
+    await panel.locator(".tm-collector > summary").click();
+    assert.ok((await panel.innerText()).includes("order.cancelled"));
+    await page.evaluate(()=>{window.revoked=true;});
+    await panel.locator("[data-code=retest]").click();
+    await page.waitForFunction(()=>window.denied);
+    assert.equal(await panel.count(),0);
+    assert.doesNotMatch(await page.locator("main").innerHTML(),/order.cancelled|demo.Router/);
+  }
   assert.deepEqual(errors,[]);
   await page.close();
 }
@@ -177,7 +247,10 @@ async function main() {
   try {
     const widths=[390,1280];
     for (const width of widths) await exercise(browser,width);
-    console.log(JSON.stringify({fixture:true,widths,retries:2,confirmed:true,mixedBlocked:true,passed:true}));
+    const asyncWidths=[320,...widths];
+    for (const width of asyncWidths) await exercise(browser,width,true);
+    console.log(JSON.stringify({fixture:true,widths,retries:2,confirmed:true,mixedBlocked:true,passed:true,
+      asyncWidths,timeline:true,multiDynamic:true,revoked:true}));
   } finally {
     await browser.close();
   }
