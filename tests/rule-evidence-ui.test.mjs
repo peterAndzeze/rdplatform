@@ -87,3 +87,37 @@ test("复验展开实际提交的行号，只显示属于本组的修正记录�
   assert.match(html,/actual &lt; accepted_at/);
   assert.doesNotMatch(html,/wrong_commit|同组研发和测试回执/);
 });
+
+const hop={repo:"store",commit:"d".repeat(40),path:"Store.java",line:5,method:"Store.cancel"};
+const leaf={repo:"orders",commit:"e".repeat(40),path:"Order.java",line:12,method:"Order.refundDays"};
+const trace={...leaf,kind:"refund",chain:[hop,leaf],actual:"14",original:"return 14;",replacement:"return 7;"};
+const multi={locations:[trace],policies:{refund:{value:"7",subject:"BR-01",proposed:"14",lines:[2,3,10],
+  evidence:["退款期指14天。","退款窗口指退款期。","退款时限为退款窗口。<svg>"]}},findings:[trace]};
+
+test("多层规则可从本版原文和裁决值追溯到每个跨仓调用点",()=>{
+  const html=show(multi);
+  assert.match(html,/class="tm-trace"/);
+  for (const s of ["退款时限","BR-01","2、3、10","退款期指14天。","&lt;svg>","Store.cancel","Store.java:5",
+      "Order.refundDays","Order.java:12",hop.commit,leaf.commit,"return 14;","return 7;","7 天"])
+    assert.ok(html.includes(s),s);
+  assert.doesNotMatch(html,/undefined|<svg>|private-impl-token/);
+});
+
+test("复验显示本组调用链，丢弃任一跳提交不符的复验信息",()=>{
+  const fixed={...multi,status:"verified",commits:[hop,leaf],group:"CG-4",corrections:[
+    {...trace,actual:"7",original:"return 7; // fixed"},
+    {...trace,actual:"7",original:"bad_hop",chain:[{...hop,commit:"outside"},leaf]}]};
+  const html=show(fixed);
+  assert.match(html,/return 7; \/\/ fixed/);
+  assert.doesNotMatch(html,/bad_hop|outside/);
+});
+
+test("首版术语循环没有历史冲突时仍需提示修订，结果受限时显示原因",()=>{
+  const issues=[{subject:"BR-01",reason:"循环引用 <a>",lines:[2],evidence:["退款窗口指自身。"]}];
+  const html=show({status:"unknown",limited:true,reason:"JDK 不可用",findings:[]},
+    {governance:{...view.governance,conflicts:[],issues}});
+  assert.match(html,/循环引用 &lt;a>/);
+  assert.match(html,/退款窗口指自身/);
+  assert.match(html,/JDK 不可用/);
+  assert.doesNotMatch(html,/复验通过|循环引用 <a>/);
+});

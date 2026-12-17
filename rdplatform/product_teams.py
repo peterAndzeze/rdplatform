@@ -3,7 +3,7 @@
 from copy import deepcopy
 from uuid import uuid4
 
-from . import access, document_review, rule_code, rule_conflicts, team_evidence, team_memory, team_rules, workflow
+from . import access, document_review, rule_code, rule_conflicts, rule_semantics, team_evidence, team_memory, team_rules, workflow
 from .domain import PlatformError, activity, entity, now, text
 
 REGISTER = "register_product"
@@ -195,7 +195,7 @@ def _preview(db, state, actor, payload, *, scopes=None):
     references = library.references(req, version)
     governance = team_rules.view(db, state, actor, product, req, version, library)
     conflicts = governance["conflicts"]
-    pending = any(not c["decision"] for c in conflicts)
+    pending = bool(governance["issues"]) or any(not c["decision"] for c in conflicts)
     proof = library.proof.get((req["id"], number)) or team_evidence.evidence(state, req, version)
     key = f"{req['id']}/{number}"
     ledger = state.get("team_outputs", {}).get(key, {})
@@ -222,7 +222,7 @@ def _preview(db, state, actor, payload, *, scopes=None):
         reason = (("历史版本只读" if not latest else "当前身份只读") if not editable else
                   issue or (f"请先共享最新的{missing}" if missing else ""))
         if pending and role != "intake" and editable:
-            reason = "请先在业务规则对照中完成裁决"
+            reason = "请先修订未能解析的业务术语" if governance["issues"] else "请先在业务规则对照中完成裁决"
         # Bind the form to the reviewer and to every preceding revision, even unpublished edits.
         staff = _drafters(state, project, template)
         draft_blocked = reason or ("" if staff else "请先为当前项目配置本岗 AI 员工的读取权限")
@@ -312,6 +312,8 @@ def design_rules(db, state, actor, req, number):
     product = _assigned(state, req["project"])
     if not product or type(number) is not int or number < 1 or number > len(req.get("revisions", [])):
         return []
+    if rule_semantics.issues(req["revisions"][number-1]["source"]):
+        raise PlatformError("请先在需求原文中澄清业务术语的引用与定义", 409)
     rules = _library(db, state, actor, product).conflicts.get((req["id"], number), [])
     rule_conflicts.required(rules)
     return rules

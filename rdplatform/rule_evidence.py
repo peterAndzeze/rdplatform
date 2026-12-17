@@ -1,4 +1,4 @@
-"""Bounded, read-only evidence from Python comparisons in pinned Git objects."""
+"""Bounded, read-only evidence from Python comparisons and Java calls in pinned Git objects."""
 import ast
 from collections import Counter
 import re
@@ -98,14 +98,27 @@ def replace_field(row, target):
 
 
 def corrected(before, after, expected):
+    if isinstance(expected, dict):
+        def java_anchors(rows):
+            def identity(h):
+                return h["repo"], h["path"], h["method"], h["anchor"]
+            return Counter((row["kind"], identity(row), tuple(map(identity, row["chain"]))) for row in rows)
+        # Lines can move and commit IDs must change. A different overload, caller,
+        # path or rule at either end cannot stand in for the original condition.
+        return (bool(expected) and {r.get("kind") for r in after} == set(expected)
+                and all(r.get("chain") and r["actual"] == expected[r["kind"]] for r in after)
+                and java_anchors(before) == java_anchors(after))
+
     def anchors(rows):
         return Counter(tuple(row.get(k) for k in ("repo", "path", "scope", "expiry", "operator", "reverse"))
                        for row in rows)
     return bool(before and anchors(before) == anchors(after) and all(r["actual"] == expected for r in after))
 
 
-def inspect(tracked, workspace, run, *, candidate=False):
+def inspect(tracked, workspace, run, *, candidate=False, policies=None):
     rows, checked, limited = [], 0, False
+    java, java_bytes, has_java = [], 0, False
+    python_limited = False
     for task in run["tasks"]:
         if candidate:
             binding = tracked_knowledge._fixed(tracked, workspace, run, task)
@@ -115,17 +128,31 @@ def inspect(tracked, workspace, run, *, candidate=False):
             tracked.require_source(binding, task)
             commit = task["base"]
         try:
-            files, partial = tracked_knowledge._baseline_files(binding.path, commit, ["coupon", "order", "voucher"])
+            files, partial = tracked_knowledge._baseline_files(binding.path, commit, ["coupon", "order", "voucher", "inventory", "refund"])
             limited |= partial
             selected = []
             for path, oid, size in files:
-                if not path.endswith(".py") or path.startswith("tests/") or "/tests/" in path:
+                name = path.rsplit("/", 1)[-1]
+                if {"test", "tests", "testFixtures"}.intersection(path.split("/")[:-1]):
                     continue
-                if (not path.isprintable() or team_evidence._SENSITIVE.search(path)
-                        or path.rsplit("/", 1)[-1].startswith("test_")):
+                if policies and name.endswith(".java") and not name.endswith(("Test.java", "Tests.java")):
+                    has_java = True
+                    java_bytes += size
+                    if (java_bytes > tracked_knowledge.BASELINE_MAX_BYTES or not path.isprintable()
+                            or team_evidence._SENSITIVE.search(path)):
+                        limited = True
+                        continue
+                elif (not name.endswith(".py") or name.startswith("test_") or not path.isprintable()
+                      or team_evidence._SENSITIVE.search(path)):
                     continue
                 selected.append((path, oid, size))
             for path, blob in tracked_knowledge.baseline_blobs(binding.path, selected):
+                if path.endswith(".java"):
+                    try:
+                        java.append(dict(repo=task["repo"], path=path, commit=commit, source=blob.decode()))
+                    except UnicodeError:
+                        limited = True
+                    continue
                 try:
                     code = blob.decode()
                     if "expires_at" not in code:
@@ -133,7 +160,7 @@ def inspect(tracked, workspace, run, *, candidate=False):
                         continue
                     matches = locations(code)
                 except (SyntaxError, RecursionError, UnicodeError, ValueError):
-                    limited = True
+                    python_limited = True
                     continue
                 checked += 1
                 for row in matches:
@@ -142,4 +169,12 @@ def inspect(tracked, workspace, run, *, candidate=False):
                     rows.append(dict(row, repo=task["repo"], path=path, commit=commit))
         except tracked_knowledge.READ_ERRORS as error:
             raise PlatformError("无法读取已固定的 Git 证据，请核对仓库来源与提交", 409) from error
-    return dict(rows=rows, checked=checked, limited=limited)
+    if has_java:
+        from . import rule_java
+        if limited:
+            return dict(java=True, rows=[], checked=len(java), limited=True, reason="Git 源码超出核对范围或编码不可读")
+        result = rule_java.inspect(java, {k: p["value"] for k, p in policies.items()})
+        if len(result["rows"]) > MAX_FINDINGS:
+            raise PlatformError("可核对的位置过多，请缩小本次交付范围", 409)
+        return dict(result, java=True, checked=len(java))
+    return dict(rows=rows, checked=checked, limited=limited or python_limited)

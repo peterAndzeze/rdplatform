@@ -14,15 +14,31 @@ def _lines(value):
 
 
 def _prior_subject(clause, candidates):
-    """An unnumbered time rule can match a single known clock, never a different BR number."""
+    """An unnumbered rule can match one known policy, never a different BR number."""
     key = clause.subject
-    if key in candidates or not clause.clock:
+    if key in candidates or not clause.policy:
         return key
-    topic = rule_semantics.TOPIC
+    topic = clause.meaning.partition("/")[0]
     if key != topic:
         return topic if topic in candidates else key
-    related = [k for k, (_, prior) in candidates.items() if prior.clock]
+    related = [k for k, (_, prior) in candidates.items() if prior.policy == clause.policy]
     return related[0] if len(related) == 1 else key
+
+
+def _shared_lines(clause, source):
+    """Do not rewrite definitions needed by any other use, including indirect uses."""
+    if clause.kind != "跨段术语":
+        return []
+    other = "\n".join(rule_semantics.norm(row) for _, n, row in rule_semantics._rows(source)
+                      if n not in clause.lines)
+    protected = []
+    shared = False
+    for n, row in reversed(list(zip(clause.lines, clause.evidence))):
+        if term := rule_semantics.TERM.fullmatch(row):
+            shared = shared or rule_semantics.norm(term[1]) in other
+            if shared:
+                protected.append(n)
+    return sorted(protected)
 
 
 def detect(req, version, references, history):
@@ -43,9 +59,9 @@ def detect(req, version, references, history):
             proposed.setdefault(subject, {})[clause.meaning] = clause
     for subject, alternatives in proposed.items():
         previous, prior = candidates[subject]
-        if set(alternatives) == {prior.meaning}:
+        ambiguous = len(alternatives) > 1 or any(c.issue for c in alternatives.values())
+        if not ambiguous and set(alternatives) == {prior.meaning}:
             continue
-        ambiguous = len(alternatives) > 1
         clause = next(iter(alternatives.values()))
         old = prior.text
         new = "\n".join(c.text for c in alternatives.values())
@@ -60,6 +76,7 @@ def detect(req, version, references, history):
         conflicts.append(dict(id=cid, subject=subject, old=old, new=new, origin=origin,
                               lines=list(clause.lines), kind=clause.kind, evidence=list(clause.evidence),
                               proposal=clause.evidence[-1],
+                              shared_lines=_shared_lines(clause, version["source"]),
                               decision=decision if not ambiguous else None, ambiguous=ambiguous, imported=external))
     return conflicts
 
@@ -73,7 +90,7 @@ def _replacements(c, clauses):
     prior = next(rule_semantics.clauses(losing), None)
     if prior and prior.value:
         for row in clauses:
-            if (row.subject in {prior.subject, c["subject"], rule_semantics.TOPIC}
+            if (row.subject in {prior.subject, c["subject"], prior.meaning.partition("/")[0]}
                     and row.meaning == prior.meaning and row.text != losing):
                 yield row.evidence[-1], keep, None
     if c.get("proposal") and c["proposal"] != c["new"]:
@@ -83,7 +100,7 @@ def _replacements(c, clauses):
         # from the referring sentence. Never globally rename a payment timestamp.
         point = next((r.value for r in rule_semantics.clauses(keep) if r.value), None)
         for line, raw in zip(c["lines"][:-1], c["evidence"][:-1]):
-            if point and (term := rule_semantics.TERM.fullmatch(raw)):
+            if point and line not in c.get("shared_lines", ()) and (term := rule_semantics.TERM.fullmatch(raw)):
                 yield raw, raw[:term.start(2)] + point + "。", line
 
 

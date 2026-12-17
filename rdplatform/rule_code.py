@@ -4,7 +4,7 @@ from copy import deepcopy
 import json
 
 from . import access, maintenance, managed_qwen, models, model_transport, rule_conflicts, rule_evidence
-from . import manual_completion, team_evidence, team_memory
+from . import manual_completion, rule_semantics, team_evidence, team_memory
 from .domain import PlatformError, activity, now
 
 SCAN = "audit_rule_code"
@@ -12,6 +12,8 @@ RETEST = "retest_rule_code"
 ACTIONS = {SCAN, RETEST}
 LABELS = {"accepted_at": "券状态以首次受理时间为准。", "paid_at": "券状态以支付回执时间为准。"}
 LEDGER = "team_code_reviews"
+CLOCKS = {"acceptedAt": "accepted_at", "paidAt": "paid_at"}
+QUANTITIES = {"cancelledQty": "本次取消数量", "orderQty": "整单数量"}
 
 
 def _record(state, run):
@@ -72,7 +74,7 @@ def _verified(db, state, run, record, receipt):
 
 def blocks_completion(db, state, run):
     record = _record(state, run)
-    if not record or not record["findings"]:
+    if not record or not (record["findings"] or record.get("java")):
         return False
     return (not _valid(db, state, run, record) or _basis(state, run) != record["basis"]
             or not _verified(db, state, run, record, _proof(state, run)))
@@ -84,7 +86,10 @@ def repairs(state, run):
 
 
 def for_repository(rows, task, paths):
-    return [r for r in rows if r["repo"] == task["repo"] and r["commit"] == task["base"] and r["path"] in paths]
+    # A developer receives only the editable line from its own approved files.
+    allowed = {"repo", "path", "commit", "kind", "line", "method", "original", "actual", "expected", "replacement"}
+    return [{k: v for k, v in r.items() if k in allowed} if "chain" in r else r for r in rows
+            if r["repo"] == task["repo"] and r["commit"] == task["base"] and r["path"] in paths]
 
 
 def require_current(db, state, run):
@@ -93,10 +98,25 @@ def require_current(db, state, run):
         raise PlatformError("规则修复的授权或依据已变化，请重新核对", 403)
 
 
-def _clock(version, run):
+def _policies(version, run):
+    # A ruling may replace the value and remove the aliases from the design.
+    # Retain the original version's numbering, never the flattened plan's.
+    original = rule_semantics.policies(version["source"])
     plan = run.get("requirement_design")
-    source = "\n".join(c["text"] for c in plan["clauses"]) if plan else version["source"]
-    return rule_conflicts.coupon_clock(source)
+    adopted = rule_semantics.policies("\n".join(c["text"] for c in plan["clauses"])) if plan else original
+    return {k: dict(original[k], proposed=original[k]["value"], value=adopted[k]["value"])
+            for k in ("refund", "stock", "coupon") if k in adopted and k in original}
+
+
+def _summary(facts):
+    labels = []
+    if "refund" in facts:
+        labels.append("退款时限为" + facts["refund"]["value"] + "天。")
+    if "stock" in facts:
+        labels.append("库存释放数量为" + QUANTITIES[facts["stock"]["value"]] + "。")
+    if "coupon" in facts:
+        labels.append(LABELS[CLOCKS[facts["coupon"]["value"]]])
+    return "".join(labels)
 
 
 def view(db, state, actor, req, version, conflicts):
@@ -104,7 +124,7 @@ def view(db, state, actor, req, version, conflicts):
     if not access.allowed(state, actor, project, environment="test"):
         return None
     run = team_evidence._delivery(state, req, version["number"], access.project_repositories(state["projects"][project]))
-    if run.get("kind") != "tracked" or not (clock := _clock(version, run)):
+    if run.get("kind") != "tracked" or not (facts := _policies(version, run)):
         return None
     record = _record(state, run)
     receipt = _proof(state, run)
@@ -133,29 +153,35 @@ def view(db, state, actor, req, version, conflicts):
         status = record["status"]
         if not applicable or not _valid(db, state, run, record) or _basis(state, run) != record["basis"]:
             status = "stale"
-        elif record["findings"]:
-            status = "verified" if _verified(db, state, run, record, receipt) else "repair"
-            tasks = [dict(role="engineering", label="按裁决修复判定时点", status="已提交" if receipt else "待修复"),
+        elif record["findings"] or (record.get("java") and status == "matched"):
+            if _verified(db, state, run, record, receipt):
+                status = "verified"
+            label = "按裁决修复规则差异" if record["findings"] else "保持基线规则"
+            tasks = [dict(role="engineering", label=label, status="已提交" if receipt else "待提交"),
                      dict(role="qa", label="同组复验修复与验收场景",
                           status="已通过" if status == "verified" else "待复验" if receipt else "等待提交")]
-    can_scan = not blocked and status in {"ready", "stale"}
-    can_retest = not blocked and status == "repair" and bool(receipt)
+    can_scan = not blocked and status in {"ready", "stale", "unknown"}
+    needs_check = status == "repair" or (status == "matched" and record.get("java"))
+    can_retest = not blocked and bool(needs_check and receipt)
     if can_retest and not access.allowed(state, actor, project, environment="test", permission="test"):
         can_retest, blocked = False, "缺少本项目测试执行权限"
-    if not blocked and status == "repair" and not receipt:
+    if not blocked and needs_check and not receipt:
         blocked = "等待本轮提交与检查通过，多仓须研发和测试对同组联调"
     token = team_memory.digest([_basis(state, run), access.subject(db, state, actor, project), staff, receipt,
                                 run.get("code_revision"), record, status, blocked])
     shown = record if record and status != "stale" else {}
     verified = receipt if status == "verified" else {}
-    return dict(token=token, run=run["key"], status=status, rule=LABELS[clock], can_scan=can_scan,
+    if shown and not shown.get("java") and "coupon" in facts:
+        facts = {"coupon": facts["coupon"]}
+    return dict(token=token, run=run["key"], status=status, rule=_summary(facts), can_scan=can_scan,
+                policies=facts, reason=shown.get("reason", ""), locations=shown.get("rows", []) if shown.get("java") else [],
                 can_retest=can_retest, blocked=blocked, tasks=tasks, model=shown.get("model", ""),
                 usage=shown.get("usage", {}), checked=shown.get("checked", 0), limited=shown.get("limited", False),
                 findings=shown.get("findings", []), group=verified.get("group", ""), commits=verified.get("commits", []),
                 corrections=shown.get("corrections", []) if verified else [])
 
 
-def _select(model, rule, authorize):
+def _select(model, rule, authorize, *, java=None):
     # No repository text, credentials, filenames or user-entered instructions go to the model.
     schema = {"type": "object", "properties": {"field": {"type": "string", "enum": sorted(LABELS)}},
               "additionalProperties": False, "required": ["field"]}
@@ -164,14 +190,25 @@ def _select(model, rule, authorize):
                                   "accepted_at 表示首次受理时间，paid_at 表示支付回执时间。只返回 field。"),
                              dict(role="user", content=rule)],
                    response_format=dict(type="json_schema", json_schema=dict(name="rule_clock", strict=True, schema=schema)))
+    if java:
+        fields = {"refund": {"type": "string", "pattern": "^[1-9][0-9]*$"},
+                  "stock": {"type": "string", "enum": sorted(QUANTITIES)},
+                  "coupon": {"type": "string", "enum": sorted(CLOCKS)}}
+        schema.update(properties={k: fields[k] for k in java}, required=list(java))
+        request["response_format"]["json_schema"]["name"] = "rule_java"
+        request["messages"][0]["content"] = (
+            "按已裁决的业务规则选择对应的 Java 取值，仅输出指定字段的 JSON。"
+            "refund 为时限天数的数字字符串。stock 取 cancelledQty 表示本次取消数量，orderQty 表示整单数量。"
+            "coupon 取 acceptedAt 表示首次受理时间，paidAt 表示支付回执时间。")
     try:
         answer = model_transport.chat(model, request, authorize=authorize, timeout=90)
         choice = answer["choices"][0]
         result = json.loads(choice["message"]["content"])
-        if choice["finish_reason"] != "stop" or result != {"field": next(k for k, v in LABELS.items() if v == rule)}:
+        expected = java or {"field": next(k for k, v in LABELS.items() if v == rule)}
+        if choice["finish_reason"] != "stop" or result != expected:
             raise ValueError
         usage = answer.get("usage") or {}
-        return result["field"], {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+        return (result if java else result["field"]), {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
                                  if type(usage.get(k)) is int and usage[k] >= 0}
     except (IndexError, AttributeError, KeyError, TypeError, ValueError, OSError):
         raise PlatformError("本机 Qwen 没有返回与裁决一致的字段，未写入结果或切换模型", 502) from None
@@ -197,7 +234,8 @@ def apply(platform, actor, action, payload):
 
     with platform.store.transaction(write=False) as db:
         _, state, run, info = read(db)
-    material = rule_evidence.inspect(platform.tracked, actor.workspace, run, candidate=not scan)
+    facts = info["policies"]
+    material = rule_evidence.inspect(platform.tracked, actor.workspace, run, candidate=not scan, policies=facts)
     if scan:
         from . import development
         model = development.default_model(platform.models, actor.workspace)
@@ -211,18 +249,32 @@ def apply(platform, actor, action, payload):
                 read(db)
                 yield
 
-        expected, usage = _select(model, info["rule"], authorize)
         findings = []
-        for row in material["rows"]:
-            if row["actual"] != expected:
-                item = {k: v for k, v in row.items() if k != "alias"}
-                findings.append(dict(item, expected=expected, replacement=rule_evidence.replace_field(row, expected)))
+        if material.get("java"):
+            expected, usage = _select(model, info["rule"], authorize, java={k:f["value"] for k,f in facts.items()})
+            rows = material["rows"]
+            if material["limited"] or {r["kind"] for r in rows} != set(expected) or any(not r.get("chain") for r in rows):
+                material.update(limited=True, rows=[], reason=material.get("reason") or "未找到完整的 Java 规则调用链")
+            else:
+                findings = [dict(r, expected=expected[r["kind"]]) for r in rows if r["actual"] != expected[r["kind"]]]
+        elif "coupon" in facts:
+            expected, usage = _select(model, _summary({"coupon": facts["coupon"]}), authorize)
+            if len(facts) > 1:
+                material["reason"] = "本次仅核对 Python 返券时点，其他规则未找到 Java 实现。"
+            for row in material["rows"]:
+                if row["actual"] != expected:
+                    item = {k: v for k, v in row.items() if k != "alias"}
+                    findings.append(dict(item, expected=expected, replacement=rule_evidence.replace_field(row, expected)))
+        else:
+            raise PlatformError("未找到可核对当前规则的 Java 源文件，请核对交付范围", 409)
     with platform.store.transaction() as db:
         member, state, run, info = read(db)
         project = access.project_for_run(state, run)
         if scan:
             previous = _record(state, run)
-            if previous and previous["findings"] and previous["rows"] != material["rows"]:
+            if previous and (previous["findings"] or previous.get("java")) and (
+                    previous.get("java") != material.get("java") or
+                    (previous["rows"] and previous["rows"] != material["rows"])):
                 raise PlatformError("已登记的基线证据不一致，请重新核对")
             status = "repair" if findings else "matched" if material["rows"] and not material["limited"] else "unknown"
             state.setdefault(LEDGER, {})[run["key"]] = dict(
@@ -231,7 +283,8 @@ def apply(platform, actor, action, payload):
             label = "已交研发修复并安排测试复验" if findings else "完成规则实现核对"
         else:
             record = _record(state, run)
-            if material["limited"] or not rule_evidence.corrected(record["rows"], material["rows"], record["expected"]):
+            if (material["limited"] or material.get("java") != record.get("java")
+                    or not rule_evidence.corrected(record["rows"], material["rows"], record["expected"])):
                 raise PlatformError("候选实现仍有差异或原判断位置缺失，不能通过复验")
             record.update(proof=_proof(state, run), corrections=material["rows"], tested_at=now(),
                           tester=access.subject(db, state, member, project))

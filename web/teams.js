@@ -337,11 +337,14 @@ function ruleButtons(row,idx,view,ctx) {
 
 function rulePanel(view,ctx,ui) {
   const g=view.governance;
-  if (!g || !(g.conflicts.length || g.promotions.length || g.history.length)) return "";
+  if (!g || !(g.issues?.length || g.conflicts.length || g.promotions.length || g.history.length)) return "";
   const {esc}=ui;
+  const issues=(g.issues||[]).map(item=>`<article data-rule="issue">
+    <header><strong>${esc(item.subject)}</strong><span class="tm-state tm-stale">待澄清</span></header>
+    <p>${esc(item.reason)}</p>${proposalSource(item,esc)}</article>`);
   const pending=g.conflicts.filter(c=>!c.decision).length;
   const conflicts=g.conflicts.map((c,i)=>{
-    const hint=c.ambiguous ? "本版同一主题有多条不同提案，请先修订需求，每个主题只保留一条规则。" : !c.decision ? (!view.latest?"历史版本只读":ctx.revision.status==="draft"?
+    const hint=g.issues?.some(it=>it.subject===c.subject)?"请先核对术语定义并修订需求。":c.ambiguous ? "本版同一主题有多条不同提案，请先修订需求，每个主题只保留一条规则。" : !c.decision ? (!view.latest?"历史版本只读":ctx.revision.status==="draft"?
       "请先确认需求，再由有权成员裁决。":"裁决前请先核对新旧条款，暂不共享产品规格。"):
       c.can_decide && !c.can_propose && view.stages.find(stage=>stage.role==="product")?.status!=="shared"?
         "请核对产品规格，将选定的规则单独成行后再共享。":"";
@@ -361,6 +364,7 @@ function rulePanel(view,ctx,ui) {
     ${ruleButtons(p,i,view,ctx)}
   </article>`);
   return `<section class="card tm-rules">
+    ${issues.length?`<h3>业务术语 · 请先修订原文</h3>${issues.join("")}`:""}
     ${conflicts.length?`<h3>业务规则对照${pending?` · ${pending} 项冲突待裁决`:""}</h3>${conflicts.join("")}`:""}
     ${g.history.length?`<details data-rule="history"><summary>裁决记录 · ${g.history.length}</summary>
       ${g.history.map(d=>`<div><strong>${esc(d.subject)}</strong> · ${esc(d.rule)}${rulingDetails(d,ui)}</div>`).join("")}</details>`:""}
@@ -554,13 +558,60 @@ function canCheck(view,action) {
   return view.latest && view.editable && impl?.token && impl["can_"+action]===true;
 }
 
+const policyLabels={refund:"退款时限",stock:"库存释放",coupon:"返券时点"};
+const policyText=(kind,value)=>kind==="refund"?value+" 天":
+  ({orderQty:"整单数量",cancelledQty:"本次取消数量",paidAt:"支付回执时间",acceptedAt:"首次受理时间"})[value] || value;
+
+function inGroup(row,commits) {
+  return [row,...(row.chain||[])].every(h=>commits.some(c=>c.repo===h.repo && c.commit===h.commit));
+}
+
+function javaTrace(impl,base,esc) {
+  const kind=base.kind, policy=impl.policies?.[kind];
+  if (!policy) return "";
+  const verified=impl.status==="verified";
+  const final=verified && impl.corrections?.find(r=>r.kind===kind && r.repo===base.repo && r.path===base.path
+    && r.method===base.method && r.anchor===base.anchor && r.actual===policy.value && inGroup(r,impl.commits));
+  const row=final || base;
+  const changed=base.actual!==policy.value;
+  const ok=(!verified || final) && !impl.limited && row.actual===policy.value;
+  const status=ok?(final?"复验通过":"一致"):(verified || impl.limited?"需核对":"有差异");
+  const value=v=>esc(policyText(kind,v));
+  const chain=r=>`<ol class="tm-chain" aria-label="Java 调用链">${r.chain.map((step,i)=>`<li>
+    <span>${esc(step.repo)}</span>
+    <div><strong>${esc(step.method)}</strong><code>${esc(step.path)}:${esc(step.line)}</code>
+      <details><summary>${i===r.chain.length-1?"判定":"调用"} · ${esc(step.commit.slice(0,12))}</summary>
+        <code>${esc(step.commit)}</code></details></div></li>`).join("")}</ol>`;
+  const original=`<p class="tm-trace-line tm-code-before"><b>基线实现</b><code>${esc(base.original)}</code></p>`;
+  return `<details class="tm-trace" data-policy="${esc(kind)}">
+    <summary>
+      <span class="tm-trace-head"><strong>${esc(policyLabels[kind])}</strong>
+        <span>${changed?value(base.actual)+" → ":""}${value(policy.value)}</span>
+        <span class="tm-state tm-${ok?"shared":"stale"}">${status}</span></span>
+      <span class="tm-trace-file">${esc(row.repo)} · ${esc(row.path)}:${esc(row.line)}</span>
+    </summary>
+    <div class="tm-trace-body">
+      <h4>${esc(policy.subject)} · 本版原文第 ${esc(policy.lines.join("、"))} 行</h4>
+      <div class="tm-trace-source">${policy.evidence.map((v,i)=>`<p><b>${esc(policy.lines[i])}</b>${esc(v)}</p>`).join("")}</div>
+      <p class="tm-trace-value">${policy.proposed && policy.proposed!==policy.value?"原提案 "+value(policy.proposed)+"　·　":""}执行规则 <b>${value(policy.value)}</b></p>
+      <h4>${final?"复验提交":"基线提交"} · 跨仓调用链</h4>
+      ${chain(row)}
+      ${changed?original:""}
+      <p class="tm-trace-line tm-code-after"><b>${final?"复验实现":changed?"修复建议":"当前实现"}</b>
+        <code>${esc(final || !changed?row.original:row.replacement)}</code></p>
+      ${final?`<details class="tm-previous"><summary>查看基线调用链</summary>${chain(base)}</details>`:""}
+    </div>
+  </details>`;
+}
+
 function implementationPanel(view,{esc}) {
   const impl=view.implementation;
   if (!impl) return "";
   const [status,tone]=codeStates[impl.status] || codeStates.unknown;
   const actions=Object.keys(codeActions).filter(k=>canCheck(view,k)).map(k=>
     `<button type="button" class="btn small primary" data-code="${k}">${codeActions[k][1]}</button>`);
-  const findings=(impl.findings||[]).map(row=>`<article class="tm-code-finding">
+  const traces=(impl.locations||[]).map(row=>javaTrace(impl,row,esc)).join("");
+  const findings=traces || (impl.findings||[]).map(row=>`<article class="tm-code-finding">
     <div><strong>${esc(row.repo)}</strong><code>${esc(row.path)}:${esc(row.line)}</code>
       <span class="tm-code-change">${esc(row.actual)} → ${esc(row.expected)}</span></div>
     <p class="tm-code-before"><span>原实现</span><code>${esc(row.original)}</code></p>
@@ -572,7 +623,7 @@ function implementationPanel(view,{esc}) {
   const group=impl.group?`<details class="tm-code-group"><summary>提交组 · ${esc(impl.group.slice(0,16))} · ${impl.commits.length} 仓</summary>
     <p><b>提交组</b><code>${esc(impl.group)}</code></p>
     ${impl.commits.map(c=>`<p><b>${esc(c.repo)}</b><code>${esc(c.commit)}</code></p>
-      ${(impl.corrections||[]).filter(r=>r.repo===c.repo && r.commit===c.commit).map(r=>
+      ${(impl.corrections||[]).filter(r=>!r.chain && r.repo===c.repo && r.commit===c.commit).map(r=>
         `<div class="tm-code-after">复验位置 · ${esc(r.path)}:${esc(r.line)}<code>${esc(r.original)}</code></div>`).join("")}`).join("")}
   </details>`:"";
   return `<section data-code="panel" class="card tm-code" aria-label="代码实现核对">
@@ -580,7 +631,8 @@ function implementationPanel(view,{esc}) {
       ${impl.status==="ready"?"":`<small>已检查 ${esc(impl.checked)} 个文件</small>`}
       ${impl.limited?'<span class="tm-state tm-stale">扫描范围受限</span>':""}
     </header>
-    <p>本版规则 · ${esc(impl.rule)}</p>
+    ${traces?`<p class="micro">展开规则，查看原文、执行依据和每一跳的提交。</p>`:`<p>本版规则 · ${esc(impl.rule)}</p>`}
+    ${impl.reason?`<p class="tm-tip">${esc(impl.reason)}</p>`:""}
     ${findings}
     ${tasks?`<div class="tm-code-tasks">${tasks}</div>`:""}
     ${group}

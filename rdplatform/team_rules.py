@@ -1,7 +1,7 @@
 """Authorized business decisions and selective, revocable publication inside one product."""
 from uuid import uuid4
 
-from . import access, maintenance, team_evidence, team_memory
+from . import access, maintenance, rule_semantics, team_evidence, team_memory
 from .domain import Actor, PlatformError, activity, now, text
 
 
@@ -109,7 +109,7 @@ def view(db, state, actor, product, req, version, library):
     conflicts = []
     for c in library.conflicts.get((rid, number), []):
         conflicts.append(dict(_row(c, ("id", "subject", "old", "new", "origin", "ambiguous")),
-                              **{k: c[k] for k in ("kind", "lines", "evidence", "proposal") if k in c},
+                              **{k: c[k] for k in ("kind", "lines", "evidence", "proposal", "shared_lines") if k in c},
                               decision=_decision(c["decision"]), can_decide=editable and not locked and not c["ambiguous"],
                               can_propose=bool(editable and targets and c["decision"] and shared and not c["imported"])))
     promotions = []
@@ -123,7 +123,8 @@ def view(db, state, actor, product, req, version, library):
                                target_name=state["projects"][row["target"]]["name"], status=status,
                                can_review=actor.role == "owner" and independent and status == "pending",
                                can_withdraw=actor.role == "owner" and status == "active"))
-    out = dict(conflicts=conflicts, targets=targets, promotions=promotions, history=[_decision(d) for d in history])
+    out = dict(conflicts=conflicts, targets=targets, promotions=promotions, history=[_decision(d) for d in history],
+               issues=rule_semantics.issues(version["source"]))
     ledger = state.get("team_outputs", {}).get(key, {})
     auth = _authors(db, state, actor, [project, *(r["id"] for r in targets)])
     token = team_memory.digest([state["workspace"], product["id"], key, auth, out,
