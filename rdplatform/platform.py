@@ -22,7 +22,7 @@ from . import access, deployments, development, dispatch_maintenance, handoff, m
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
 from . import alert_delivery, subscription_monitor, documents, manual_completion, document_review
-from . import product_teams, cross_retest, delivery_metrics, iteration, release_evidence, service_catalog, service_map, service_rollout, workbench
+from . import product_teams, team_rules, rule_conflicts, cross_retest, delivery_metrics, iteration, release_evidence, service_catalog, service_map, service_rollout, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import configured_models, is_local, is_remote, probe_model
@@ -31,7 +31,7 @@ from .tracked import RepoBinding, TrackedDelivery, configured_integrations, defa
 
 
 EDITOR = {
-    product_teams.PREVIEW, product_teams.SAVE, product_teams.DRAFT,
+    product_teams.PREVIEW, product_teams.SAVE, product_teams.DRAFT, team_rules.RESOLVE, team_rules.PROPOSE,
     manual_completion.COMPLETE,
     alert_delivery.ACK,
     service_catalog.PREVIEW, service_map.PREVIEW, *cross_retest.ACTIONS,
@@ -45,7 +45,7 @@ EDITOR = {
 } | delivery_knowledge.EDITOR_ACTIONS | improvement_events.ACTIONS | recovery_improvements.ACTIONS | template_improvements.EDITOR_ACTIONS | {
     pr_review_automation.RETRY, requirement_design.PREVIEW, requirement_design.REVIEW, requirement_design.SAVE} | set(managed_baselines.OPERATIONS)
 OWNER = {
-    product_teams.REGISTER, product_teams.LINK,
+    product_teams.REGISTER, product_teams.LINK, team_rules.REVIEW,
     service_catalog.REVIEW, service_map.REVIEW,
     "preview_project", "create_project", "sync_git_repository", "promote_skill", "rollback_skill",
     "publish_template", "set_policy", "model_probe", "start_workflow", "retry_workflow", "configure_employees",
@@ -605,6 +605,8 @@ class Platform:
                     result = product_teams.register(state, actor, payload)
                 elif action == product_teams.LINK:
                     result = product_teams.link(state, actor, payload)
+                elif action in team_rules.ACTIONS:
+                    result = product_teams.govern(db, state, actor, action, payload)
                 elif action == product_teams.SAVE:
                     result = product_teams.save(db, state, actor, payload)
                 elif action == "create_project":
@@ -702,13 +704,21 @@ class Platform:
                     result = self.confirm(state, payload)
                 elif action == "start_delivery":
                     req = entity(state["requirements"], payload.get("requirement"), "需求")
+                    rules = product_teams.design_rules(db, state, actor, req, req.get("active"))
+                    plan = (requirement_design._sheet(state, req["id"], req.get("active")) or {}).get("plan") or {}
+                    if plan.get("rulings", []) != rule_conflicts.required(rules):
+                        raise PlatformError("裁决依据不一致，请先按最新业务规则核对设计并审批")
                     result = (self.delivery.start_delivery(state, payload) if req["sample"]
                               else self._start_tracked_delivery(state, req, payload))
                     link = state.get("document_links", {}).get(f"{req['id']}/{result['version']}")
                     if link:
                         result["document_origin"] = {k: link[k] for k in ("document", "version", "digest")}
                 elif action in requirement_design.CHANGE_ACTIONS:
-                    result = requirement_design.change(db, state, actor, action, payload)
+                    rules = []
+                    if action != requirement_design.REVIEW:
+                        req, version, _ = requirement_design._context(state, actor, payload)
+                        rules = product_teams.design_rules(db, state, actor, req, version["number"])
+                    result = requirement_design.change(db, state, actor, action, payload, rules=rules)
                 elif action in {"prepare_handoff", "accept_handoff"}:
                     run = self.tracked.find(state, payload.get("run"), current=action == "prepare_handoff")
                     result = getattr(handoff, action)(state, run, payload, actor)

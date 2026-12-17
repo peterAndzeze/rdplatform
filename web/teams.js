@@ -166,8 +166,11 @@ function positionSummary(ctx,{esc,btn,isOwner}) {
 }
 
 const memoryUrl=(team,row)=>"#"+teamRoute(team.id,row.requirement,row.version,row.role);
-const memoryTitle=row=>`${row.title} · v${row.version}`;
-const memoryVersion=row=>row.label+(row.revision ? ` · 第 ${row.revision} 版`:"");
+const promoted=row=>row.kind==="promotion";
+const memoryTitle=row=>promoted(row) ? row.title || row.label : `${row.title} · v${row.version}`;
+const visibleFields=row=>Object.entries(row.fields).filter(([k,v])=>v &&
+  (!promoted(row) || ["业务规则","适用范围","匹配关键词"].includes(k)));
+const memoryVersion=row=>row.label+(!promoted(row) && row.revision ? ` · 第 ${row.revision} 版`:"");
 
 export function reviewNotices(teams,roles,esc) {
   const links=teams.flatMap(team=>(team.reviews||[]).map(row=>{
@@ -195,20 +198,20 @@ function memoryExcerpt(lines,terms) {
 function memoryItem(row,ctx,ui,{reference=false,editor=false,terms=[]}={}) {
   const {esc,time}=ui;
   const project=ctx.projects.find(p=>p.id===row.project);
-  const lines=Object.entries(row.fields).filter(([,value])=>value);
+  const lines=visibleFields(row);
   const details=lines.map(([key,value])=>`<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join("");
-  const source=`${project?.name || ""} · ${row.requirement}`+(row.at?" · "+time(row.at):"");
-  return `<details class="tm-memory-item" data-memory="${reference?"reference":"item"}">
+  const source=promoted(row)?"经独立审批的跨项目规则":`${project?.name || ""} · ${row.requirement}`+(row.at?" · "+time(row.at):"");
+  return `<details class="tm-memory-item" data-kind="${esc(row.kind)}" data-memory="${reference?"reference":"item"}">
     <summary>
       <span class="tm-memory-label">${esc(memoryVersion(row))}</span>
       ${row.current?"":'<span class="tm-state">历史，供核对</span>'}
       <strong>${esc(memoryTitle(row))}</strong>
-      <small>${esc(reference?row.reason:source)}</small>
+      <small>${esc(reference && !promoted(row)?row.reason:source)}</small>
       ${!reference && lines.length?`<span class="tm-memory-excerpt">${esc(memoryExcerpt(lines,terms))}</span>`:""}
     </summary>
-    ${reference?`<p class="micro">${esc(source)}</p>`:""}
+    ${reference && !promoted(row)?`<p class="micro">${esc(source)}</p>`:""}
     <dl class="tm-values">${details}</dl>
-    ${editor?"":`<div class="actions">
+    ${editor || promoted(row) || !row.requirement || !row.version?"":`<div class="actions">
       <a data-memory="source" href="${esc(memoryUrl(ctx.team,row))}">查看来源岗位 →</a>
       ${row.kind==="decision"?`<a href="#requirements/${encodeURIComponent(row.requirement)}/${esc(row.version)}">查看需求原文 →</a>`:""}
     </div>`}
@@ -220,8 +223,8 @@ export function memoryResults(items,ctx,ui,{query="",kind="",current=false}={}) 
   const found=items.filter(row=>{
     if ((current && !row.current) || (kind && row.kind!==kind)) return false;
     const project=ctx.projects.find(p=>p.id===row.project);
-    const text=[project?.name,row.requirement,memoryTitle(row),memoryVersion(row),
-      ...Object.keys(row.fields),...Object.values(row.fields)].join(" ").toLocaleLowerCase();
+    const text=[...(promoted(row)?[]:[project?.name,row.requirement]),memoryTitle(row),memoryVersion(row),
+      ...visibleFields(row).flat()].join(" ").toLocaleLowerCase();
     return terms.every(term=>text.includes(term));
   });
   return `<p class="micro" role="status">${found.length} 条记录</p>` +
@@ -235,7 +238,7 @@ function openMemory(items,ctx,ui) {
     <div class="tm-memory-filter">
       <input data-memory="search" type="search" aria-label="搜索团队知识" autocomplete="off"
         maxlength="120" placeholder="搜索规则、决策、项目或提交组">
-      <select aria-label="记录类型"><option value="">全部类型</option><option value="output">岗位产出</option><option value="decision">产品知识</option><option value="receipt">交付回执</option></select>
+      <select aria-label="记录类型"><option value="">全部类型</option><option value="output">岗位产出</option><option value="decision">产品知识</option><option value="ruling">规则裁决</option><option value="promotion">跨项目规则</option><option value="receipt">交付回执</option></select>
       <label><input type="checkbox">仅有效来源</label>
     </div><div data-memory="results"></div></section>`);
   const panel=document.getElementById("dialog");
@@ -256,6 +259,223 @@ function openMemory(items,ctx,ui) {
   search.focus({preventScroll:true});
 }
 
+// A promotion is deliberately a small, target-only projection, never a route to the source.
+const ruleActions={
+  resolve:["resolve_team_rule","裁决业务规则","确认裁决"],
+  promote:["propose_team_rule","申请跨项目晋升","提交申请"],
+  approve:["review_team_rule","审批跨项目规则","批准晋升"],
+  reject:["review_team_rule","驳回晋升申请","确认驳回"],
+  withdraw:["review_team_rule","停用跨项目规则","确认停用"],
+};
+const promotionStates={pending:"待审批",active:"生效中",stale:"依据已失效",rejected:"已驳回",withdrawn:"已停用"};
+const choiceName=choice=>choice==="old"?"沿用原规则":"采用本版规则";
+
+function compareRules(row,esc,choose=false) {
+  const choices=["old","new"].map(key=>{
+    const chosen=row.decision?.choice===key;
+    const tag=choose?"label":"div";
+    return `<${tag} class="tm-rule-side${chosen?" is-selected":""}">
+      <strong>${choose?`<input type="radio" name="choice" value="${key}" required>`:""}
+        ${key==="old"?"历史规则":"本版规则"}
+        ${chosen?'<span class="tm-state tm-shared">已选</span>':""}</strong>
+      <span>${esc(row[key])}</span>
+      ${key==="old" && row.origin?`<small>${esc(row.origin)}</small>`:""}
+    </${tag}>`;
+  });
+  return `<div class="tm-compare">${choices.join("")}</div>`;
+}
+
+function rulingDetails(d,{esc,time}) {
+  return `<p class="tm-ruling"><strong>${choiceName(d.choice)}</strong> · ${esc(d.reason)}<small>${esc(d.by)} · ${esc(time(d.at))} · 第 ${esc(d.revision)} 次裁决</small></p>`;
+}
+
+function promotionDetails(row,{esc,time}) {
+  return `<p class="tm-rule-text">${esc(row.rule)}</p>
+    <dl class="tm-rule-facts">
+      <dt>接收项目</dt><dd>${esc(row.target_name)}</dd>
+      <dt>匹配关键词</dt><dd>${esc(row.keyword)}</dd>
+      <dt>适用范围</dt><dd>${esc(row.scope)}</dd>
+      <dt>申请人</dt><dd>${esc(row.applicant)} · ${esc(time(row.at))}</dd>
+      ${row.reviewer?`<dt>处理记录</dt><dd>${esc(row.reviewer)} · ${esc(row.note)}</dd>`:""}
+    </dl>`;
+}
+
+function ruleTargets(view,ctx,row) {
+  const {targets,promotions}=view.governance;
+  return targets.filter(t=>t.id!==view.project && ctx.projects.some(p=>p.id===t.id) &&
+    !promotions.some(p=>p.target===t.id && p.subject===row.subject && ["pending","active"].includes(p.status)));
+}
+
+function availableActions(row,view,ctx) {
+  const actions=[];
+  if (!view.latest || !view.editable) return actions;
+  if (row.can_decide) actions.push("resolve");
+  if (row.can_propose && row.decision && ruleTargets(view,ctx,row).length) actions.push("promote");
+  if (row.status==="pending" && row.can_review) actions.push("reject","approve");
+  if (row.status==="active" && row.can_withdraw) actions.push("withdraw");
+  return actions;
+}
+
+function ruleButtons(row,idx,view,ctx) {
+  const actions=availableActions(row,view,ctx);
+  return actions.length ? `<div class="actions">${actions.map(key=>{
+    const label=key==="resolve" && row.decision?"重新裁决":ruleActions[key][1];
+    const primary=key==="approve" || key==="promote" || (key==="resolve" && !row.decision);
+    return `<button type="button" class="btn small${primary?" primary":""}" data-rule="${key}" data-row="${idx}">${label}</button>`;
+  }).join("")}</div>`:"";
+}
+
+function rulePanel(view,ctx,ui) {
+  const g=view.governance;
+  if (!g || !(g.conflicts.length || g.promotions.length || g.history.length)) return "";
+  const {esc}=ui;
+  const pending=g.conflicts.filter(c=>!c.decision).length;
+  const conflicts=g.conflicts.map((c,i)=>{
+    const hint=c.ambiguous ? "本版同一主题有多条不同提案，请先修订需求，每个主题只保留一条规则。" : !c.decision ? (!view.latest?"历史版本只读":ctx.revision.status==="draft"?
+      "请先确认需求，再由有权成员裁决。":"裁决前请先核对新旧条款，暂不共享产品规格。"):
+      c.can_decide && !c.can_propose && view.stages.find(stage=>stage.role==="product")?.status!=="shared"?
+        "请核对产品规格，将选定的规则单独成行后再共享。":"";
+    return `<article data-rule="conflict">
+      <header><strong>${esc(c.subject)}</strong> <span class="tm-state ${c.decision?"tm-shared":"tm-stale"}">${c.decision?"已裁决":"待裁决"}</span></header>
+      ${compareRules(c,esc)}
+      ${c.decision?rulingDetails(c.decision,ui):""}
+      ${hint?`<p class="micro">${hint}</p>`:""}
+      ${ruleButtons(c,i,view,ctx)}
+    </article>`;
+  });
+  const approvals=g.promotions.map((p,i)=>`<article data-rule="promotion" data-status="${esc(p.status)}">
+    <header><strong>${esc(p.subject)} · ${esc(p.target_name)}</strong>
+      <span class="tm-state ${p.status==="active"?"tm-shared":p.status==="pending"?"tm-stale":""}">${esc(promotionStates[p.status])}</span></header>
+    ${promotionDetails(p,ui)}
+    ${p.status==="pending" && !p.can_review?'<p class="micro">等待另一位有权管理员独立审批，批准前不对目标项目生效。</p>':""}
+    ${ruleButtons(p,i,view,ctx)}
+  </article>`);
+  return `<section class="card tm-rules">
+    ${conflicts.length?`<h3>业务规则对照${pending?` · ${pending} 项冲突待裁决`:""}</h3>${conflicts.join("")}`:""}
+    ${g.history.length?`<details data-rule="history"><summary>裁决记录 · ${g.history.length}</summary>
+      ${g.history.map(d=>`<div><strong>${esc(d.subject)}</strong> · ${esc(d.rule)}${rulingDetails(d,ui)}</div>`).join("")}</details>`:""}
+    ${approvals.length?`<h3>跨项目晋升</h3>${approvals.join("")}`:""}
+  </section>`;
+}
+
+export function ruleForm(action,row,view,ctx,ui) {
+  const {esc}=ui;
+  const reason=(label,name,placeholder)=>`<label>${label}
+    <textarea name="${name}" required class="compact" maxlength="500" placeholder="${placeholder}"></textarea></label>`;
+  let contents;
+  if (action==="resolve") {
+    contents=`<fieldset><legend>选择本版采用的规则</legend>${compareRules(row,esc,true)}</fieldset>
+      ${reason("裁决理由","reason","说明适用条件、判断依据与例外情况")}
+      <p class="micro">${row.decision?"重新裁决会使依赖原结论的岗位重新复核。":"裁决后，请在产品规格中核对并共享选定的规则。"}</p>`;
+  } else if (action==="promote") {
+    contents=`<p class="tm-rule-text">${esc(row.decision.rule)}</p>
+      <label>接收项目<select name="target" required><option value="">请选择接收项目</option>
+        ${ruleTargets(view,ctx,row).map(p=>option(p.id,p.name,null,esc)).join("")}</select></label>
+      <label>匹配关键词<input name="keyword" type="text" minlength="2" maxlength="40" required placeholder="请使用目标需求中的业务术语"></label>
+      ${reason("适用范围","scope","说明规则适用的业务、条件和例外")}
+      <p class="micro">批准后，目标项目可见规则、适用范围和关键词。请勿填写来源项目的内部信息。</p>`;
+  } else {
+    const label={approve:"批准理由",reject:"驳回理由",withdraw:"停用原因"}[action];
+    contents=`${promotionDetails(row,ui)}
+      ${reason(label,"note","说明本次处理依据")}
+      <p class="micro">${{approve:"批准后，匹配的目标需求可引用这条规则。",
+        reject:"驳回后，目标项目不会获得此规则。",
+        withdraw:"停用后，目标项目停止引用，已使用该规则的岗位需要复核。"}[action]}</p>`;
+  }
+  return `<form class="form tm-rule-form" data-form="team-rule">
+    <div class="tm-scroll"><strong>${esc(row.subject)}</strong>${contents}</div>
+    <footer><p role="alert" hidden></p><button type="submit" data-rule="submit" class="btn primary">${ruleActions[action][2]}</button></footer>
+  </form>`;
+}
+
+export function rulePayload(action,row,view,values) {
+  const base={requirement:view.requirement,version:view.version,token:view.governance.token};
+  if (action==="resolve") return {...base,conflict:row.id,choice:values.get("choice"),reason:values.get("reason").trim()};
+  if (action==="promote") return {...base,conflict:row.id,target:values.get("target"),
+    keyword:values.get("keyword").trim(),scope:values.get("scope").trim()};
+  return {...base,promotion:row.id,action,note:values.get("note").trim()};
+}
+
+export function insertRuling(text,row) {
+  const selected=row.decision.rule;
+  const previous=row.decision.choice==="old"?row.new:row.old;
+  const lines=text.split("\n");
+  const content=line=>line.trim().replace(/^[-*+]\s+/,"");
+  if (lines.some(line=>content(line)===selected)) return text;
+  if (lines.some(line=>content(line)===previous)) {
+    return lines.map(line=>content(line)===previous?line.replace(previous,()=>selected):line).join("\n");
+  }
+  return (text.trim()?text.trimEnd()+"\n":"")+selected;
+}
+
+function insertControls(view,ctx,{esc}) {
+  if (ctx.role.id!=="product") return "";
+  const decisions=view.governance?.conflicts.flatMap((row,i)=>row.decision?
+    [`<div><span>${esc(row.decision.rule)}</span><button type="button" class="btn small" data-rule="insert" data-row="${i}">填入规则</button></div>`]:[])||[];
+  if (!decisions.length) return "";
+  return `<section class="tm-rule-insert"><h3>本版裁决</h3>
+    <p class="micro">逐条单独成行。填入时会替换原有的被否决规则行，请核对完整正文。</p>
+    ${decisions.join("")}<span class="micro" aria-live="polite"></span></section>`;
+}
+
+function ruleDialog(root,action,row,view,ctx,ui,after,refresh) {
+  if (!availableActions(row,view,ctx).includes(action)) return;
+  const [verb,title]=ruleActions[action];
+  ui.evidenceDialog(title,ruleForm(action,row,view,ctx,ui));
+  const panel=document.getElementById("dialog");
+  const form=panel.querySelector("[data-form=team-rule]");
+  const alert=form.querySelector("[role=alert]");
+  let dirty=false, stale=false;
+  const cancel=e=>{
+    if (form.inert || (dirty && !window.confirm("放弃尚未提交的内容？"))) e.preventDefault();
+  };
+  panel.addEventListener("cancel",cancel);
+  panel.addEventListener("close",()=>{
+    panel.removeEventListener("cancel",cancel);
+    form.remove();
+    if (stale && root.isConnected) void refresh();
+  },{once:true});
+  const warn=text=>{alert.textContent=text;alert.hidden=false;};
+  form.addEventListener("input",()=>{
+    dirty=true;
+    if (!stale) alert.hidden=true;
+  });
+  form.addEventListener("submit",async event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    if (form.inert || stale) return;
+    const blank=[...form.querySelectorAll("textarea,input[type=text]")].find(input=>!input.value.trim());
+    if (blank) {
+      blank.focus();
+      return warn("请完整填写处理依据。");
+    }
+    const payload=rulePayload(action,row,view,new FormData(form));
+    if (action==="promote" && payload.keyword.length<2) return warn("请填写至少两个字的关键词。");
+    form.inert=true;
+    try {
+      const result=await ui.request(verb,payload);
+      if (!root.isConnected || !panel.open || !form.isConnected) return;
+      dirty=false;
+      panel.close();
+      after(result);
+      ui.notify({resolve:"裁决已保存，请核对产品规格。",promote:"申请已提交，等待独立审批。",approve:"跨项目规则已生效。",
+        reject:"已驳回申请。",withdraw:"跨项目规则已停用。"}[action]);
+    } catch (e) {
+      if (!root.isConnected || !panel.open || !form.isConnected) return;
+      if (e.status===401) return ui.expire();
+      if ([403,404].includes(e.status)) {
+        panel.close();
+        panel.replaceChildren();
+        return ui.denied();
+      }
+      stale=e.status===409;
+      if (stale) form.querySelector("[data-rule=submit]").disabled=true;
+      warn(e.message+(stale?" 请关闭后核对最新规则。":""));
+    } finally {form.inert=false;}
+  });
+  form.querySelector("input,select,textarea")?.focus({preventScroll:true});
+}
+
 function memories(view,ctx,ui) {
   if (!view.memory) return "";
   const {items,reviews}=view.memory;
@@ -272,10 +492,10 @@ function pinned(row,ui,items=[]) {
   if (!row?.references?.length) return "";
   const {esc}=ui;
   const previous=row.references.map(ref=>{
-    const label=esc(memoryTitle(ref)+" · "+memoryVersion(ref)+" · "+ref.requirement);
+    const label=esc(memoryTitle(ref)+" · "+memoryVersion(ref)+(promoted(ref) || !ref.requirement?"":" · "+ref.requirement));
     const source=items.find(entry=>entry.id===ref.id && entry.digest===ref.digest);
     if (!source) return `<p>${label}</p>`;
-    const text=Object.entries(source.fields).map(([key,value])=>`<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join("");
+    const text=visibleFields(source).map(([key,value])=>`<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join("");
     return `<details><summary>${label}</summary><dl class="tm-values">${text}</dl></details>`;
   });
   return `<div class="tm-pinned"><strong>保存时引用</strong>${previous.join("")}</div>`;
@@ -327,7 +547,7 @@ export function teamOutput(view,ctx,ui) {
       ${!restricted && stage.sources.length?`<section><h3>本版依据</h3>${stage.sources.map(s=>`<p>${esc(s)}</p>`).join("")}</section>`:""}
       ${positionSummary(ctx,ui)}</aside>
     </div>`;
-  return memories(view,ctx,ui)+positions(ctx,esc,view)+active;
+  return memories(view,ctx,ui)+rulePanel(view,ctx,ui)+positions(ctx,esc,view)+active;
 }
 
 export function teamEditBody(view,ctx,stage,ui) {
@@ -351,6 +571,7 @@ export function teamEditBody(view,ctx,stage,ui) {
         esc(stage.draft_blocked || "仅填入有依据的空白字段，请逐项核对。")}</span>
         ${suggest?'<button type="button" class="btn small light" data-team-fill>填入建议</button>':""}
         ${stage.can_draft?'<button type="button" class="btn small light" data-team-draft>本机 Qwen 起草</button>':""}</div>
+      ${insertControls(view,ctx,ui)}
       ${fields}
       ${stage.review_reason && stage.can_share?`<label class="checkbox tm-review-check"><input type="checkbox" name="reviewed" data-memory="review">已核对变更、引用和本岗内容</label>`:""}
     </div>
@@ -392,6 +613,16 @@ export async function mountTeam(root,ctx,ui) {
   }
   root.addEventListener("click",event=>{
     if (event.target.closest("[data-memory=open]")) return read(true);
+    const ruleButton=event.target.closest("button[data-rule][data-row]");
+    if (ruleButton && view?.governance) {
+      const {rule:action,row}=ruleButton.dataset;
+      const items=["resolve","promote"].includes(action) ? view.governance.conflicts : view.governance.promotions;
+      if (items[row]) ruleDialog(root,action,items[row],view,ctx,ui,result=>{
+        view=result;
+        root.innerHTML=teamOutput(view,ctx,ui);
+      },read);
+      return;
+    }
     if (event.target.closest("[data-team-refresh]")) {
       root.innerHTML='<p role="status">正在读取最新交付物…</p>';
       return read();
@@ -431,6 +662,21 @@ export async function mountTeam(root,ctx,ui) {
       if (!stale) error.hidden=true;
     }
     form.addEventListener("input",update);
+    for (const button of form.querySelectorAll("[data-rule=insert]")) {
+      button.addEventListener("click",()=>{
+        const rules=form.querySelector("[data-team-field=rules]");
+        const decision=snapshot.governance.conflicts[button.dataset.row];
+        const value=insertRuling(rules.value,decision);
+        if (value.length>rules.maxLength) return warn("填入后会超过长度限制，请先缩短业务规则。");
+        const same=rules.value===value;
+        if (!same) {
+          rules.value=value;
+          update();
+        }
+        form.querySelector(".tm-rule-insert [aria-live]").textContent=same?"本条规则已在正文中。":"已填入业务规则，请核对后再共享。";
+        rules.focus();
+      });
+    }
     if (fill) {
       fill.disabled=!fields.some(t=>!t.value.trim() && stage.suggestions[t.name]);
       fill.addEventListener("click",()=>{

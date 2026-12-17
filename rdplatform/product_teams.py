@@ -3,7 +3,7 @@
 from copy import deepcopy
 from uuid import uuid4
 
-from . import access, document_review, team_evidence, team_memory, workflow
+from . import access, document_review, rule_conflicts, team_evidence, team_memory, team_rules, workflow
 from .domain import PlatformError, activity, entity, now, text
 
 REGISTER = "register_product"
@@ -63,7 +63,12 @@ def _team(state, actor, product):
 
 
 def _library(db, state, actor, product):
-    return team_memory.Library(state, actor, product, lambda *args: _review_issue(db, state, actor, *args))
+    def check(member, *args):
+        return _review_issue(db, state, member, *args)
+    incoming, statuses = team_rules.publications(db, state, actor, product, check)
+    library = team_memory.Library(state, actor, product, lambda *args: check(actor, *args), incoming)
+    library.publication_status = statuses
+    return library
 
 
 def workspace(db, state, actor):
@@ -72,7 +77,10 @@ def workspace(db, state, actor):
         if team := _team(state, actor, product):
             memory = _library(db, state, actor, team)
             team["reviews"] = memory.reviews
-            team["memory_revision"] = team_memory.digest([(r["digest"], r["current"]) for r in memory.items])
+            visible = [r for r in state.get("team_promotions", {}).values()
+                       if r["source"] in team["projects"] and r["target"] in team["projects"]]
+            team["memory_revision"] = team_memory.digest([[(r["digest"], r["current"]) for r in memory.items],
+                                                          [(r["id"], memory.publication_status.get(r["id"])) for r in visible]])
             teams.append(team)
     return {"product_teams": teams, "team_roles": deepcopy(team_evidence.ROLES)}
 
@@ -185,6 +193,9 @@ def _preview(db, state, actor, payload, *, scopes=None):
     environment = access.allowed(state, actor, project, environment="test")
     library = _library(db, state, actor, product)
     references = library.references(req, version)
+    governance = team_rules.view(db, state, actor, product, req, version, library)
+    conflicts = governance["conflicts"]
+    pending = any(not c["decision"] for c in conflicts)
     proof = library.proof.get((req["id"], number)) or team_evidence.evidence(state, req, version)
     key = f"{req['id']}/{number}"
     ledger = state.get("team_outputs", {}).get(key, {})
@@ -200,6 +211,7 @@ def _preview(db, state, actor, payload, *, scopes=None):
                                references=[], review_reason=""))
             continue
         record = proof[role]
+        suggestions = {k: rule_conflicts.effective(v, conflicts) for k, v in record["suggestions"].items()}
         history = ledger.get(role, [])
         revision = len(history)
         scope = team_memory.scope(state, product, req, version, template, record)
@@ -209,6 +221,8 @@ def _preview(db, state, actor, payload, *, scopes=None):
         refs = references[role] if latest else []
         reason = (("历史版本只读" if not latest else "当前身份只读") if not editable else
                   issue or (f"请先共享最新的{missing}" if missing else ""))
+        if pending and role != "intake" and editable:
+            reason = "请先在业务规则对照中完成裁决"
         # Bind the form to the reviewer and to every preceding revision, even unpublished edits.
         staff = _drafters(state, project, template)
         draft_blocked = reason or ("" if staff else "请先为当前项目配置本岗 AI 员工的读取权限")
@@ -216,18 +230,19 @@ def _preview(db, state, actor, payload, *, scopes=None):
         protected_history = bool(staff) and all(
             access.employee_allowed(state, {"id": employee}, project, environment="test") for employee, _ in staff)
         token = team_memory.digest([scope, revision, upstream, missing, subject, latest, staff, issue,
-                                    review, [team_memory.pin(item) for item in refs]])
+                                    review, [team_memory.pin(item) for item in refs],
+                                    conflicts if role != "intake" else []])
         stages.append(dict(role=role, revision=revision, status=status, can_edit=editable,
                            can_share=not reason, blocked=reason, token=token,
                            can_draft=not draft_blocked, draft_blocked=draft_blocked,
-                           suggestions=record["suggestions"], sources=record["sources"],
+                           suggestions=suggestions, sources=record["sources"],
                            references=refs, review_reason=review, protected_history=protected_history,
                            history=[{k: v for k, v in item.items() if k != "scope"} for item in history]))
         if status != "shared" and not missing:
             missing = template["output"]
         upstream.append(dict(role=role, revision=revision))
     return dict(product=product["id"], project=project, requirement=req["id"], version=number,
-                latest=latest, editable=editable, stages=stages,
+                latest=latest, editable=editable, stages=stages, governance=governance,
                 memory=dict(items=library.items, reviews=library.reviews))
 
 
@@ -263,6 +278,9 @@ def save(db, state, actor, payload):
     values = {k: _plain(value, 2000) for k, value in fields.items()}
     if not any(values.values()) or (payload["status"] == "shared" and not all(values.values())):
         raise PlatformError("草稿至少填写一项，共享前请补全全部栏目", 400)
+    conflicts = view["governance"]["conflicts"] if role != "intake" else []
+    if role == "product" and payload["status"] == "shared":
+        rule_conflicts.product_fields(values, conflicts)
     key = f"{view['requirement']}/{view['version']}"
     history = state.setdefault("team_outputs", {}).setdefault(key, {}).setdefault(role, [])
     upstream = [dict(role=s["role"], revision=s["revision"]) for s in view["stages"][:index]]
@@ -272,9 +290,27 @@ def save(db, state, actor, payload):
     history.append(dict(revision=len(history)+1, status=payload["status"], fields=values, author=_author(actor),
                         at=now(), scope=scope, upstream=upstream, sources=stage["sources"],
                         references=[team_memory.pin(r) for r in stage["references"]],
+                        rulings=[c["decision"]["revision"] for c in conflicts if c["decision"]],
                         reviewed=bool(review and payload["status"] == "shared"),
                         review_reason=review if payload["status"] == "draft" else ""))
     label = "已共享" if payload["status"] == "shared" else "草稿已保存"
     activity(state, template["output"] + label, f"{view['requirement']} v{view['version']} · 第 {len(history)} 版",
              view["requirement"], actor=actor)
     return _preview(db, state, actor, payload)
+
+
+def govern(db, state, actor, action, payload):
+    req, version, product = _context(state, actor, payload)
+    library = _library(db, state, actor, product)
+    team_rules.act(db, state, actor, action, payload, req, version, product, library)
+    return _preview(db, state, actor, payload)
+
+
+def design_rules(db, state, actor, req, number):
+    """Called at design save, approval and delivery start, inside the same transaction."""
+    product = _assigned(state, req["project"])
+    if not product or type(number) is not int or number < 1 or number > len(req.get("revisions", [])):
+        return []
+    rules = _library(db, state, actor, product).conflicts.get((req["id"], number), [])
+    rule_conflicts.required(rules)
+    return rules

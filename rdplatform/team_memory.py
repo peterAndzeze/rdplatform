@@ -4,7 +4,7 @@ from hashlib import sha256
 import json
 import re
 
-from . import access, manual_completion, requirement_intake, requirement_review, team_evidence
+from . import access, manual_completion, requirement_intake, requirement_review, rule_conflicts, team_evidence
 from .domain import now
 
 
@@ -144,14 +144,19 @@ def _match(req, version, other, other_version):
 
 
 class Library:
-    """Resolve citations in creation order. No recursive traversal or cross-project prompt joins."""
+    """Resolve local citations in creation order plus explicitly released target projections."""
 
-    def __init__(self, state, actor, product, review_issue):
+    def __init__(self, state, actor, product, review_issue, publications=()):
         self.items, self.reviews, self.status, self.valid = [], [], {}, {}
         self.requests = {}
         self.positions = {}
         self.active = {}
         self.proof = {}
+        self.publications = publications
+        self.conflicts = {}
+        for item in publications:
+            self.items.append(item)
+            self.active[item["id"]] = item
         # The workspace JSON preserves insertion order, even when two requests have the same timestamp.
         for req in _requests(state):
             project = req["project"]
@@ -168,10 +173,19 @@ class Library:
                 archive = state.get("team_archive", {}).get(key, {})
                 ledger = state.get("team_outputs", {}).get(key, {})
                 facts = _facts(state, req, version)
-                if not ledger and not archive and not facts:
+                rulings = state.get("team_rulings", {}).get(key, [])
+                conflicts = []
+                if rulings or (self.active and any(rule_conflicts._lines(version["source"]))):
+                    previous = self.references(req, version)["product"]
+                    conflicts = rule_conflicts.detect(req, version, previous, rulings)
+                self.conflicts[rid, number] = conflicts
+                if not ledger and not archive and not facts and not rulings:
                     continue
                 current = number == len(req["revisions"])
                 self.valid[rid, number] = []
+                for row in rulings:
+                    self._add(req, number, "ruling", "product", row["revision"], "业务裁决", row,
+                              {"业务规则": row["rule"]}, current, any(c["decision"] is row for c in conflicts))
                 if archive or facts:
                     # Pre-upgrade workspaces may have verified results but no archive yet.
                     for kind in SOURCES:
@@ -183,6 +197,9 @@ class Library:
                             continue
                         for rev, entry in enumerate(entries, 1):
                             valid = rev == len(entries) and facts.get(kind) == entry["fields"]
+                            if kind == "decision" and conflicts:
+                                valid = valid and all(c["decision"] for c in conflicts) and all(
+                                    rule_conflicts.effective(v, conflicts) == v for v in entry["fields"].values())
                             self._add(req, number, category, role, rev, label, entry, entry["fields"], current, valid)
                 if not ledger:
                     continue
@@ -199,6 +216,10 @@ class Library:
                     if last:
                         status = last["status"]
                         review = self._changed(req, number, last)
+                        if role == "product" and conflicts:
+                            expected = [c["decision"]["revision"] if c["decision"] else None for c in conflicts]
+                            if None in expected or last.get("rulings", []) != expected:
+                                review = review or "业务规则裁决已变化，请复核产品规格"
                         if last["scope"] != scope(state, product, req, version, template, proof[role]):
                             reason = "本岗依据或交付回执已变更"
                         elif last["upstream"] != upstream or missing:
@@ -237,7 +258,15 @@ class Library:
     def _changed(self, req, number, last):
         for ref in last.get("references", []):
             source = self.active.get(ref["id"])
+            if ref["kind"] == "promotion":
+                if not source or source["digest"] != ref["digest"]:
+                    return "跨项目规则已停用或适用依据变化，请核对后重新共享"
+                continue
             same = ref["requirement"] == req["id"]
+            if same and ref["kind"] == "ruling" and ref["version"] == number:
+                if not source or source["digest"] != ref["digest"]:
+                    return "本版业务裁决已变更或失效，请核对后重新共享"
+                continue
             if (not source or source["digest"] != ref["digest"] or
                     not (source["version"] == number - 1 if same else source["current"])):
                 return f"引用的{ref['label']}（{ref['requirement']} v{ref['version']}）已变更或失效，请核对后重新共享"
@@ -262,4 +291,17 @@ class Library:
             for item in self.valid[other, n]:
                 for role in positions[positions.index(item["role"]):]:
                     result[role].append(dict(item, reason=reason))
+        topic = (req["title"] + "\n" + version["source"]).casefold()
+        for item in self.publications:
+            if item["project"] == req["project"] and item["fields"]["匹配关键词"].casefold() in topic:
+                for role in ("product", "engineering", "qa"):
+                    result[role].append(dict(item, reason="目标项目已授权，命中适用关键词"))
+        conflicts = self.conflicts.get((rid, number), [])
+        if conflicts:
+            for role in ("product", "engineering", "qa"):
+                # A losing proposal remains auditable in the original record, not in active context.
+                result[role] = [item for item in result[role] if all(
+                    rule_conflicts.effective(v, conflicts) == v for v in item["fields"].values())]
+                result[role].extend(dict(item, reason="本版业务规则裁决")
+                                    for item in self.valid.get((rid, number), []) if item["kind"] == "ruling")
         return result

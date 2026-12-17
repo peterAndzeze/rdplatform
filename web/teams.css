@@ -174,3 +174,57 @@ a.tm-role:hover {border-color:#adc1ed}
   .tm-count {margin-left:0}
   .dialog.impact-panel:has(.tm-library) {width:calc(100% - 14px)}
 }
+
+/* Rule comparison, independent review and the target-safe projection. */
+.tm-rules,.tm-rule-form {font-size:14px;line-height:1.55}
+.tm-rules h3 {font-size:15px;color:#183254}
+.tm-rules h3:not(:first-child),.tm-rules article+article,.tm-rules details {border-top:1px solid var(--edge);padding-top:12px;margin-top:12px}
+.tm-rules article {margin-top:9px}
+.tm-rules article>header {display:flex;align-items:center;flex-wrap:wrap;gap:7px}
+.tm-rules .actions {justify-content:flex-end;margin-top:9px}
+.tm-rules details>div {padding-top:11px}
+.tm-rules .micro {margin-top:7px}
+.tm-compare {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:8px 0}
+.tm-rule-side,.form label.tm-rule-side {display:block;border:1px solid #e0e6f1;border-radius:10px;background:#f7f9fc;
+  padding:11px 13px;min-width:0;overflow-wrap:anywhere;font-weight:450}
+.tm-rule-side strong {display:flex;gap:6px;align-items:center;flex-wrap:wrap;color:#4c6283;font-size:13px}
+.tm-rule-side>span {display:block;margin-top:4px;white-space:pre-wrap}
+.tm-rule-side:last-child,.form label.tm-rule-side:last-child {background:#f3f7ff;border-color:#d8e4ff}
+.tm-rule-side:last-child strong {color:#2b509e}
+.tm-rule-side small,.tm-ruling small {display:block;color:#526586;margin-top:6px}
+.tm-rule-side.is-selected,.form label.tm-rule-side.is-selected {background:#effaf6;border-color:#bcded3}
+.tm-rule-side.is-selected strong {color:#126249}
+.tm-ruling {color:#284762;white-space:pre-wrap}
+.tm-rule-text {margin:9px 0;background:#f3f7ff;color:#163d70;border-left:3px solid #6591dd;padding:8px 12px;white-space:pre-wrap}
+.tm-rule-facts {display:grid;grid-template-columns:5em minmax(0,1fr);gap:4px 9px;margin:9px 0;font-size:13px}
+.tm-rule-facts dt {color:var(--muted)}
+.tm-rule-facts dd {margin:0;white-space:pre-wrap}
+.dialog.impact-panel:has(.tm-rule-form) {width:min(720px,calc(100% - 20px));max-height:calc(100dvh - 20px);overflow:hidden}
+.dialog .inner:has(.tm-rule-form) {display:grid;grid-template-rows:auto minmax(0,1fr);gap:0;padding:0;max-height:calc(100dvh - 24px)}
+.dialog .inner:has(.tm-rule-form)>.card-head {padding:12px 18px;margin:0;border-bottom:1px solid var(--edge)}
+.tm-rule-form {grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto;gap:0}
+.tm-rule-form fieldset {margin:12px 0 0;padding:0;min-width:0;border:none}
+.tm-rule-form legend {color:#405471;font-size:13px}
+.form label.tm-rule-side {margin:0;cursor:pointer}
+.tm-rule-form input[type=radio] {width:16px;height:16px;min-height:0;accent-color:var(--blue)}
+.tm-rule-form label.tm-rule-side:has(:checked) {border-color:var(--blue);box-shadow:inset 0 0 0 1px var(--blue);background:#edf4ff}
+.tm-rule-form label :is(input,textarea,select) {font-weight:400;min-width:0;max-width:100%}
+.tm-rule-form label {grid-template-columns:minmax(0,1fr)}
+.tm-rule-form .micro {margin-top:10px}
+.tm-rule-form footer {border-top:1px solid var(--edge);padding:12px 20px;text-align:right}
+.tm-rule-form [role=alert] {color:#8b372f;text-align:left;margin-bottom:8px;overflow-wrap:anywhere}
+.tm-rule-insert {padding:11px 12px;border:1px solid #dbe6f8;background:#f5f9ff;border-radius:10px;margin-top:12px}
+.tm-rule-insert h3 {color:#234478;font-size:14px}
+.tm-rule-insert>div {display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px}
+.tm-rule-insert>div span {flex:1 1 14em}
+.tm-rule-insert .btn {color:#184990}
+.tm-rule-insert .micro {margin-top:4px}
+.tm-memory-item[data-kind=promotion] {border-color:#badfd2;background:#f5fcfa}
+.tm-memory-item[data-kind=promotion] .tm-memory-label {color:#126249}
+@media(max-width:580px){
+  .tm-compare {grid-template-columns:minmax(0,1fr);gap:7px}
+  .tm-rule-side,.form label.tm-rule-side {padding:8px 9px}
+  .tm-rule-form footer,.tm-rule-form .tm-scroll,.dialog .inner:has(.tm-rule-form)>.card-head {padding:10px 12px}
+  .tm-rules .actions .btn {flex:1;padding:6px;min-height:38px;white-space:normal}
+  .tm-rule-form footer .btn {width:100%;min-height:40px}
+}

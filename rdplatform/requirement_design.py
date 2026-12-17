@@ -4,7 +4,7 @@ import json
 from copy import deepcopy
 from hashlib import sha256
 
-from . import access, document_decisions, maintenance, requirement_impact, requirement_review, service_catalog
+from . import access, document_decisions, maintenance, rule_conflicts, requirement_impact, requirement_review, service_catalog
 from .coordination import repository_order
 from .domain import PlatformError, activity, entity, now, text
 from .git_workspace import GIT_OBJECT_ID
@@ -86,7 +86,7 @@ def _digest(value):
     return sha256(json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _draft(req, version, project, sheet, *, dependencies, compatibility, release, based_on, link=None):
+def _draft(req, version, project, sheet, *, dependencies, compatibility, release, based_on, link=None, rules=()):
     items = requirement_review.public(req, version, project, sheet)["items"]
     if any(row["decision"] == "clarify" or (row["kind"] == "clarification" and row["decision"] == "pending")
            for row in items):
@@ -115,6 +115,13 @@ def _draft(req, version, project, sheet, *, dependencies, compatibility, release
     details = {"requirement": req["id"], "version": version["number"],
                "source_sha256": sha256(version["source"].encode()).hexdigest(),
                "based_on": based_on, "tasks": tasks, "clauses": clauses, "compatibility": compatibility, "release": release}
+    if rules:
+        for c in rules:
+            if not any(c["new"] in row["text"] for row in clauses):
+                raise PlatformError("请先采纳并分配已裁决的业务条款")
+        for row in clauses:
+            row["text"] = rule_conflicts.effective(row["text"], rules)
+        details["rulings"] = rule_conflicts.required(rules)
     if sheet.get("service_context"):
         details["catalog_sha256"] = sheet["service_context"]["sha256"]
     return {**details, "sha256": _digest(details), "status": "draft"}
@@ -124,7 +131,7 @@ def dependency_text(plan):
     return "\n".join(f"{task['repo']}:{upstream}" for task in plan["tasks"] for upstream in task["requires"])
 
 
-def change(db, state, actor, action, payload):
+def change(db, state, actor, action, payload, *, rules=()):
     include_impact, payload = _impact_option(payload)
     req, version, project = _context(state, actor, payload)
     if req["revisions"][-1]["number"] != version["number"]:
@@ -154,7 +161,7 @@ def change(db, state, actor, action, payload):
             raise PlatformError("请提供依赖、兼容性与发布说明", 400)
         sheet["plan"] = _draft(req, version, project, sheet, dependencies=payload["dependencies"],
                                compatibility=text(payload, "compatibility", 1000), release=text(payload, "release", 1000),
-                               based_on=expected + 1, link=link)
+                               based_on=expected + 1, link=link, rules=rules)
         sheet["revision"] += 1
         label = "需求设计待审批"
     else:
@@ -168,7 +175,7 @@ def change(db, state, actor, action, payload):
                for row in requirement_review.public(req, version, project, sheet)["items"]):
             raise PlatformError("请逐条完成需求核对，再批准设计", 409)
         fresh = _draft(req, version, project, sheet, dependencies=dependency_text(plan), compatibility=plan["compatibility"],
-                       release=plan["release"], based_on=expected, link=link)
+                       release=plan["release"], based_on=expected, link=link, rules=rules)
         if fresh["sha256"] != plan["sha256"]:
             raise PlatformError("仓库、条款或设计依据已变化，请重新保存设计", 409)
         sheet["plan"] = {**fresh, "status": "approved", "approved_by": {"id": actor.identity, "name": actor.name},

@@ -4,7 +4,7 @@ from contextlib import contextmanager
 import json
 import re
 
-from . import development, maintenance, managed_qwen, model_transport, models, product_teams, team_evidence
+from . import development, maintenance, managed_qwen, model_transport, models, product_teams, rule_conflicts, team_evidence
 from .domain import PlatformError, seed
 
 # No generated shipment or test results. Only a matching receipt may fill these fields.
@@ -29,15 +29,20 @@ def _with_history(brief, stage):
         if (ref["kind"] == "receipt" or
                 (ref["role"] in product_teams.ENVIRONMENT_ROLES and not stage["protected_history"])):
             continue
+        if ref["kind"] == "promotion":
+            # An approved rule and its applicability are one indivisible quotation.
+            candidates.append(("业务规则", None, ref))
+            continue
         for key, value in ref["fields"].items():
             if key not in {"提交与联调", "验证回执"}:
                 candidates.append((key, value, ref))
     priority = {"产品决策": 0, "业务规则": 1}
     for key, value, ref in sorted(candidates, key=lambda row: priority.get(row[0], 2)):
-        if len(value.encode()) > 24000:
+        if value is not None and len(value.encode()) > 24000:
             continue
         row = {k: ref[k] for k in ("requirement", "version", "role", "revision", "label")}
-        row["fields"] = history.get(ref["id"], {}).get("fields", {}) | {key: value}
+        row["fields"] = (ref["fields"] if value is None else
+                         history.get(ref["id"], {}).get("fields", {}) | {key: value})
         trial = history | {ref["id"]: row}
         candidate = json.dumps(brief | {"history": list(trial.values())}, ensure_ascii=False)
         if len(candidate.encode()) <= 24000:
@@ -73,6 +78,11 @@ def _material(platform, db, actor, payload):
                  repositories=repos if stage["role"] == "engineering" else [],
                  evidence={k: v for k, v in evidence.items() if v},
                  source=req["revisions"][board["version"]-1]["source"])
+    conflicts = board["governance"]["conflicts"]
+    if conflicts:
+        brief["source"] = rule_conflicts.effective(brief["source"], conflicts)
+        for upstream in brief["upstream"].values():
+            upstream["fields"] = {k: rule_conflicts.effective(v, conflicts) for k, v in upstream["fields"].items()}
     data = _with_history(brief, stage)
     if team_evidence._SENSITIVE.search(data):
         raise PlatformError("材料可能含有凭证，请先清理敏感内容再起草", 400)

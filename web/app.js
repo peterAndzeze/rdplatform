@@ -2937,7 +2937,7 @@ app.addEventListener("click", async (event) => {
   }
   if (name === "ui:close") {
     const panel=document.getElementById("dialog");
-    if (panel.querySelector("[data-form=document-check],[data-form=team-output]") && !panel.dispatchEvent(new Event("cancel",{cancelable:true}))) return;
+    if (panel.querySelector("[data-form=document-check],[data-form=team-output],[data-form=team-rule]") && !panel.dispatchEvent(new Event("cancel",{cancelable:true}))) return;
     panel.close();
   }
   if (name === "ui:version") { selectedVersion = payload.version; render(); }
@@ -3261,7 +3261,7 @@ function effectiveScope(workspace) {
 async function refreshWorkflows() {
   const retesting = !!document.querySelector("dialog[open] [data-cross-retest]");
   if (!data || (busy && !retesting) || refreshingWorkflow || document.hidden) return;
-  const restricted = retesting || currentPage() === "documents" || data.actor.role !== "owner" || !!data.maintenance?.directory
+  const restricted = retesting || currentPage() === "teams" || currentPage() === "documents" || data.actor.role !== "owner" || !!data.maintenance?.directory
     || !!document.querySelector("dialog[open] [data-service-map],dialog[open] [data-form=document-check],dialog[open] .tm-library");
   if (!restricted && document.querySelector("dialog[open]")) return;
   const original = data;
@@ -3310,7 +3310,7 @@ async function refreshWorkflows() {
 window.addEventListener("hashchange", event => {
   if (!data) return;
   const from = new URL(event.oldURL).hash.slice(1).split("/");
-  const teamPanel=document.querySelector("dialog[open]:has([data-form=team-output])");
+  const teamPanel=document.querySelector("dialog[open]:has([data-form=team-output],[data-form=team-rule])");
   if (teamPanel && !teamPanel.dispatchEvent(new Event("cancel",{cancelable:true}))) {
     history.replaceState(null,"",event.oldURL);
     return;
