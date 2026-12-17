@@ -222,6 +222,34 @@ async function captureOrderBoard(page) {
   assert.equal(pending.requirements["REQ-042"].active,1);
   assert.equal(pending.requirements["REQ-042"].revisions[1].source,source);
   assert.equal(pending.document_links["REQ-042/2"].digest,item.review.digest);
+  const originLink=pending.document_links["REQ-042/2"];
+  assert.deepEqual(originLink.rules.map(r=>r.text),report.rules.map(r=>r.text));
+  assert.deepEqual(originLink.questions.map(r=>r.text),report.questions.map(r=>r.text));
+  for (const row of [...originLink.rules,...originLink.questions]) {
+    if (!row.attachment) assert.ok(row.start_line>=1 && row.end_line>=row.start_line && row.end_line<=lines.length);
+  }
+  const analysis=A.locator('.doc-origin details[data-release-evidence^="analysis-"]');
+  assert.equal(await analysis.evaluate(el=>el.open),false);
+  await analysis.locator(":scope > summary").click();
+  assert.equal(await analysis.locator("li").count(),report.rules.length+report.questions.length);
+  assert.ok((await analysis.innerText()).includes("首次受理时间"));
+  for (const row of originLink.questions) {
+    assert.ok(row.excerpt && (await analysis.innerText()).includes(row.excerpt));
+  }
+  const attachments=originLink.rules.filter(r=>r.attachment).length;
+  assert.equal(await analysis.locator("li:visible").count(),report.rules.length+report.questions.length-attachments);
+  if (withDiagram) {
+    assert.ok(attachments>0);
+    const details=analysis.locator('[data-release-evidence^="attachments-"]');
+    assert.equal(await details.evaluate(el=>el.open),false);
+    await details.locator("summary").click();
+    assert.equal(await details.locator("li:visible").count(),attachments);
+    await details.locator("summary").click();
+  }
+  proof.analysis={rules:report.rules.length,questions:report.questions.length,attachments,matched:true};
+  await analysis.scrollIntoViewIfNeeded();
+  await shot(A,"source-analysis");
+  await analysis.locator(":scope > summary").click();
   proof.digest=item.review.digest;
   await shot(A,"requirement");
   phase="确认和任务";

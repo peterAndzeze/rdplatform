@@ -408,7 +408,7 @@ function requirements() {
           link(doc.title + " · v" + doc.version, "documents/" + encodeURIComponent(doc.id), "small")).join("") + "</div>" : ""}`,
         badge(rev.status), (req.active ? `当前已确认版本 v${req.active}` : "等待产品确认") +
           (rev.work_type ? ` · ${workTypes[rev.work_type]}` : ""))}
-      ${documentOrigin(data, req.id, rev.number, run, {esc,time})}
+      ${documentOrigin(data, req.id, rev.number, run, {esc,time,showAnalysis:true})}
       ${completionCard(run, caseUI())}
       ${githubIssueEvidence(data, req.id, caseUI(), rev.number)}
       <div class="requirement-summary"><div>${isCase ? caseRequirement(data, req, rev, run, route, casePreview, caseControls) : generic}</div>${list}</div>

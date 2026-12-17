@@ -1,5 +1,26 @@
+function analysisEvidence({rules = [], questions = []}, key, esc) {
+  if (!rules.length && !questions.length) return "";
+  const attachments = rules.filter(row => row.attachment);
+  const body = rules.filter(row => !row.attachment);
+  function finding(row, label) {
+    const line = row.line ? ` · 第 ${esc(row.line)} 行` : "";
+    const end = row.end_line !== row.start_line ? "–" + esc(row.end_line) : "";
+    const source = row.attachment ? "文档附件" : `需求原文第 ${esc(row.start_line)}${end} 行`;
+    return `<li><div><strong>${label}</strong><span>${source}</span></div>
+      <p>${esc(row.text)}</p>${row.excerpt ? `<p>原文「${esc(row.excerpt)}」</p>` : ""}
+      <footer>文档第 ${esc(row.block)} 块${line}</footer></li>`;
+  }
+  return `<details data-release-evidence="analysis-${esc(key)}"><summary>核对 AI 建议 · ${body.length} 条规则 · ${questions.length} 个问题${attachments.length ? " · "+attachments.length+" 条附件依据" : ""}</summary>
+    <p>以下是转入时的分析建议，平台不会自动采纳为需求或验收条件。</p>
+    ${questions.length || body.length ? `<ul>${questions.map(row => finding(row, "建议澄清")).join("")}${body.map(row => finding(row, "规则摘录")).join("")}</ul>` : ""}
+    ${attachments.length ? `<details data-release-evidence="attachments-${esc(key)}"><summary>查看附件依据 · ${attachments.length} 条</summary>
+      <ul>${attachments.map(row => finding(row, "附件摘录")).join("")}</ul>
+    </details>` : ""}
+  </details>`;
+}
+
 // Keep suggestions visually distinct from tasks actually created for a delivery.
-export function documentOrigin(data, requirement, version, run, {esc, time}, repo = null, scenario = null) {
+export function documentOrigin(data, requirement, version, run, {esc, time, showAnalysis = !run}, repo = null, scenario = null) {
   const key = requirement + "/" + version;
   const origin = data.document_links?.[key];
   if (!origin) return "";
@@ -38,6 +59,7 @@ export function documentOrigin(data, requirement, version, run, {esc, time}, rep
     ${filed ? `<p class="origin-filing" data-origin-catalog>转入时归类 · ${filed}
       ${catalog.related_names?.length ? ` · 关联 ${catalog.related_names.map(esc).join("、")}` : ""}
       <small>归类记录 #${esc(catalog.revision)}</small></p>` : ""}
+    ${showAnalysis ? analysisEvidence(origin, key, esc) : ""}
     ${items ? `<details data-release-evidence="document-${esc(key)}"${compact && !repo ? "" : " open"}>
       <summary>本机 Qwen 建议 · ${proposals.length} 个仓库 · ${origin.scenarios.length} 个文档场景</summary>
       ${!compact ? `<p>${advice}</p>` : ""}<ul>${items}</ul></details>` : ""}

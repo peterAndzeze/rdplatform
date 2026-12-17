@@ -91,7 +91,8 @@ export function catalogBrowser(view,state,ui) {
   const systems=view.systems.filter(s=>!state.domain || s.domain===state.domain);
   return `<div class="cat-head">
     <h2 id="doc-catalog-title">${icon("mind")}业务域目录</h2>
-    <div>${view.can_edit && ui.draft ? '<button type="button" class="btn small primary" data-catalog-draft>新建需求文档</button>' : ""}${manage(view,"domain")}${manage(view,"system")}</div>
+    <div>${view.can_edit && ui.draft ? '<button type="button" class="btn small primary" data-catalog-draft>新建需求文档</button>' : ""}${manage(view,"domain")}${manage(view,"system")}
+      ${view.can_manage && view.systems.length ? '<button type="button" class="btn small" data-catalog-manage>管理系统</button>' : ""}</div>
     <button type="button" class="btn small" data-catalog-close>关闭</button>
   </div>
   <div class="cat-directory">
@@ -119,14 +120,57 @@ export function catalogBrowser(view,state,ui) {
   </div>`;
 }
 
-function form(title,kind,body,submit,disabled=false) {
+function form(title,kind,body,submit,disabled=false,back="取消",warning="") {
   return `<form data-catalog-form="${kind}">
     <div class="cat-head"><h2 id="doc-catalog-title">${title}</h2>
       <button type="button" class="btn small" data-catalog-close>关闭</button></div>
     <div class="cat-fields">${body}</div>
-    <footer><button type="button" class="btn small" data-catalog-back>取消</button>
+    <footer>${warning ? `<strong class="cat-warning">${warning}</strong>` : ""}<button type="button" class="btn small" data-catalog-back>${back}</button>
       <button type="submit" class="btn small primary" ${disabled?"disabled":""}>${submit}</button></footer>
   </form>`;
+}
+
+export function changeForm(view,edit,esc) {
+  const from=lookup(view.systems,edit.system);
+  const merge=edit.kind==="merge";
+  const targets=view.systems.filter(s=>s.id!==from.id && s.project===from.project && s.domain===from.domain);
+  const systems=view.systems.map(s=>({...s,name:s.name+" · "+lookup(view.domains,s.domain).name}));
+  return form("管理系统","change",`
+    <label>选择系统<select name="system">${options(systems,from.id,esc)}</select></label>
+    <div class="cat-context">${esc(lookup(view.projects,from.project).name)} · ${esc(from.repos.join("、"))}</div>
+    <label>操作<select name="kind">
+      <option value="rename"${selected(edit.kind,"rename")}>修改名称</option>
+      <option value="merge"${selected(edit.kind,"merge")}>合并到已有系统</option>
+    </select></label>
+    ${merge ? `<label>合并到<select name="target" required>${options(targets,edit.target,esc)
+      || '<option value="">没有可合并的系统</option>'}</select></label>
+      <p class="cat-hint">仅可合并同一业务域、同一项目的系统。原系统的文档归属和仓库会并入所选系统。</p>`
+      : `<label>新名称<input name="name" value="${esc(edit.name || "")}" required placeholder="输入 1 至 48 个字" autocomplete="off"></label>
+      <p class="cat-hint">新名称用于当前目录和搜索。旧版归类和需求转入记录保留原名。</p>`}`,
+    "预览影响",merge && !targets.length);
+}
+
+export function changeImpact(view,impact,esc) {
+  const {documents,repos,system,name}=impact;
+  const from=lookup(view.systems,system);
+  const verb=impact.kind==="merge" ? "合并" : "改名";
+  const description=([main,...others])=>esc(main)+(others.length ? " · 关联 "+esc(others.join("、")) : "");
+  const trash=documents.filter(d=>d.trashed).length;
+  const links=documents.reduce((n,d)=>n+d.links,0);
+  return form(verb+"预览","confirm",`
+    <section class="cat-change-title">
+      <small>${esc(lookup(view.domains,from.domain).name)} / ${esc(lookup(view.projects,from.project).name)}</small>
+      <div>${esc(from.name)} <span aria-hidden="true">→</span> <strong>${esc(name)}</strong></div>
+      <small>${repos.length} 个仓库 · ${esc(repos.join("、"))}</small>
+    </section>
+    <div class="cat-impact-count"><strong>${documents.length} 篇文档${trash ? "（含回收站 "+trash+" 篇）" : ""}</strong>
+      <span>已关联 ${links} 个需求版本</span></div>
+    ${documents.length ? `<ol class="cat-impact" tabindex="0" aria-label="归类变化明细">${documents.map(d=>`<li>
+        <div><b>${esc(d.title)}</b>${d.trashed ? '<span class="cat-tag unfiled">回收站</span>' : ""}
+          <small>正文 v${esc(d.version)} · 归类 #${esc(d.revision)}</small></div>
+        <p>原归属 · ${description(d.before)}</p><p>新归属 · ${description(d.after)}</p></li>`).join("")}</ol>` : ""}
+    <p class="cat-hint">${documents.length ? "每篇文档将新增一条归类记录。" : ""}正文、评审和历史需求快照保持不变。</p>`,
+    "确认"+verb,false,"返回修改",impact.kind==="merge" ? "原系统将退出目录，合并后无法直接拆回。" : "");
 }
 
 function creation(view,kind,domain,project,esc) {
@@ -214,6 +258,7 @@ export function openCatalog(dialog,view,ui) {
   const startMode=initial ? "classify" : ui.draftMode ? "draft" : "browse";
   if (startMode==="draft" && (!view.can_edit || !ui.draft || (ui.draftFixed && !lookup(view.projects,ui.draftProject))))
     return notify("当前项目没有文档编辑权限。",true);
+  let edit,impact;
   let mode=startMode;
   let parent=startMode;
   let busy=false;
@@ -230,10 +275,12 @@ export function openCatalog(dialog,view,ui) {
     const html=mode==="browse" ? catalogBrowser(view,state,ui)
       : mode==="draft" ? draftForm(view,fields,ui)
       : mode==="classify" ? classification(view,lookup(view.documents,target.id),fields,esc)
+      : mode==="change" ? changeForm(view,edit,esc)
+      : mode==="confirm" ? changeImpact(view,impact,esc)
       : creation(view,mode,chosen,project,esc);
     dialog.innerHTML=html;
     dialog.scrollTop=0;
-    if (dialog.open) (find("input[name=name],#doc-catalog-search,select") || find("[data-catalog-close]"))
+    if (dialog.open) (find(mode==="confirm" ? "[data-catalog-back]" : "input[name=name],#doc-catalog-search,select") || find("[data-catalog-close]"))
       ?.focus({preventScroll:true});
   }
   function fault(message) {
@@ -276,7 +323,8 @@ export function openCatalog(dialog,view,ui) {
     const d=button.dataset;
     if ("catalogClose" in d) leave();
     else if ("catalogBack" in d) {
-      if (mode==="domain" || mode==="system") paint(parent);
+      if (mode==="confirm") paint("change");
+      else if (mode==="domain" || mode==="system") paint(parent);
       else if (mode===startMode) leave();
       else paint(startMode);
     } else if ("catalogDraft" in d && view.can_edit && ui.draft) {
@@ -305,6 +353,10 @@ export function openCatalog(dialog,view,ui) {
       state.systems=state.systems.includes(id) ? state.systems.filter(key=>key!==id) : [...state.systems,id];
       button.setAttribute("aria-pressed",state.systems.includes(id));
       updateList();
+    } else if ("catalogManage" in d && view.can_manage && view.systems.length) {
+      const system=state.systems[0] || view.systems.find(s=>s.domain===state.domain)?.id || view.systems[0].id;
+      edit={system,kind:"rename"};
+      paint("change");
     } else if (d.catalogNew && view.can_manage) {
       parent=mode;
       paint(d.catalogNew);
@@ -321,6 +373,10 @@ export function openCatalog(dialog,view,ui) {
     if (id==="doc-catalog-kind") {
       state.kind=value;
       updateList();
+    } else if (mode==="change" && (name==="system" || name==="kind")) {
+      edit=name==="system" ? {system:value,kind:edit.kind} : {...edit,kind:value};
+      paint();
+      find(`select[name="${name}"]`).focus({preventScroll:true});
     } else if (mode==="system" && name==="project") {
       const repos=lookup(view.projects,value)?.repos || [];
       find(".cat-picker").innerHTML=repos.map(repo=>`<label>
@@ -344,7 +400,27 @@ export function openCatalog(dialog,view,ui) {
     const data=new FormData(f);
     const name=data.get("name")?.trim();
     let payload,action;
-    if (mode==="draft" || mode==="classify") {
+    if (mode==="change" || mode==="confirm") {
+      if (!view.can_manage) return;
+      if (mode==="change") {
+        const system=data.get("system");
+        if (data.get("kind")==="rename") {
+          if (!name || Array.from(name).length>48) return fault("名称需填写 1 到 48 个字。");
+          const candidate=name.normalize("NFKC").trim();
+          const from=lookup(view.systems,system);
+          if (candidate===from.name) return fault("请填写不同的新名称。");
+          if (view.systems.some(s=>s.domain===from.domain && s.id!==system && s.name.toLowerCase()===candidate.toLowerCase()))
+            return fault("这个业务域已有同名系统。请换个名称，或选择合并。");
+          edit={system,kind:"rename",name};
+        } else edit={system,kind:"merge",target:data.get("target")};
+      }
+      payload=edit.kind==="rename" ? {system:edit.system,name:edit.name} : {system:edit.system,target:edit.target};
+      action="preview_document_system_change";
+      if (mode==="confirm") {
+        action="apply_document_system_change";
+        payload.preview=impact.preview;
+      }
+    } else if (mode==="draft" || mode==="classify") {
       const related=data.getAll("related");
       if (related.length>12) return fault("最多可关联 12 个系统。");
       const filing={domain:data.get("domain"),system:data.get("system"),type:data.get("type"),related};
@@ -376,11 +452,24 @@ export function openCatalog(dialog,view,ui) {
     f.setAttribute("aria-busy","true");
     const submit=f.querySelector("button[type=submit]");
     const label=submit.textContent;
-    submit.textContent="正在保存…";
+    submit.textContent=mode==="change" ? "正在核对…" : "正在保存…";
     try {
       const {result}=await api("/api/actions",{action,payload:{...payload,proof:view.proof}});
       if (!active()) return;
-      ui.changed?.();
+      if (mode==="change") {
+        impact=result;
+        return paint("confirm");
+      }
+      if (mode==="confirm") {
+        view=result;
+        const system=edit.target || edit.system;
+        resetFilters(lookup(view.systems,system).domain);
+        state.systems=[system];
+        paint("browse");
+        ui.changed?.(view);
+        notify(`已${edit.target ? "合并" : "改名"}，更新 ${impact.documents.length} 篇文档的归类`);
+        return;
+      }
       if (mode==="classify") {
         dialog.close();
         return ui.assigned(result);

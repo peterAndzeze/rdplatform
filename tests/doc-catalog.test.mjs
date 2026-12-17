@@ -139,3 +139,30 @@ test("a blank directory allows adding a domain or writing an ordinary draft firs
   assert.match(html,/data-catalog-plain/);
   assert.match(html,/disabled>开始编写/);
 });
+
+test("only managers see system changes, and only with a source system",()=>{
+  assert.match(catalogBrowser(view,filters,ui),/data-catalog-manage/);
+  for (const restricted of [{can_manage:false},{systems:[]}])
+    assert.doesNotMatch(catalogBrowser({...view,...restricted},filters,ui),/data-catalog-manage/);
+});
+
+test("system change limits merge targets and escapes impact and historical labels",async()=>{
+  const {changeForm,changeImpact}=await import("../web/doc-catalog.js");
+  const merge={kind:"merge",system:"s1"};
+  const empty=changeForm(view,merge,esc);
+  assert.match(empty,/没有可合并/);
+  assert.match(empty,/type="submit"[^>]*disabled/);
+  const other={...view.systems[0],id:"same",name:"<订单>"};
+  const updated={...view,systems:[...view.systems,other]};
+  const form=changeForm(updated,merge,esc);
+  const targets=form.match(/name="target"[^>]*>([\s\S]*?)<\/select>/)[1];
+  assert.match(targets,/&lt;订单&gt;/);
+  assert.doesNotMatch(targets,/s[123]/);
+  const preview=changeImpact(updated,{...merge,name:other.name,preview:"not-in-dom",repos:["<a>"],documents:[
+    {title:"<svg>",links:3,trashed:true,before:["<script>","x"],after:[other.name],version:4,revision:2}
+  ]},esc);
+  assert.doesNotMatch(preview,/<svg>|<script>|<订单>|<a>|not-in-dom/);
+  assert.match(preview,/回收站/);
+  assert.match(preview,/3 个需求版本/);
+  assert.match(preview,/正文 v4/);
+});

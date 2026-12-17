@@ -13,7 +13,9 @@ GET = "get_document_catalog"
 DOMAIN = "create_document_domain"
 SYSTEM = "create_document_system"
 CLASSIFY = "classify_document"
-ACTIONS = {GET, DOMAIN, SYSTEM, CLASSIFY}
+PREVIEW = "preview_document_system_change"
+APPLY = "apply_document_system_change"
+ACTIONS = {GET, DOMAIN, SYSTEM, CLASSIFY, PREVIEW, APPLY}
 TYPES = {"requirement": "需求说明", "design": "技术方案", "process": "业务流程", "test": "验收与测试",
          "decision": "决策记录", "guide": "操作手册", "other": "其他"}
 
@@ -39,9 +41,13 @@ def _public(state, actor, entry):
     if not main or not _visible(state, actor, main):
         return None
     related = [sid for sid in entry["related"] if sid in systems and _visible(state, actor, systems[sid])]
-    return {**entry, "domain_name": directory["domains"][main["domain"]]["name"],
-            "system_name": main["name"], "type_name": TYPES[entry["type"]], "related": related,
-            "related_names": [systems[sid]["name"] for sid in related],
+    # Authorize against today's grants, then project only the visible names as filed.
+    names = entry.get("names", directory.get("legacy_names", {}))
+    visible = {k: entry[k] for k in ("domain", "system", "type", "revision", "version", "project",
+                                     "updated_at", "updated_by", "change") if k in entry}
+    return {**visible, "domain_name": directory["domains"][main["domain"]]["name"],
+            "system_name": names.get(main["id"], main["name"]), "type_name": TYPES[entry["type"]], "related": related,
+            "related_names": [names.get(sid, systems[sid]["name"]) for sid in related],
             "restricted": len(related) != len(entry["related"])}
 
 
@@ -61,10 +67,37 @@ def filing(state, actor, document, *, revision=None):
     return None
 
 
+def inherited_filing(state, actor, link):
+    """Keep the requirement link frozen. Resolve redirects only for a new draft."""
+    if not link or not link.get("filing_revision"):
+        return None
+    frozen = filing(state, actor, link["document"], revision=link["filing_revision"])
+    if not frozen or frozen["restricted"]:
+        return None
+    systems = _catalog(state)["systems"]
+
+    def current(key):
+        seen = set()
+        while key in systems and key not in seen and _visible(state, actor, systems[key]):
+            if "merged_into" not in systems[key]:
+                return key
+            seen.add(key)
+            key = systems[key]["merged_into"]
+        return None
+
+    main = current(frozen["system"])
+    related = {current(sid) for sid in frozen["related"]}
+    if not main or None in related:
+        return None
+    others = sorted(related - {main})
+    return {**frozen, "system": main, "system_name": systems[main]["name"], "related": others,
+            "related_names": [systems[sid]["name"] for sid in others]}
+
+
 def _directory(db, state, actor):
     directory = _catalog(state)
     projects = sorted(pid for pid in state["projects"] if _can_read(state, actor, pid))
-    systems = [s for s in directory["systems"].values() if _visible(state, actor, s)]
+    systems = [s for s in directory["systems"].values() if "merged_into" not in s and _visible(state, actor, s)]
     used = {s["domain"] for s in systems}
     domains = [d for d in directory["domains"].values() if actor.role == "owner" or d["id"] in used]
     rows = [{"id": pid, "name": state["projects"][pid]["name"],
@@ -152,7 +185,7 @@ def _classify(db, state, directory, actor, payload):
         raise PlatformError("请选择有效类型，主系统不能重复关联", 400)
     for key in [main, *related]:
         system = directory["systems"].get(key)
-        if not system or system["domain"] != domain or not _visible(state, actor, system):
+        if not system or "merged_into" in system or system["domain"] != domain or not _visible(state, actor, system):
             raise PlatformError("系统不可用或不属于此业务域", 404)
         if key == main and system["project"] != head["project"]:
             raise PlatformError("主系统必须属于文档原项目", 409)
@@ -164,8 +197,15 @@ def _classify(db, state, directory, actor, payload):
             raise PlatformError("当前无权调整全部关联系统，请由有权成员归类", 403)
         if all(previous[k] == v for k, v in choice.items()):
             return
+    _append(directory, actor, head, choice)
+
+
+def _append(directory, actor, head, choice, *, change=None):
+    records = directory["filings"][head["id"]]
+    names = {sid: directory["systems"][sid]["name"] for sid in [choice["system"], *choice["related"]]}
     records.append({**choice, "revision": len(records) + 1, "version": head["version"], "project": head["project"],
-                    "updated_at": now(), "updated_by": actor.name})
+                    "updated_at": now(), "updated_by": actor.name, "names": names,
+                    **({"change": change} if change else {})})
 
 
 def _bind_parent(db, state, actor, identifier, payload):
@@ -207,10 +247,8 @@ def initial_filing(db, state, actor, identifier, payload):
         fields = inherited
     elif source := payload.get("source"):
         link = state.get("document_links", {}).get(f"{source['requirement']}/{source['version']}")
-        if not link or not link.get("filing_revision"):
-            return
-        fields = filing(state, actor, link["document"], revision=link["filing_revision"])
-        if not fields or fields["restricted"]:
+        fields = inherited_filing(state, actor, link)
+        if not fields:
             return
     else:
         return
@@ -223,9 +261,13 @@ def apply(store, actor, action, payload):
 
     fields = {GET: set(), DOMAIN: {"name", "proof"}, SYSTEM: {"domain", "name", "project", "repos", "proof"},
               CLASSIFY: {"document", "expected_version", "proof", "domain", "system", "type", "related"}}
+    if action in (PREVIEW, APPLY):
+        fields[action] = {"proof", "system", "target" if "target" in payload else "name"}
+        if action == APPLY:
+            fields[action].add("preview")
     if payload.keys() != fields[action]:
         raise PlatformError("请使用当前目录的操作参数", 400)
-    with store.transaction(write=action != GET) as db:
+    with store.transaction(write=action not in (GET, PREVIEW)) as db:
         state = store.load(db, actor.workspace) or seed(actor.workspace)
         if action == GET:
             return _view(db, state, maintenance.refresh_actor(db, actor))
@@ -233,7 +275,12 @@ def apply(store, actor, action, payload):
         if payload["proof"] != _directory(db, state, current)["proof"]:
             raise PlatformError("目录、归类或授权已变化，请刷新后重试", 409)
         directory = state.setdefault("document_catalog", _catalog(state))
-        if action == CLASSIFY:
+        if action in (PREVIEW, APPLY):
+            from . import document_migration
+            plan = document_migration.change(db, state, current, directory, payload, preview=action == PREVIEW)
+            if action == PREVIEW:
+                return plan
+        elif action == CLASSIFY:
             _classify(db, state, directory, current, payload)
         else:
             _register(state, directory, current, action, payload)

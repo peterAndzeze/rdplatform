@@ -211,11 +211,13 @@ export function refreshDocumentLibrary(data, updated, beforePoll, scopeChanged =
       updated.workspace !== data.workspace || updated.actor.id !== data.actor.id ||
       updated.actor.role !== data.actor.role || !Array.isArray(updated.documents) ||
       (data.document_proof === updated.document_proof && data.document_unread === updated.document_unread &&
-        JSON.stringify(beforePoll) === JSON.stringify(updated.documents))) return false;
+        JSON.stringify(beforePoll) === JSON.stringify(updated.documents) &&
+        JSON.stringify(data.document_links) === JSON.stringify(updated.document_links))) return false;
   data.document_proof = updated.document_proof;
   data.document_unread = updated.document_unread;
   active?.inbox(updated.document_unread);
   data.documents = updated.documents;
+  data.document_links = updated.document_links;
   active?.refreshLibrary();
   return true;
 }
@@ -446,6 +448,17 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
         },
         current:()=>current() && initialData===data,
         api:async(_, {action,payload})=>({result:await api(action,payload)}),
+        changed:view=>{
+          // Use just the new filing on matching heads. Never replace an editor
+          // buffer (including a draft) with the directory projection.
+          const fresh=new Map(view.documents.map(row=>[row.id,row]));
+          data.documents=data.documents.map(row=>{
+            const updated=fresh.get(row.id);
+            return updated?.version===row.version ? {...row,catalog:updated.catalog} : row;
+          });
+          library();
+          void refreshWorkspace();
+        },
         assigned:saved=>{
           if (!current() || saved.id!==doc?.id || state.dirty || state.noteDirty) return;
           update(saved,true);
@@ -524,7 +537,8 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     if (!allowed.includes(project)) throw new Error("当前项目没有文档编辑权限");
     const draft = draftDocument(project, mode, req, version);
     if (!discard()) return;
-    const inherited = draft.source && data.document_links?.[req.id+"/"+version]?.catalog;
+    const link = draft.source && data.document_links?.[req.id+"/"+version];
+    const inherited = link && ("inherited_catalog" in link ? link.inherited_catalog : link.catalog);
     if (inherited && !inherited.restricted) draft.catalog=inherited;
     dialog.close();
     setRoute(draft.source ? `${req.id}/${version}` : "new");
@@ -1264,7 +1278,20 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     });
   }
 
-  function historyDialog() {
+  async function historyDialog() {
+    // Filing-only changes arrive through the library stream without a new
+    // document version. Reload just the log on demand, preserving local edits.
+    if (!historical && (doc.catalog_history?.[0]?.revision ?? 0)!==(doc.catalog?.revision ?? 0)) {
+      const session=doc;
+      try {
+        const result=await api("get_document",{document:doc.id,version:doc.version});
+        if (!current() || doc!==session || doc.version!==result.version || dialog.open) return;
+        doc.catalog_history=result.catalog_history;
+      } catch (error) {
+        if (current() && session===doc && !expired(error)) notify("归类记录未能刷新，请重试。",true);
+        return;
+      }
+    }
     const options = doc.history.map(h =>
       option(h.version, `v${h.version} · ${h.title} · ${h.updated_by} · ${time(h.updated_at)}`, esc)).join("");
     const canDiff = doc.history.length > 1;
@@ -1275,6 +1302,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       <div class="doc-diff-result" aria-live="polite" hidden></div>
       ${doc.catalog_history?.length ? `<details class="doc-filing-log"><summary>归类记录 · ${doc.catalog_history.length} 次</summary>
         ${doc.catalog_history.map(item=>`<p>归类 #${esc(item.revision)} · 正文 v${esc(item.version)} · ${filingPath(item)}
+          ${item.change==="merge" ? " · 系统合并" : item.change==="rename" ? " · 系统改名" : ""}
           ${item.related_names.length ? " · 关联 " + item.related_names.map(esc).join("、") : ""}
           <small>${esc(item.updated_by)} · ${esc(time(item.updated_at))}</small></p>`).join("")}</details>` : ""}
       <pre class="docs-preview" tabindex="0"></pre>

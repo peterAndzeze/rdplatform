@@ -210,14 +210,17 @@ export function reviewPanel(doc, {esc,time}, historical = false) {
     const rows = key === "rules" ? rules : key === "drawings" ? [...drawings.values()] : analysis?.[key] || [];
     return rows.length ? `<section class="dc-findings"><h3>${label}<span>${rows.length}</span></h3>${rows.map(row => {
       const tags = row.id ? row.repo : row.scenarios?.join(" · ");
-      const anchor = `<span>${esc(row.id || row.repo || "")} <small>第 ${esc(row.block)} 块 ↗</small></span>`;
+      const line = row.line ? ` · 第 ${esc(row.line)} 行` : "";
+      const anchor = `<span>${esc(row.id || row.repo || "")} <small>第 ${esc(row.block)} 块${line} ↗</small></span>`;
+      const quote = row.excerpt ? `<em class="docs-muted">原文「${esc(row.excerpt)}」</em>` : "";
       const links = tags ? `<small class="dc-links">${esc(tags)}</small>` : "";
-      return action("locate",anchor + esc(row.text) + links,"dc-finding",true,esc(row.block - 1));
+      return action("locate",anchor + esc(row.text) + quote + links,"dc-finding",true,esc(row.block - 1));
     }).join("")}</section>` : "";
   }).join("");
   return `<div class="dc-stage">
       <div class="docs-row between"><strong>${status}</strong><span class="docs-muted">文档 v${esc(doc.version)}</span></div>
-      ${analysis ? `<span class="docs-muted">本机 Qwen · ${esc(analysis.model_name)}</span>` :
+      ${analysis ? `<span class="docs-muted">本机 Qwen · ${esc(analysis.model_name)}</span>
+        <p class="docs-muted">AI 建议仅供核对，转入需求时不会自动采纳。</p>` :
         `<p>使用本机 Qwen 梳理规则、验收场景和跨仓分工。分析结果由团队核对。</p>`}
       ${by ? `<span class="dc-success">✓ ${esc(by)} · ${esc(time(at))}</span>` : ""}
       ${!historical && unresolved ? action("comments",`尚有 ${unresolved} 条意见未解决 →`,"dc-link") : ""}

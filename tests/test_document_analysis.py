@@ -1,12 +1,14 @@
 """Local document analysis only suggests source-grounded assignments."""
 import json
+import tempfile
 import unittest
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from rdplatform import document_analysis, managed_qwen, models
-from rdplatform.domain import CASE_V2, REPOS, PlatformError
+from rdplatform import document_analysis, maintenance, managed_qwen, models
+from rdplatform.domain import Actor, CASE_V2, REPOS, PlatformError
+from rdplatform.platform import Platform
 
 
 class DocumentAnalysisTests(unittest.TestCase):
@@ -61,6 +63,62 @@ class DocumentAnalysisTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in result["scenarios"]], list(self.answer["tests"]))
         self.assertEqual([row["line"] for row in result["tasks"]], [3, 3, 4])
         self.assertEqual({row["line"] for row in result["scenarios"]}, {6})
+        self.assertEqual(result["questions"], [{"block": 1, "line": 4, "text": "如何确认有效期？",
+                                                "excerpt": CASE_V2.splitlines()[2]}])
+
+    def test_unambiguous_rules_allow_an_empty_question_list_in_both_directions(self):
+        self.answer["questions"] = []
+        result = self.analyze()
+        self.assertEqual(result["questions"], [])
+        schema = self.chat.call_args.args[1]["response_format"]["json_schema"]["schema"]
+        self.assertEqual(schema["properties"]["questions"].get("minItems", 0), 0)
+        self.assertIn("questions", schema["required"])
+
+    def test_transfer_keeps_advice_on_the_reviewed_lines_without_adopting_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            platform = Platform(directory, tracked_repos={})
+            platform.models = {"local-qwen": {**self.model, "label": "本机测试"}}
+            author = Actor("起草人", "store-demo", "owner", "author")
+            reviewer = Actor("评审人", "store-demo", "editor", "reviewer")
+            maintenance.register_bootstrap(platform.store, [author, reviewer])
+            grant = dict(project="P-01", kind="member", subject=reviewer.identity, environments={})
+            platform.apply(author, "set_access_grant", {**grant, "repos": list(REPOS)})
+            doc = platform.apply(author, "save_document", {
+                "project": "P-01", "title": "对账通知", "expected_version": 0,
+                "blocks": [{"type": "heading1", "text": "对账"},
+                           {"type": "paragraph", "text": "按账期出单。\n\n付款后发出通知。"},
+                           {"type": "code", "text": "timeout = 30"},
+                           {"type": "paragraph", "text": "重复通知只记一次。\n"}]})
+            self.answer = {"rules": [1, 3, 4], "questions": [{"source": 2, "text": "超时是否重发？"}],
+                           "tasks": dict(zip(REPOS, (1, 0, 0)))}
+            key = {"document": doc["id"], "version": 1}
+            analysis = platform.apply(author, "analyze_document", key)
+            proof = {**key, "digest": analysis["review"]["digest"], "comment_revision": doc["comment_revision"]}
+            platform.apply(reviewer, "approve_document", proof)
+            target = platform.apply(author, "transfer_document", proof)["review"]["target"]
+            req = target["requirement"]
+            world = platform.view(author)
+            link = world["document_links"][req + "/1"]
+            self.assertEqual(link["rules"], [
+                {"block": 2, "line": 1, "text": "按账期出单。", "start_line": 2, "end_line": 2},
+                {"block": 3, "text": "timeout = 30", "start_line": 6, "end_line": 6},
+                {"block": 4, "text": "重复通知只记一次。", "start_line": 8, "end_line": 8},
+            ])
+            self.assertEqual(link["questions"], [
+                {"block": 2, "line": 3, "text": "超时是否重发？", "excerpt": "付款后发出通知。",
+                 "start_line": 4, "end_line": 4},
+            ])
+            self.assertEqual(world["requirements"][req]["revisions"][0]["source"],
+                             "# 对账\n按账期出单。\n\n付款后发出通知。\n```\ntimeout = 30\n```\n重复通知只记一次。")
+            payload = {"requirement": req, "version": 1}
+            platform.apply(author, "confirm", {**payload, "document_digest": link["confirmation"]})
+            design = platform.apply(author, "preview_requirement_design", payload)
+            self.assertTrue(design["items"])
+            self.assertTrue(all(row["decision"] == "pending" for row in design["items"]))
+            self.assertNotIn("超时是否重发", str(design["items"]))
+            self.assertEqual(platform.view(reviewer)["document_links"][req + "/1"], link)
+            platform.apply(author, "set_access_grant", {**grant, "repos": [REPOS[0]]})
+            self.assertNotIn(req + "/1", platform.view(reviewer)["document_links"])
 
     def test_different_project_without_explicit_scenarios_never_fabricates_ids(self):
         self.document = {"title": "资料维护", "blocks": [{"type": "heading1", "text": "信息核对"},
@@ -121,6 +179,8 @@ class DocumentAnalysisTests(unittest.TestCase):
         for bad in ({"rules": [True]}, {"rules": [1, True]}, {"tasks": {**valid["tasks"], "another": 1}},
                     {"tasks": {REPOS[0]: 1}}, {"tasks": {**valid["tasks"], REPOS[0]: 99}},
                     {"questions": [{"source": 10, "text": "跨范围"}]},
+                    {"questions": [{"source": 1, "text": "未确认", "excerpt": "虚构原文"}]},
+                    {"questions": valid["questions"] * 4}, {"questions": None},
                     {"tests": {"AC-09": REPOS[0]}}, {"tests": {**valid["tests"], "AC-03": "unlisted"}},
                     {"rules": ["原文外新增规则"]}, {"approved": True}):
             with self.subTest(bad=bad), self.assertRaises(PlatformError):

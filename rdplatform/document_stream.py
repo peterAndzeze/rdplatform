@@ -17,7 +17,7 @@ HEARTBEAT = 9
 MAX_STREAMS = 64
 MAX_PER_ACTOR = 8
 LOGGER = logging.getLogger(__name__)
-WORKSPACE = (library.TREE | (document_catalog.ACTIONS - {document_catalog.GET}) | access.ACTIONS
+WORKSPACE = (library.TREE | (document_catalog.ACTIONS - {document_catalog.GET, document_catalog.PREVIEW}) | access.ACTIONS
              | maintenance.ACTIONS | {documents.SAVE, "confirm"})
 
 

@@ -165,6 +165,9 @@ def _source(doc, *, sample=False):
         # in the approved snapshot, never relabel an attachment as a fixture line.
         if sample and kind in {"drawing", "image", "table"}:
             continue
+        # Match the analyzer's content lines, excluding synthetic fences and trailing separators.
+        start = line + int(kind == "code")
+        spans[i] = (start, start + max(0, len(body.splitlines()) - 1))
         ordered = ordered + 1 if kind == "ordered" else 0
         if kind == "quote":
             body = "> " + body.replace("\n", "\n> ")
@@ -177,9 +180,7 @@ def _source(doc, *, sample=False):
             prefixes = {"heading1": "# ", "heading2": "## ", "heading3": "### ", "bullet": "- ",
                         "ordered": f"{ordered}. ", "todo": "- [x] " if block.get("checked") else "- [ ] "}
             body = prefixes.get(kind, "") + body
-        count = len((body+"\n").splitlines()) - 1
-        spans[i] = (line + int(kind == "code"), line + count)
-        line += count + 1
+        line += len((body+"\n").splitlines())
         blocks.append(body)
     raw = "\n".join(blocks)
     offset = len((raw[:len(raw)-len(raw.lstrip())]+"_").splitlines()) - 1
@@ -255,6 +256,7 @@ def _transfer(platform, db, state, actor, doc):
                      "source_sha256": sha256(source.encode()).hexdigest(), "title": doc["title"],
                      "approved_by": review["approved_by"], "approved_at": review["approved_at"],
                      "transferred_by": actor.name, "transferred_at": now(), "model": analysis["model_name"],
+                     "rules": located(analysis.get("rules", [])), "questions": located(analysis.get("questions", [])),
                      "tasks": located(analysis["tasks"]), "scenarios": located(analysis["scenarios"])}
     if doc.get("catalog"):
         links[target]["filing_revision"] = doc["catalog"]["revision"]
@@ -321,6 +323,7 @@ def attachments(db, state, actor):
         row = dict(link)
         if link.get("filing_revision"):
             row["catalog"] = document_catalog.filing(state, actor, link["document"], revision=link["filing_revision"])
+            row["inherited_catalog"] = document_catalog.inherited_filing(state, actor, link)
         if req["revisions"][link["number"] - 1]["status"] == "draft":
             try:
                 guard_confirmation(db, state, actor, {"requirement": req["id"], "version": link["number"],

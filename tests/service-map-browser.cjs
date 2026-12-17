@@ -96,6 +96,9 @@ finally:
     await shot("service-map-owner");
     await row.locator("[data-map-scenario]").click();
     await page.waitForURL(origin+"/#requirements/"+req+"/1");
+    // The hash changes before the project list is replaced. Wait for the
+    // matching requirement, then require exactly one dependency entry.
+    await page.locator('.selected-requirement a[aria-current="true"][href="#requirements/'+req+'"]').waitFor();
     await page.getByRole("button",{name:"跨项目依赖",exact:true}).click();
     await row.waitFor();
     assert.equal(await row.getAttribute("data-direction"),"consumer");
