@@ -196,9 +196,14 @@ async function api(path, body) {
     signal:["sync_document","save_document","upload_document_image"].includes(body.action) ? AbortSignal.timeout(25000) : undefined,
     method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
   });
-  const value = await response.json();
-  if (!response.ok) throw Object.assign(new Error(value.error ?? "请求失败"), {status: response.status});
-  return value;
+  // Proxies and expired sessions can return HTML or no body. Keep the
+  // HTTP status so a denial cannot fall through to the offline editor.
+  if (!response.ok) {
+    const value=await response.json().catch(()=>null);
+    const message=typeof value?.error==="string" ? value.error : "请求失败";
+    throw Object.assign(new Error(message),{status:response.status,unverified:!value?.error});
+  }
+  return response.json();
 }
 
 function heading(title, detail, actions = "") {
@@ -2057,6 +2062,7 @@ function render({followCapabilityLink = false} = {}) {
   if (page === "documents") {
     mountDocuments(document.getElementById("documents"), {
       data, esc, time, notify, refreshWorkspace:refreshWorkflows, expire: () => showLogin({expired:true}), openRequirement: openDocumentRequirement,
+      getWorkspace:()=>api("/api/workspace"),
       api: async (action, payload) => (await api("/api/actions", {action, payload})).result,
     });
   }
@@ -3204,7 +3210,7 @@ async function refreshWorkflows() {
       render();
     }
   } catch (error) {
-    if (error.status === 401 && (!busy || retesting) && data === original) await showLogin({expired:true});
+    if ([401,403,404].includes(error.status) && data===original) await showLogin({expired:true});
   } finally {
     refreshingWorkflow = false;
   }
@@ -3261,8 +3267,9 @@ async function boot(workspace) {
     if (currentPage() === "knowledge") await loadKnowledge();
     else render({followCapabilityLink: true});
   } catch (error) {
-    if (error.status === 401) return showLogin();
-    if (!error.status && !data && await mountOfflineDocument(app,{mountDocuments,resetDocuments,esc,time,notify,boot})) return;
+    if (error.status===401 || (!data && [403,404].includes(error.status))) return showLogin();
+    if (!data && (!error.status || error.status>=500) &&
+        await mountOfflineDocument(app,{mountDocuments,resetDocuments,esc,time,notify,boot})) return;
     clearWorkspace();
     app.innerHTML = `<main class="loading">${empty(error.message)}</main>`;
     app.setAttribute("aria-busy", "false");

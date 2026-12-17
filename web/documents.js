@@ -244,7 +244,7 @@ function download(doc) {
   setTimeout(() => URL.revokeObjectURL(anchor.href), 30000);
 }
 
-export function mountDocuments(root, {api, data, esc, time, notify, expire, openRequirement, refreshWorkspace=()=>{}, offline=null}) {
+export function mountDocuments(root, {api, data, esc, time, notify, expire, openRequirement, getWorkspace, refreshWorkspace=()=>{}, offline=null}) {
   let allowed = data.document_projects || [];
   const projectName = id => data.projects[id]?.name || id;
   const identity = JSON.stringify([data.workspace, data.actor.id]);
@@ -541,6 +541,18 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   function connection(mode=state.connection) {
     state.connection=mode;
     const offline=disconnected();
+    // A connection change can arrive without a new edit. Keep the project
+    // status separate from the browser's local storage acknowledgement.
+    const version=find(".docs-version");
+    if (version && doc) {
+      let change="未保存";
+      if (offline && doc.id && !state.stale && state.stored!==false)
+        change=conflict ? "待合并" : automatic || state.pendingWrite || state.flushBoard ? "待同步" : "待手动保存";
+      const label=!doc.can_edit ? "只读" : state.dirty || !doc.id ? change : "已保存";
+      const text=state.flight ? "正在同步…" : !doc.id && state.dirty ? "未发布" : state.busy ? "处理中…" :
+        (doc.version ? "v"+doc.version : "草稿")+" · "+label;
+      if (version.textContent!==text) version.textContent=text;
+    }
     streamBadge(find(".doc-stream"),{state:mode,dirty:state.dirty,stored:state.stored,
       conflict:!!remote && conflict,writable:!!doc?.can_edit});
     if (liveBoard()) board.dialog.liveStatus(conflict ? "存在不同修改 · 关闭后对照合并" :
@@ -617,10 +629,6 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     const project = find(".doc-owner");
     if (project) project.disabled = state.busy || !!doc.pendingCatalog || !!doc.parentRef || doc.blocks.some(row=>row.type === "image");
     find(".docs-count").textContent = `${count.toLocaleString("zh-CN")} 字 · ${doc.blocks.length} 块`;
-    find(".docs-version").textContent = state.busy ? "处理中…" :
-      (doc.version ? "v" + doc.version : "草稿") + (!doc.can_edit ? " · 只读" : state.dirty || !doc.id ? " · 未保存" : " · 已保存");
-    if (!doc.id && state.dirty) find(".docs-version").textContent="未发布";
-    if (state.flight) find(".docs-version").textContent="正在同步…";
     if (state.dirty) carets.clear();
     if (act("save")) act("save").disabled = state.busy || !!state.flight || !state.dirty;
     for (const [name,items] of [["undo",changes.past],["redo",changes.future]])
@@ -682,7 +690,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
         <div class="docs-message" role="alert" hidden></div>
         <textarea rows="1" class="docs-title" aria-label="文档标题" placeholder="输入文档标题" ${doc.can_edit ? "" : "readonly"}>\n${esc(doc.title)}</textarea>
         <div class="docs-row docs-meta docs-muted">
-          ${doc.updated_by ? `<span class="doc-byline" title="最近编辑"><span aria-hidden="true">${esc(Array.from(doc.updated_by.split("·").at(-1).trim())[0] || "文")}</span>${esc(doc.updated_by)}</span>${esc(time(doc.updated_at))}` : data.offline ? doc.id ? "联网后核对并同步" : "点保存到本机，联网后自动创建" : "本机草稿 · 保存后团队可见"}
+          ${doc.updated_by ? `<span class="doc-byline" title="最近编辑"><span aria-hidden="true">${esc(Array.from(doc.updated_by.split("·").at(-1).trim())[0] || "文")}</span>${esc(doc.updated_by)}</span>${esc(time(doc.updated_at))}` : data.offline ? doc.id ? "联网后核对工作区权限" : "点保存到本机，联网后自动创建" : "本机草稿 · 保存后团队可见"}
           ${doc.source ? `<a href="#requirements/${encodeURIComponent(doc.source.requirement)}/${esc(doc.source.version)}">关联需求 ${esc(doc.source.requirement)} v${esc(doc.source.version)}</a>` : ""}
           <span class="docs-count"></span>
           ${doc.id && !historical && doc.can_edit ? `<label title="自动保存到项目，多人在线时加快同步"><input type="checkbox" class="dc-auto" ${automatic ? "checked" : ""}>自动保存</label>` : ""}
@@ -978,6 +986,11 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     await checkpoint();
     if (!valid()) return;
     if (images.needsUpload(state.pendingWrite)) {
+      if (images.needsRepair(state.pendingWrite)) {
+        const published=await authorizedBlocks(doc);
+        if (!valid()) return;
+        if (!published) throw Object.assign(new Error("图片补传前文档授权已变更"),{status:403});
+      }
       const resolved=await images.resolve(state.pendingWrite,(action,args)=>{
         if (!valid() || doc.project!==args.project || state.stale) throw new Error("文档授权已变化");
         return api(action,{...args,...scopePayload(doc)});
@@ -995,11 +1008,13 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     if (state.flight) return notify("正在同步正文，请稍候");
     state.action = action;
     lock(true);
+    let sent;
     try {
       if (action==="save_document") {
         const session=doc;
         payload=await prepareWrite(payload,()=>current() && session===doc && !state.stale);
         if (!payload) return;
+        sent=payload;
       }
       const result = await api(action, payload);
       if (current()) {
@@ -1023,7 +1038,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
         blank(error.message);
       } else {
         if (action==="save_document") {
-          if (expired(error)) return;
+          if (await writeExpired(error,doc,sent)) return;
           if (error.status && error.status<500) {
             state.pendingWrite=null;
             state.publish=false;
@@ -1364,8 +1379,9 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     const valid=()=>current() && session===doc && data===state.flight?.scope;
     state.flight={session,scope:data};
     status();
+    let sent;
     try {
-      const sent=await prepareWrite(payload,valid);
+      sent=await prepareWrite(payload,valid);
       if (!sent || !valid()) return;
       const saved=await api("save_document",sent);
       if (!valid()) return;
@@ -1413,7 +1429,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
         refreshPanel();
       }
     } catch (error) {
-      if (!valid() || expired(error)) return;
+      if (!valid() || await writeExpired(error,session,sent) || !valid()) return;
       if (error.status && error.status<500) state.pendingWrite=null;
       if (error.status===409) {
         conflict=true;
@@ -1561,14 +1577,56 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     if (!CSS.supports("field-sizing","content")) work.querySelectorAll("textarea").forEach(resize);
   }
 
+  // A missing staged image or linked resource also makes a save return 404.
+  // Recheck the document itself before discarding an encrypted working copy.
+  async function authorizedBlocks(session) {
+    const {id,project}=session;
+    if (id) {
+      const latest=await api("get_document",{document:id});
+      return latest?.id===id && latest.project===project && latest.can_edit &&
+        latest.edit_token && latest.edit_token===session.edit_token ? latest.blocks : null;
+    }
+    const grant=data.document_create_tokens?.[project];
+    if (!grant || !getWorkspace) return null;
+    const latest=await getWorkspace().catch(error=>{
+      // An unsuccessful probe cannot prove that this project's grant changed.
+      error.unverified=true;
+      throw error;
+    });
+    return latest.workspace===data.workspace && latest.actor?.id===data.actor.id && latest.actor.role===data.actor.role &&
+      latest.document_projects?.includes(project) && latest.document_create_tokens?.[project]===grant ? [] : null;
+  }
+
+  async function writeExpired(error,session,sent) {
+    if (error.status!==404 || !session) return expired(error);
+    try {
+      const published=await authorizedBlocks(session);
+      if (!current() || session!==doc) return true;
+      if (published) {
+        if (sent && images.checkStaged(sent,published))
+          error.message="已保留图文草稿。再次保存时将核对并补传缺失的暂存图。";
+        return false;
+      }
+      return expired(error);
+    } catch (check) {
+      if (!current() || session!==doc || expired(check)) return true;
+      // An interrupted permission check must neither unlock nor erase the draft.
+      resetDocuments();
+      void expire();
+      return true;
+    }
+  }
+
   function expired(error) {
-    if (error.status === 401) {
+    if (error.status===401 || (error.unverified && [403,404].includes(error.status))) {
       resetDocuments();
       void expire();
       return true;
     }
     if ([403,404].includes(error.status)) {
-      if (doc?.id) void dropDraft(data,doc.id);
+      const key=doc?.id || doc?.local_id;
+      if (key) void dropDraft(data,key);
+      images.reset();
       board=null;
       state.drawing=false;
       find(".doc-graph-host")?.replaceChildren();
@@ -1994,7 +2052,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       lock(false);
       insertRow(i,row);
     } catch (error) {
-      if (current() && !expired(error)) errorMessage(error);
+      if (current() && doc===original && !await writeExpired(error,original)) errorMessage(error);
     } finally {
       if (current() && doc === original) { lock(false); schedule(); }
     }

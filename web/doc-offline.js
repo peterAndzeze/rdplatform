@@ -355,7 +355,7 @@ export function saveDraft(data,{doc,base,dirty,pending,automatic,media=[],board=
       !allowed(data,id,project)) return Promise.resolve(false);
   const payload=JSON.stringify({doc:content(doc),base:content(local(id) ? doc : base),dirty:!!dirty,publish:!!publish,conflict:!!conflict,
     pending:pending ? mutation(pending) : null,automatic:!!automatic,board,
-    media:media.map(({image,uploaded})=>({image,uploaded}))});
+    media:media.map(({image,uploaded,repair})=>({image,uploaded,repair}))});
   const token=local(id) ? data.document_create_tokens?.[project] : base.edit_token || doc.edit_token;
   const parent=doc.parentToken;
   const title=doc.title;
@@ -539,7 +539,9 @@ export async function mountOfflineDocument(app,{mountDocuments,resetDocuments,es
       if (signal.aborted || !root.isConnected) return;
       if (!response.ok) {
         close();
-        await purgeDrafts(response.status===401);
+        // A failed workspace probe cannot attest to any individual grant.
+        // Lock every tab until a fresh authenticated snapshot reconciles it.
+        await purgeDrafts(true);
         await boot();
         return;
       }

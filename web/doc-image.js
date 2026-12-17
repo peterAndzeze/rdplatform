@@ -97,11 +97,13 @@ export function bindImages(root,{getRow,getProject,api,canEdit,onChange,onFocus,
     if (!Array.isArray(entries)) return;
     for (const entry of entries) {
       if (entry?.project!==project || !reference(entry.image) || !validPixels(entry.data)) continue;
-      const {image,data,uploaded}=entry;
-      media.set(image,{project,image,data});
-      if (local(image) && valid(uploaded)) {
-        media.get(image).uploaded=uploaded;
-        media.set(uploaded,{project,image:uploaded,data});
+      const {image,data,uploaded,repair}=entry;
+      const item={project,image,data};
+      if (valid(image) && ["check","sent","failed"].includes(repair)) item.repair=repair;
+      media.set(image,item);
+      if ((local(image) || item.repair==="check") && valid(uploaded)) {
+        item.uploaded=uploaded;
+        media.set(uploaded,{project,image:uploaded,data,...(item.repair ? {repair:"sent"} : {})});
       }
     }
   }
@@ -129,8 +131,10 @@ export function bindImages(root,{getRow,getProject,api,canEdit,onChange,onFocus,
   async function add(file) {
     const scope=media, project=getProject(), data=await encode(file);
     guard(scope,project);
-    for (const item of media.values()) if (item.project===project && item.data===data)
-      return imageRow(item.uploaded || item.image);
+    for (const item of media.values()) {
+      const image=item.uploaded || item.image;
+      if (item.project===project && item.data===data && media.get(image)?.repair!=="failed") return imageRow(image);
+    }
     let image;
     if (!offline()) {
       try {image=await upload(project,data,api);}
@@ -149,29 +153,56 @@ export function bindImages(root,{getRow,getProject,api,canEdit,onChange,onFocus,
     if (!requests.has(id)) requests.set(id,start().finally(()=>requests.delete(id)));
     return requests.get(id);
   }
-  const needsUpload = model => model.blocks.some(row=>row.type==="image" && local(row.image));
+  // A save's 404 does not identify the missing resource. Never re-upload
+  // published assets or trust an old reference without checking it first.
+  function checkStaged(sent,blocks) {
+    const published=new Set(blocks.map(row=>row.image));
+    let check=false;
+    for (const {image} of sent.blocks) {
+      const item=media.get(image);
+      if (!valid(image) || published.has(image) || item?.project!==sent.project) continue;
+      if (item.repair==="sent") item.repair="failed";
+      item.repair ||= "check";
+      if (item.repair==="check") check=true;
+    }
+    return check;
+  }
+  const needsRepair = model => model.blocks.some(row=>row.type==="image" && media.get(row.image)?.repair==="check");
+  const needsUpload = model => needsRepair(model) || model.blocks.some(row=>row.type==="image" && local(row.image));
   async function resolve(payload,send) {
     // Keep the original mutation stable until every reference has resolved. The
     // caller supplies the uploader only after revalidating this editing scope.
     const sent=structuredClone(payload), {project}=sent, scope=media;
     for (const row of sent.blocks) {
-      if (row.type!=="image" || valid(row.image)) continue;
-      guard(scope,project);
+      if (row.type!=="image") continue;
       const item=scope.get(row.image);
-      if (!local(row.image) || item?.project!==project)
+      if (valid(row.image) && item?.repair!=="check") continue;
+      guard(scope,project);
+      if (!reference(row.image) || item?.project!==project)
         throw Object.assign(new Error("本机图片已丢失，请重新插入"),{status:400});
       if (!item.uploaded) {
         if (typeof send!=="function" || offline()) throw new Error("请联网后确认图片上传权限");
         await once(item.image,async()=>{
+          if (item.repair==="check") {
+            try {
+              await api("get_document_image",{project,image:item.image});
+              guard(scope,project);
+              delete item.repair;
+              return;
+            } catch (error) {
+              if (error.status!==404) throw error;
+              guard(scope,project);
+            }
+          }
           const image=await upload(project,item.data,send);
           guard(scope,project);
           item.uploaded=image;
-          media.set(image,{project,image,data:item.data});
+          media.set(image,{project,image,data:item.data,...(item.repair ? {repair:"sent"} : {})});
           onMedia();
         });
         guard(scope,project);
       }
-      row.image=item.uploaded;
+      row.image=item.uploaded || row.image;
     }
     return sent;
   }
@@ -285,5 +316,5 @@ export function bindImages(root,{getRow,getProject,api,canEdit,onChange,onFocus,
       void load(item,getProject());
     }
   }
-  return {add,snapshot,restore,needsUpload,resolve,apply,reset,refresh,unbind() {controller.abort();reset();}};
+  return {add,snapshot,restore,checkStaged,needsRepair,needsUpload,resolve,apply,reset,refresh,unbind() {controller.abort();reset();}};
 }

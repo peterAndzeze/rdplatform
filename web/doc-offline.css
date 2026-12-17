@@ -6,16 +6,14 @@
 .doc-offline-bar strong{display:inline-flex;align-items:center;gap:7px;font-weight:650}
 .doc-offline-bar strong::before{content:"";display:block;border-radius:50%;width:7px;height:7px;background:#cf871c}
 .doc-offline-bar .btn{background:transparent;color:inherit;border-color:#dbc597;line-height:1.25}
+.doc-offline-bar .btn:is([data-local=retry],:hover){background:#fff;border-color:#cda965}
+.doc-offline-bar [role=status]{flex:0 1 auto;min-width:0;overflow-wrap:anywhere}
 #documents.doc-offline .docs{grid-template-columns:minmax(0,1fr)}
 #documents.doc-offline :is(.docs-library,.dc-online,.dc-rail,.doc-filing,.docs-meta a,
     .docs-meta label,.docs-foot span,[data-doc=sidebar],[data-doc=focus],[data-doc=review],
     [data-doc=comments],[data-doc=child],[data-doc=templates],[data-doc=history],
     [data-block-op=comment]){
   display:none;
-}
-@media(max-width:540px){
-  .doc-offline-bar{padding:9px 14px;justify-content:space-between}
-  .doc-offline-bar span{order:1;flex-basis:100%}
 }
 
 #documents .doc-local {
@@ -25,24 +23,55 @@
 #documents .doc-location:has(.doc-local:not([hidden])) {flex-basis:290px;min-width:0}
 #documents .doc-local.failed {color:#ac3219;background:#ffefec}
 #documents .doc-local:hover {box-shadow:inset 0 0 0 1px currentColor}
-#documents .local-list {display:grid;gap:6px;max-height:45vh;overflow:auto}
+#documents .local-list {display:grid;gap:6px;max-height:45dvh;overflow:auto;overscroll-behavior:contain}
 #documents .local-row {
   display:flex;align-items:center;text-align:left;gap:12px;background:#fff;padding:12px;
   min-width:0;border:1px solid #e4eaf3;border-radius:10px;color:#172638;cursor:pointer;
 }
 #documents .local-row:hover,#documents .local-row:focus-visible {background:#f5f8ff;border-color:#99b7fb}
+#documents .local-row:focus-visible {outline-offset:-3px}
 #documents .local-row svg {width:21px;height:21px;fill:none;stroke:#3467dd;stroke-width:1.5;flex:none}
 #documents .local-row span {flex:1;min-width:0;display:grid;gap:5px}
-#documents .local-row strong {font-size:14px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#documents .local-row strong {
+  font-size:14px;line-height:1.5;overflow:hidden;overflow-wrap:anywhere;
+  display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;
+}
 #documents .local-tip,#documents .local-row small {color:#62738c;font-size:12px;line-height:1.6}
-#documents .local-row em {font-style:normal;font-size:12px;color:#2862bd;background:#eef4ff;border-radius:6px;padding:3px 7px}
+#documents .local-row em {flex:none;font-style:normal;font-size:12px;color:#2862bd;background:#eef4ff;border-radius:6px;padding:3px 7px}
 #documents .local-empty {padding:32px 12px;color:#7385a1;background:#f6f8fc;border-radius:10px;text-align:center}
 @media(max-width:600px){
   #documents .doc-location:has(.doc-local:not([hidden])) {flex:1 0 100%;gap:5px}
   #documents .doc-local {margin-left:auto}
   #documents .doc-nav-bottom [data-doc=drafts] {grid-column:1/-1}
-  .doc-offline-bar {gap:7px;justify-content:flex-start;padding:8px 10px}
+  .doc-offline-bar {gap:5px;justify-content:flex-start;padding:6px 10px}
   .doc-offline-bar strong {margin-right:auto;font-size:12px}
   .doc-offline-bar .btn {font-size:12px;padding:5px 8px}
-  .doc-offline-bar span {font-size:12px}
+  .doc-offline-bar [role=status] {order:1;flex-basis:100%;font-size:12px}
+  #documents .local-row {gap:8px;padding:10px}
+  #documents .doc-actions .btn {padding-inline:4px}
+
+  /* Stack the project over the version, keeping save and sync on the same row. */
+  #documents.doc-offline .docs-top .doc-location {
+    display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 5px;flex:1 1 0;
+  }
+  #documents.doc-offline .docs-version {grid-column:1;overflow:hidden;text-overflow:ellipsis;line-height:1.35}
+  #documents.doc-offline :is(.doc-stream,.doc-local) {grid-area:1/2/3/3}
+  #documents.doc-offline .docs-paper {padding-top:18px}
+}
+@media(pointer:coarse),(max-width:600px){
+  .doc-offline-bar .btn.small,
+  #documents .docs-dialog:has(.local-list) .btn,
+  #documents :is(.doc-local,.doc-stream:enabled,.doc-actions button,[data-doc=sidebar],.doc-options button) {
+    min-width:44px;min-height:44px;
+  }
+  #documents .docs-top {padding-block:4px;row-gap:3px}
+  #documents .docs-toolbar .docs-tool {min-width:44px;min-height:44px}
+  #documents .docs-toolbar {padding-block:2px}
+  #documents .doc-options {top:100%;max-height:48dvh;overflow:auto}
+}
+@media(max-height:440px){
+  /* Leave space to type when a landscape phone or a keyboard shortens the viewport. */
+  #documents .docs-head:has(.doc-local,.doc-stream) {position:relative}
+  #documents .docs-dialog:has(.local-list) .inner {gap:8px;padding:10px}
+  #documents .local-list {max-height:max(72px,calc(100dvh - 228px))}
 }

@@ -1,6 +1,6 @@
 .di-image{width:100%;min-width:0;position:relative;margin:10px 0}
 .di-frame{position:relative;margin:auto}
-.di-open{display:block;width:100%;border:0;background:transparent;cursor:zoom-in;overflow:hidden;border-radius:8px;padding:0}
+.di-open{display:block;width:100%;min-height:44px;border:0;background:transparent;cursor:zoom-in;overflow:hidden;border-radius:8px;padding:0}
 .di-open canvas{display:block;max-width:100%;height:auto;margin:auto}
 .di-open canvas[width="1"][height="1"]{height:2px}
 .di-state{display:block;padding:20px 4px;background:#f6f8fc;color:#73839c;font-size:13px}
@@ -10,6 +10,7 @@
 .di-sizes{position:absolute;bottom:7px;left:50%;transform:translateX(-50%);display:flex;padding:3px;gap:2px;background:white;border:1px solid #e1e6f1;border-radius:8px;box-shadow:0 4px 18px #203b661f;opacity:0;pointer-events:none}
 .di-image:hover .di-sizes,.di-image:focus-within .di-sizes{opacity:1;pointer-events:auto}
 .di-sizes button{padding:4px 6px;line-height:1.6;background:none;border:0;border-radius:5px;font-size:12px;color:#455676}
+.di-sizes button:focus-visible{outline-offset:-2px}
 .di-sizes button:hover,.di-sizes button[aria-pressed=true]{color:#1f54d7;background:#ebf2ff}
 .di-image .docs-text{text-align:center;font-size:13px;color:#61708c;margin-top:8px}
 .di-preview{padding:0;max-width:100vw;max-height:100dvh;width:100vw;height:100dvh;background:transparent;border:0;margin:auto;color:white}
@@ -19,4 +20,16 @@
 .di-preview canvas{cursor:zoom-in;display:block;max-width:96vw;max-height:84dvh;object-fit:contain;margin:auto;flex:none}
 .di-preview canvas.di-actual{max-width:none;max-height:none;cursor:zoom-out}
 .di-preview p{width:100%;padding:10px;text-align:center;overflow-wrap:anywhere}
-@media(hover:none),(max-width:580px){.di-sizes{opacity:1;pointer-events:auto;position:relative;width:max-content;bottom:0;margin-top:8px}}
+@media(hover:hover) and (pointer:fine) and (min-width:581px){
+  /* The floating width controls must leave the preview target exposed on short images. */
+  .di-frame:has(.di-sizes){min-height:86px}
+}
+@media(hover:none),(pointer:coarse),(max-width:580px){
+  .di-sizes{
+    opacity:1;pointer-events:auto;position:relative;width:max-content;bottom:0;margin-top:8px;
+    background:#f5f7fb;box-shadow:none;border-color:#e8edf5;
+  }
+  .di-sizes button{min-width:48px;min-height:44px;font-size:13px}
+  .di-sizes button[aria-pressed=true]{background:white;box-shadow:0 1px 4px #203b6626;font-weight:600}
+  .di-image .docs-text{min-height:44px;font-size:16px;padding-block:7px}
+}
