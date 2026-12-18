@@ -1,0 +1,254 @@
+"""Version-bound, human-reviewed examples. Only the local model can create a candidate."""
+
+from contextlib import contextmanager
+from copy import deepcopy
+from hashlib import sha256
+import json
+from time import time
+from uuid import uuid4
+
+from . import access, acceptance_examples as examples, development, maintenance, models
+from .domain import PlatformError, activity, entity, now
+
+GENERATE = "generate_acceptance_cases"
+REVIEW = "review_acceptance_cases"
+ACTIONS = {GENERATE, REVIEW}
+LEDGER = "acceptance_reviews"
+UNAVAILABLE = "受管本机 Qwen 不可用，未切换到外部模型。"
+PENDING = "请先生成业务验收用例，并由负责人复核通过后再启动交付。"
+STALE = "验收依据已变化，请刷新当前版本后重新核对。"
+
+
+def _hash(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _key(req, rev):
+    return f"{req['id']}/{rev['number']}"
+
+
+def _started(state, req, rev):
+    return f"{req['id'].lower()}-v{rev['number']}" in state["runs"]
+
+
+def _row(state, req, rev):
+    if req.get("id") and rev.get("number"):
+        return state.get(LEDGER, {}).get(_key(req, rev))
+    return None
+
+
+def _scope(state, req, rev):
+    project = state["projects"][req["project"]]
+    link = state.get("document_links", {}).get(_key(req, rev)) or {}
+    return _hash([state["workspace"], req["project"], req["id"], rev["number"], rev["source"],
+                  [link.get(k) for k in ("document", "version", "digest", "source_sha256")],
+                  list(access.project_repositories(project)), examples.PROFILE, examples.SCRIPT])
+
+
+def _inputs(state, req, rev):
+    project = state["projects"][req["project"]]
+    if project.get("mode") != "new" or req.get("sample") or not isinstance(rev.get("source"), str):
+        return [], ""
+    try:
+        return examples.criteria(rev["source"]), ""
+    except PlatformError as error:
+        return [], str(error)
+
+
+def _required(rev, row, criteria, error):
+    return bool(row or ((criteria or error) and examples.declared(rev["source"])))
+
+
+def _seal(data):
+    return _hash({k: v for k, v in data.items() if k != "token"})
+
+
+def _intact(state, req, rev, row):
+    return row.get("scope") == _scope(state, req, rev) and row.get("token") == _seal(row)
+
+
+def _expired(row):
+    return row.get("status") == "generating" and row.get("until", 0) < time()
+
+
+def _approved(state, req, rev):
+    row = _row(state, req, rev)
+    if not row or row["status"] != "approved" or not _intact(state, req, rev, row):
+        return None
+    repos = access.project_repositories(state["projects"][req["project"]])
+    try:
+        cases = examples.validate(rev["source"], list(repos), row["cases"])
+    except (KeyError, ValueError, TypeError, PlatformError):
+        return None
+    return dict(profile=examples.PROFILE, cases=deepcopy(cases), script_sha256=examples.SCRIPT, blocked="",
+                review_sha256=row["token"], reviewer=row["reviewer"], reviewed_at=row["reviewed_at"])
+
+
+def approved_plan(state, req, rev):
+    return _approved(state, req, rev) if _row(state, req, rev) else None
+
+
+def require_approval(state, req, rev, repos):
+    criteria, error = _inputs(state, req, rev)
+    if not _required(rev, _row(state, req, rev), criteria, error):
+        return
+    plan = _approved(state, req, rev)
+    if not plan:
+        raise PlatformError(error or PENDING)
+    if any(case["repo"] not in repos for case in plan["cases"]):
+        raise PlatformError("已批准的验收用例包含本次交付范围外的仓库，请核对需求设计。")
+
+
+def view(state, actor, req, rev):
+    project = state["projects"][req["project"]]
+    repos = list(access.project_repositories(project))
+    if not access.allowed(state, actor, req["project"], repos=repos, environment="test"):
+        return None
+    criteria, error = _inputs(state, req, rev)
+    row = _row(state, req, rev) or {}
+    if not (criteria or error or row):
+        return None
+    if not row and _started(state, req, rev):
+        return None
+    latest = req["revisions"][-1]["number"] == rev["number"]
+    current = latest and req["active"] == rev["number"] and not _started(state, req, rev)
+    status = row.get("status", "ready")
+    reason = error or row.get("reason", "")
+    if error or (row and not _intact(state, req, rev, row)):
+        status, reason = "blocked", error or STALE
+    elif _expired(row):
+        status, reason = "failed", "上次生成已超时，可以重新生成。"
+    elif not latest:
+        reason = "历史版本仅供查阅。"
+    elif req["active"] != rev["number"]:
+        reason = "确认当前需求版本后即可由本机 Qwen 生成用例。"
+    mutable = current and actor.role in ("owner", "editor")
+    return dict(requirement=req["id"], version=rev["number"], repos=repos, criteria=criteria, status=status,
+                can_generate=mutable and status in ("ready", "rejected", "failed"),
+                can_review=mutable and actor.role == "owner" and status == "pending",
+                required=_required(rev, row, criteria, error), reason=reason, model=models.QWEN_ID,
+                cases=deepcopy(row.get("cases", [])) if status != "blocked" else [], usage=row.get("usage", {}),
+                **{k: row.get(k, "") for k in ("token", "note", "reviewer", "reviewed_at", "generated_at")})
+
+
+def _context(platform, db, actor, payload, *, owner=False):
+    from . import business_checks, document_review
+    user = maintenance.check_actor(db, actor, registered=True, owner=owner)
+    state = platform.store.load(db, user.workspace)
+    if not state:
+        raise PlatformError("工作空间不可用", 404)
+    req = entity(state["requirements"], payload.get("requirement"), "需求")
+    project = state["projects"][req["project"]]
+    repos = list(access.project_repositories(project))
+    access.require(state, user, req["project"], repos=repos, environment="test")
+    if not document_review.visible_requirement(state, user, req):
+        raise PlatformError("文档不在授权范围内", 403)
+    rev = req["revisions"][-1]
+    if (type(payload.get("version")) is not int or payload["version"] != req["active"]
+            or payload["version"] != rev["number"] or _started(state, req, rev)):
+        raise PlatformError("仅可在已确认且尚未交付的最新需求版本核对验收用例。")
+    criteria, error = _inputs(state, req, rev)
+    if not criteria:
+        raise PlatformError(error or "当前版本缺少可用的验收条款，请核对验收段落。")
+    if business_checks.compile_plan(req, rev, repos):
+        raise PlatformError("此版本已有固定业务验收方案，不能覆盖。")
+    return state, user, req, rev, repos
+
+
+def _save(platform, db, state, req, rev, row):
+    row["token"] = _seal(row)
+    state.setdefault(LEDGER, {})[_key(req, rev)] = row
+    platform.store.save(db, state["workspace"], state)
+
+
+def _model(platform, workspace):
+    model = development.default_model(platform.models, workspace)
+    if (not model or model.get("id") != models.QWEN_ID or model.get("runtime") != "managed-qwen"
+            or model.get("model") != models.QWEN_MODEL):
+        raise PlatformError(UNAVAILABLE, 503)
+    return deepcopy(model)
+
+
+def generate(platform, actor, payload):
+    if set(payload) != {"requirement", "version"}:
+        raise PlatformError("生成验收仅接受需求编号和版本。", 400)
+    with platform.store.transaction() as db:
+        state, user, req, rev, repos = _context(platform, db, actor, payload)
+        prior = _row(state, req, rev) or {}
+        if prior and (not _intact(state, req, rev, prior) or prior["status"] == "approved"):
+            raise PlatformError("已批准或已失效的用例不能覆盖，请创建新需求版本。")
+        if prior.get("status") == "generating" and not _expired(prior):
+            raise PlatformError("本版用例正在生成，请勿重复提交。")
+        if prior.get("status") == "pending":
+            raise PlatformError("请先复核或退回当前用例，再重新生成。")
+        subject = access.subject(db, state, user, req["project"])
+        attempt = dict(status="generating", scope=_scope(state, req, rev), job=uuid4().hex,
+                       until=time()+300, generator=user.identity)
+        if prior.get("decision") == "reject":
+            attempt["previous_review"] = {k: prior[k] for k in ("note", "reviewer", "reviewed_at", "token")}
+        _save(platform, db, state, req, rev, attempt)
+        key = _key(req, rev)
+        source = rev["source"]
+
+    def verify(db):
+        current, member, requirement, revision, _ = _context(platform, db, actor, payload)
+        if (attempt != _row(current, requirement, revision) or _expired(attempt)
+                or not _intact(current, requirement, revision, attempt)
+                or subject != access.subject(db, current, member, requirement["project"])
+                or _model(platform, actor.workspace) != model):
+            raise PlatformError(STALE)
+        return current, member, requirement, revision
+
+    @contextmanager
+    def authorize():
+        with platform.store.transaction() as db:
+            verify(db)
+            yield
+
+    try:
+        model = _model(platform, actor.workspace)
+        cases, usage = examples.generate(model, source, repos, authorize)
+        cases = examples.validate(source, repos, cases)
+        with platform.store.transaction() as db:
+            state, user, req, rev = verify(db)
+            candidate = dict(attempt, status="pending", generated_at=now(), cases=cases, usage=usage)
+            candidate.pop("until")
+            activity(state, "业务验收用例待复核", f"v{rev['number']} · {len(cases)} 项", req["id"], actor=user)
+            _save(platform, db, state, req, rev, candidate)
+            return view(state, user, req, rev)
+    except Exception as error:
+        with platform.store.transaction() as db:
+            state = platform.store.load(db, actor.workspace)
+            if state and state.get(LEDGER, {}).get(key) == attempt:
+                failed = dict(attempt, status="failed", reason="未取得完整有效的本机用例，请核对授权、条款和模型后重试。")
+                failed.pop("until")
+                _save(platform, db, state, req, rev, failed)
+        if isinstance(error, PlatformError):
+            raise
+        raise PlatformError(UNAVAILABLE, 503) from None
+
+
+def review(platform, actor, payload):
+    if not {"requirement", "version", "token", "decision"} <= payload.keys() <= {
+            "requirement", "version", "token", "decision", "note", "cases"}:
+        raise PlatformError("请复核原用例与需求版本。", 400)
+    decision, note = payload["decision"], payload.get("note", "")
+    if (decision not in ("approve", "reject") or not isinstance(note, str) or len(note) > 500
+            or "\0" in note or (decision == "reject" and not note.strip())):
+        raise PlatformError("请选择通过或退回。退回需填写原因，最多 500 字。", 400)
+    with platform.store.transaction() as db:
+        state, user, req, rev, repos = _context(platform, db, actor, payload, owner=True)
+        prior = _row(state, req, rev) or {}
+        if (prior.get("status") != "pending" or not _intact(state, req, rev, prior)
+                or prior["token"] != payload["token"]):
+            raise PlatformError(STALE)
+        cases = prior["cases"]
+        if decision == "approve":
+            cases = examples.validate(rev["source"], repos, payload.get("cases", cases))
+        reviewed = dict(prior, cases=deepcopy(cases), candidate=prior["cases"], candidate_token=prior["token"],
+                        reviewer=user.name, reviewer_id=user.identity, reviewed_at=now(), note=note.strip(),
+                        decision=decision, status="approved" if decision == "approve" else "rejected")
+        label = "已复核业务验收用例" if decision == "approve" else "业务验收用例已退回"
+        activity(state, label, f"v{rev['number']} · {len(cases)} 项", req["id"], actor=user)
+        _save(platform, db, state, req, rev, reviewed)
+        return view(state, user, req, rev)

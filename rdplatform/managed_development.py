@@ -147,7 +147,7 @@ class ManagedDevelopment(Development):
     _record_targets = None
     _check_examples = False
     _iteration = None
-    _business_repair = False
+    _business_repair = None
 
     def _develop_repository(self, workspace, key, model, requirement, task, paths, dependencies, lock_fds,
                             require_current, candidate_write, authorize_model, approval, *, precheck_skill=None):
@@ -197,7 +197,8 @@ class ManagedDevelopment(Development):
     def _local_repair_proposal(self, model, requirement, base, files, original, require_current, authorize):
         if self._business_repair:
             require_current()
-            if result := business_repair.propose(model, requirement, files, original, authorize):
+            if result := business_repair.propose(model, requirement, files, original, authorize,
+                                                 failure=self._business_repair):
                 return result
         if self._record_targets:
             target = self._record_targets.get(requirement["repository"])
@@ -236,7 +237,7 @@ class ManagedDevelopment(Development):
         if scoped is self and (business or targets or fixes or snapshot.get("requirement", {}).get("quality_gate_feedback")):
             scoped = copy(self)
         if scoped is not self:
-            scoped._business_repair = business
+            scoped._business_repair = snapshot["repair"]["failure"] if business else None
             scoped._record_targets = None if business else targets
             skill = (snapshot.get("repair") or {}).get("skill", {})
             scoped._check_examples = bool(targets and skill.get("strategy") == repair_skills.FIELD)

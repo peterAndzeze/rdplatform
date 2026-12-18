@@ -1,0 +1,112 @@
+/* Review pending examples on the same revision that owns the release gate. */
+.ar-plan {
+  --ar-fg:#4642ba; --ar-bg:#efefff;
+  container:examples / inline-size; margin:0 0 16px; padding:17px 20px;
+  min-width:0; background:white; border:1px solid var(--edge); border-radius:15px;
+  line-height:1.6; font-size:14px; overflow-wrap:anywhere;
+  box-shadow:0 3px 9px #24284b05; scroll-margin-top:80px;
+}
+.requirement-detail .ar-plan {margin:0}
+.ar-plan:focus-visible {outline:2px solid #a5a4f3;outline-offset:3px}
+.ar-plan[data-acceptance-plan=pending] {--ar-fg:#8a500e;--ar-bg:#fff3dc}
+.ar-plan[data-acceptance-plan=approved] {--ar-fg:#0b7459;--ar-bg:#e5f7ee}
+.ar-plan:is([data-acceptance-plan=rejected],[data-acceptance-plan=blocked],[data-acceptance-plan=failed]) {
+  --ar-fg:#ae3045;--ar-bg:#fff0f1;
+}
+.ar-plan header,.ar-heading,.ar-tools,.ar-meta {display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.ar-plan header {justify-content:space-between;gap:10px;margin:0}
+.ar-heading h3 {margin:0;font-size:17px;color:#24314b}
+.ar-heading svg {color:var(--accent)}
+.ar-plan .ar-chip {font-weight:600;font-size:13px;line-height:1.55;color:var(--ar-fg);background:var(--ar-bg);border-radius:8px;padding:3px 9px}
+.ar-tools:empty {display:none}
+.ar-tools .btn[aria-busy=true] {opacity:1}
+.ar-plan .ar-tip {margin:8px 0;color:#465a77}
+.ar-meta {color:#586b88;font-size:13px;gap:3px 12px;font-variant-numeric:tabular-nums}
+.ar-meta span+span {padding-inline-start:12px;border-left:1px solid var(--edge)}
+.ar-plan .ar-audit,.bg-panel .ar-audit {margin:9px 0 0;white-space:pre-wrap;border-radius:7px;background:#f6f8fb;padding:7px 10px;color:#445574;font-size:13px}
+.ar-list {margin:13px 0 -4px}
+.ar-list details {border-top:1px solid var(--edge)}
+.ar-list summary {
+  cursor:pointer;list-style:none;display:grid;align-items:center;color:#263551;
+  grid-template-columns:72px minmax(0,1fr) minmax(100px,32%) 13px;
+  gap:4px 10px;padding:11px 5px;min-height:50px;font-weight:550;
+}
+.ar-list summary::-webkit-details-marker {display:none}
+.ar-list summary:hover {background:#f8f9fe;color:var(--accent)}
+.ar-list summary:focus-visible {outline:3px solid #8885fe;border-radius:6px}
+.ar-list summary:after {
+  content:"";grid-area:1/4;width:6px;height:6px;border:solid #64758d;border-width:0 1.5px 1.5px 0;
+  transform:rotate(45deg);margin:0 0 3px 2px;
+}
+.ar-list details[open] summary:after {transform:rotate(225deg);margin:3px 0 0 2px}
+.ar-id {font-size:13px;letter-spacing:.2px;color:var(--ar-fg)}
+.ar-list summary code,.ar-facts code {font-size:12px;color:#445979;font-weight:450}
+.ar-list summary code {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ar-list blockquote {margin:0 4px 12px;padding:6px 10px;border-inline-start:2px solid #cdd6ec;background:#f7f9fc;color:#51627e;font-size:13px}
+.ar-facts {display:flex;flex-wrap:wrap;gap:10px 24px;margin:8px 4px 14px}
+.ar-facts div {min-width:0}
+.ar-facts dt {font-size:12px;line-height:1.8;color:#546789}
+.ar-facts dd {margin:3px 0}
+.ar-facts code,.bg-panel .ar-facts code {overflow-wrap:anywhere;white-space:pre-wrap}
+@container examples (max-width:600px) {
+  .ar-list summary {grid-template-columns:minmax(0,1fr) 18px;gap:4px;padding:11px 1px}
+  .ar-list summary:after {grid-area:1/2}
+  .ar-list summary span:not(.ar-id),.ar-list summary code {grid-column:1/-1}
+  .ar-tools {flex-grow:1}
+  .ar-tools .btn {flex:auto;min-height:41px}
+  .ar-meta span+span {padding:0;border:none}
+}
+.dialog:has(.ar-form) {
+  width:min(814px,calc(100vw - 36px)); max-height:calc(100dvh - 48px); overflow:hidden;
+}
+.ar-form {display:flex;flex-direction:column;min-height:0;max-height:min(90dvh,880px);margin:0;font-size:14px;color:var(--ink)}
+.ar-form>header,.ar-form footer>div {
+  display:flex;justify-content:space-between;gap:10px;align-items:center;flex-wrap:wrap;
+}
+.ar-form>header,.ar-form footer {padding:16px 22px}
+.ar-form>header {border-bottom:1px solid var(--edge)}
+.ar-form :is(p,h2) {margin:0}
+.ar-form header p {color:#5a6b84;font-size:13px;margin-top:3px}
+.ar-body {overflow:auto;overscroll-behavior:contain;min-height:0;scroll-padding-block:16px;background:#f6f8fc;padding:15px 22px 19px}
+.ar-help {color:#465d7b;font-size:13px;line-height:1.6}
+.ar-editor {border:1px solid var(--edge);min-width:0;padding:8px 16px 15px;border-radius:12px;background:#fff;margin:15px 0 0}
+.ar-editor:focus-within {border-color:#aca9ef}
+.ar-editor legend {padding:0 6px;color:var(--blue);font-weight:650;font-size:14px}
+.ar-editor legend span {margin-inline-start:6px;color:#556785;font-size:12px;font-weight:500}
+.ar-editor p {white-space:pre-wrap;overflow-wrap:anywhere;font-weight:550}
+.ar-fields {margin-top:10px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 15px}
+.ar-form label {font-size:13px;font-weight:550;color:#455471}
+.ar-form :is(select,input,textarea) {
+  display:block;margin:4px 0 0;min-width:0;width:100%;min-height:39px;line-height:1.5;
+  padding:8px 10px;background:white;color:#203252;border:1px solid #d4dbe7;border-radius:8px;
+  font:14px/1.5 ui-monospace,monospace;
+}
+.ar-form textarea {resize:vertical;field-sizing:content;max-height:185px}
+.ar-form :is(select,input,textarea):focus {border-color:#7771de;outline:2px solid #dfdeff;outline-offset:0}
+.ar-comment {display:block;margin:15px 1px 0}
+.ar-comment span {font-size:12px;font-weight:400;color:#647189;margin-left:6px}
+.ar-form .ar-comment textarea {font-family:inherit;min-height:52px}
+.ar-form footer {border-top:1px solid var(--edge)}
+.ar-form footer span {font-size:13px;color:#51607a;margin-right:auto}
+.ar-form p[role=alert] {color:#a92441;margin-bottom:9px;max-height:75px;overflow:auto;font-size:13px}
+.ar-form button[data-decision=reject] {color:#ad283b}
+.ar-form[inert] {opacity:.72}
+@media(max-width:660px){
+  .ar-plan {padding:14px;margin-bottom:12px}
+  .dialog:has(.ar-form) {width:100%;max-width:100vw;max-height:100dvh;border-radius:0}
+  .ar-form {max-height:100dvh;height:100dvh}
+  .ar-form>header,.ar-form footer {padding:12px 14px}
+  .ar-form footer {padding-bottom:max(12px,env(safe-area-inset-bottom))}
+  .ar-form footer span {width:100%;text-align:center}
+  .ar-form .btn {min-height:42px}
+  .ar-form footer .btn {flex:1}
+  .ar-body {padding:14px}
+  .ar-editor {padding:7px 12px 13px}
+  .ar-fields {display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
+  .ar-form :is(select,input,textarea) {font-size:16px;min-height:42px}
+}
+@media(max-height:490px){
+  .dialog:has(.ar-form) {max-height:100dvh;overflow:auto}
+  .ar-form {max-height:none;height:auto}
+  .ar-body {overflow:visible}
+}

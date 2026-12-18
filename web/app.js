@@ -19,6 +19,7 @@ import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
 import {workspaceShell, icon, contextProject, openNavigator, bindSections} from "./workspace.js";
 import {spacePage, spaceContext, spaceLink, mountSpace, productTrail} from "./product-space.js";
+import {openReview,requiresCases,reviewPanel} from "./acceptance-review.js";
 import {businessFailure,gateBadge,gatePanel,gateSummary,holdsCompletion} from "./business-gate.js";
 import {renderJourney, bindJourney} from "./journey.js";
 import {searchable, filterList, deliverySections} from "./navigation.js";
@@ -362,6 +363,7 @@ function caseUI() {
 
 function businessPanel(req,rev,run,role){
   if (!req || !rev || data.projects[req.project]?.delivery_repositories_accessible!==true) return "";
+  if(!run && rev.acceptance_review)return reviewPanel(req,rev,role,caseUI());
   const read=!!run && runPermission(data,run,"test","read");
   return gatePanel({req,rev,run,role,read,page:currentPage()},{esc,time});
 }
@@ -396,7 +398,7 @@ function requirements() {
   const fromDoc = data.document_links?.[req.id + "/" + rev.number];
   const canTrack = !req.sample && setup.ready;
   const canStartCase = isCase && repositoryWritePermission(data, req.project, ["store-order", "stock-service"]);
-  const canStart = canEdit() && req.active === rev.number && (canStartCase || canTrack);
+  const canStart = canEdit() && req.active === rev.number && !requiresCases(req,rev) && (canStartCase || canTrack);
   const start = run ? link(run.kind === "tracked" ? "打开真实交付" : "查看交付详情",
     `delivery/${encodeURIComponent(run.key)}${isCase && rev.number === 2 ? "/AC-03" : ""}`, "primary") :
     !req.sample && fromDoc ? "" : btn(isCase ? `启动 v${rev.number} 交付` : "启动真实交付", "start_delivery",
@@ -2291,11 +2293,13 @@ function requirementDesignDialog(view, editedItem, message) {
   const run = Object.values(data.runs).find(item => item.requirement === requirement && item.version === version);
   const setup = approved && projectDeliverySetup(project, data.tracked_repositories, plan.tasks.map(({repo}) => repo));
   const current = approved && canEdit() && req?.active === version;
-  const canStart = current && setup.ready;
+  const blocked = current && !run && requiresCases(req,requirementVersion(req,version));
+  const canStart = current && setup.ready && !blocked;
   const delivery = approved && run ? link("打开真实交付", `delivery/${encodeURIComponent(run.key)}`, "primary") :
     btn("按设计启动真实交付", "start_delivery", {requirement, version, design_sha256: plan?.sha256}, "primary", canStart);
   evidenceDialog("需求核对与设计", requirementDesignPanel(view, editedItem, message, {esc, btn, badge, empty, table, time}) +
-    (delivery ? `<div class="actions">${delivery}</div>` : current ? `<p class="micro">${esc(setup.message)}</p>` : ""));
+    (blocked ? '<div class="actions"><span>交付前须批准验收用例。</span>'+btn("查看用例","ui:show_acceptance_cases",{},"primary")+"</div>" :
+      delivery ? `<div class="actions">${delivery}</div>` : current ? `<p class="micro">${esc(setup.message)}</p>` : ""));
 }
 
 function modelScopeFields(run, frozen) {
@@ -2477,6 +2481,13 @@ async function action(name, payload, button) {
   if (busy) return;
   busy = true;
   if (button) button.disabled = true;
+  const generating=name==="generate_acceptance_cases";
+  const reviewing=name==="review_acceptance_cases";
+  const label=button?.textContent;
+  if(generating && button){
+    button.textContent="本机 Qwen 生成中…";
+    button.setAttribute("aria-busy","true");
+  }
   let result;
   try {
     if (name === "confirm") {
@@ -2492,6 +2503,21 @@ async function action(name, payload, button) {
       button.textContent = "正在复验…";
     }
     ({result} = await api("/api/actions", {action: name, payload}));
+    if(generating || reviewing){
+      const workspace=await api("/api/workspace");
+      if(!data || workspace.workspace!==data.workspace || workspace.actor.id!==data.actor.id)return boot();
+      data=workspace;
+      render();
+      if(location.hash===from){
+        const panel=app.querySelector("[data-acceptance-plan]");
+        panel?.focus({preventScroll:true});
+        panel?.scrollIntoView({block:"nearest"});
+      }
+      const failed=result.status==="failed"||result.status==="blocked";
+      notify(failed?result.reason||"请核对验收标准":
+        generating?"已生成候选用例，等待人工复核。":payload.decision==="approve"?"已批准本版验收用例。":"验收用例已退回。",failed);
+      return;
+    }
     if (retestActions.has(name)) {
       await openCrossRetest(result,payload,button,from);
       return;
@@ -2652,6 +2678,7 @@ async function action(name, payload, button) {
       obsolete ? "提交组已变化，请重新申请测试发布" : success[name] ?? "操作已保存", obsolete);
   } catch (error) {
     if (error.status === 401) return showLogin({expired:true});
+    if (reviewing && ![403,404,409].includes(error.status))throw error;
     if (result?.access_token) {
       showMaintenanceToken(result, {esc, btn});
       notify("令牌已签发，页面暂时无法刷新", true);
@@ -2728,7 +2755,7 @@ async function action(name, payload, button) {
       || Object.hasOwn(managedBaselineActions, name) || githubIssueActions.has(name) || qualityGateSkillActions.has(name)
       || name.endsWith("_delivery_knowledge") || name.endsWith("_delivery_improvement") || name.endsWith("_template_improvement")
       || (name === "start_workflow" && (payload.template_version != null || payload.development_model != null));
-    if (retestActions.has(name) || [403, 404].includes(error.status) || refreshOnConflict && error.status === 409) {
+    if (generating || reviewing || retestActions.has(name) || [403, 404].includes(error.status) || refreshOnConflict && error.status === 409) {
       try {
         if (Object.hasOwn(managedBaselineActions, name) || githubIssueActions.has(name) || qualityGateSkillActions.has(name)) {
           document.getElementById("dialog")?.close();
@@ -2744,6 +2771,10 @@ async function action(name, payload, button) {
   } finally {
     busy = false;
     if (button) button.disabled = false;
+    if(generating && button){
+      button.textContent=label;
+      button.removeAttribute("aria-busy");
+    }
   }
 }
 
@@ -2838,6 +2869,20 @@ app.addEventListener("click", async (event) => {
   if (!name.startsWith("ui:")) return action(name, payload, target);
   if (["ui:team_register","ui:team_link"].includes(name) && isOwner())
     return teamDialog(name,data,payload,{esc,dialog});
+  if (name==="ui:show_acceptance_cases"){
+    target.closest("dialog")?.close();
+    const panel=app.querySelector("[data-acceptance-plan]");
+    panel?.focus({preventScroll:true});
+    panel?.scrollIntoView({block:"center"});
+    return;
+  }
+  if(name==="ui:review_acceptance_cases" && !busy){
+    const req=data.requirements[payload.requirement];
+    const rev=req?.revisions.find(r=>r.number===payload.version);
+    if(rev && data.projects[req.project]?.delivery_repositories_accessible)
+      openReview(document.getElementById("dialog"),req,rev,caseUI(),values=>action("review_acceptance_cases",values));
+    return;
+  }
   if (name==="ui:team_edit") return; // Handled by the mounted version panel.
   const requestedAction = name.slice(3);
   if (name === "ui:export_recovery" && canExportRecovery(data, payload.project)) {
@@ -3312,13 +3357,15 @@ function visibleWorkflowRuns(workspace) {
     }
     const ctx=teamContext(workspace,path);
     const run=Object.values(workspace.runs).find(r=>r.requirement===ctx.requirement?.id && r.version===ctx.revision?.number);
-    return [run,workspace.product_teams, Object.values(workspace.requirements)
+    return [run,ctx.revision?.acceptance_review,workspace.product_teams, Object.values(workspace.requirements)
     .map(r=>[r.id,r.revisions.length,r.revisions.at(-1)?.status])];
   }
   if (page === "projects" || page === "requirements") {
     const visible = issues?.sources.length || issues?.subscriptions.length ? [issues] : [];
     if (page === "requirements") {
-      const id = pathParts()[1] || selectedRequirement;
+      const id = pathParts()[1] || selectedRequirement || Object.keys(workspace.requirements)[0];
+      const review=requirementVersion(workspace.requirements[id],pathParts()[2])?.acceptance_review;
+      if(review)visible.push(review);
       for (const run of Object.values(workspace.runs)) {
         if (run.requirement === id) visible.push(run);
       }
@@ -3353,7 +3400,7 @@ async function refreshWorkflows() {
   const retesting = !!document.querySelector("dialog[open] [data-cross-retest]");
   if (!data || (busy && !retesting) || refreshingWorkflow || document.hidden) return;
   const restricted = retesting || !!document.querySelector("#ws-switch[open]") || currentPage() === "teams" || currentPage() === "documents" || data.actor.role !== "owner" || !!data.maintenance?.directory
-    || !!document.querySelector("dialog[open] [data-service-map],dialog[open] [data-form=document-check],dialog[open] .tm-library");
+    || !!document.querySelector("dialog[open] [data-service-map],dialog[open] [data-form=document-check],dialog[open] [data-form=acceptance-review],dialog[open] .tm-library");
   if (!restricted && document.querySelector("dialog[open]")) return;
   const original = data;
   const route = location.hash;
@@ -3401,7 +3448,7 @@ async function refreshWorkflows() {
 window.addEventListener("hashchange", event => {
   if (!data) return;
   const from = new URL(event.oldURL).hash.slice(1).split("/");
-  const teamPanel=document.querySelector("dialog[open]:has([data-form=team-output],[data-form=team-rule])");
+  const teamPanel=document.querySelector("dialog[open]:has([data-form=team-output],[data-form=team-rule],[data-form=acceptance-review])");
   if (teamPanel && !teamPanel.dispatchEvent(new Event("cancel",{cancelable:true}))) {
     history.replaceState(null,"",event.oldURL);
     return;

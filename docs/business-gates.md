@@ -40,7 +40,7 @@
 
 ## 范围与回归
 
-当前内置规则集为 `store-partial-cancel/v1`。适用于上述托管双仓的部分取消场景，识别范围见[编译与隔离执行](../rdplatform/business_checks.py)。同场景额外的未知标准会阻塞通过。其他业务领域和已有外部仓库保留原有验收策略。平台不会从任意自然语言生成并自动执行未经审核的脚本，也不补签历史验收。
+当前内置规则集为 `store-partial-cancel/v1`。适用于上述托管双仓的部分取消场景，识别范围见[编译与隔离执行](../rdplatform/business_checks.py)。同场景额外的未知标准会阻塞通过。新建托管项目的其他业务可使用[通用验收用例](reviewed-acceptance.md)。门店固定检查仍优先执行，已有外部仓库保留原有验收策略。平台不会从任意自然语言生成并自动执行未经审核的脚本，也不补签历史验收。
 
 ```sh
 python3 -m unittest tests.test_business_checks tests.test_business_gates tests.test_business_delivery

@@ -1,3 +1,4 @@
+import {reviewStep} from "./acceptance-review.js";
 import {holdsCompletion} from "./business-gate.js";
 import {searchable} from "./navigation.js";
 
@@ -62,6 +63,11 @@ function continuations(workspace, observations, items) {
     const source = `requirements/${encodeURIComponent(req.id)}/${row.version}`;
     if (occupied.has("#"+source)) continue;
     let path = source, detail = "需求已确认，待准备交付", action = "准备交付";
+    const acceptance=reviewStep(req,latest);
+    if(!row.run && acceptance){
+      detail="业务验收用例 · "+acceptance.label;
+      action="查看用例";
+    }
     if (row.run) {
       const run = workspace.runs?.[row.run];
       path = "delivery/"+encodeURIComponent(row.run);

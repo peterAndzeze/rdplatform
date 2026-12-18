@@ -40,7 +40,7 @@ class HttpTests(unittest.TestCase):
     def test_public_shell_serves_navigation_and_flow_assets_without_a_session(self):
         with self.get("/doc-shell.html") as page:
             html = page.read().decode()
-        for module in ("workspace", "journey", "product-space", "business-gate"):
+        for module in ("workspace", "journey", "product-space", "business-gate", "acceptance-review"):
             self.assertIn(f'/{module}.css', html)
             for extension, mime in (("js", "javascript"), ("css", "text/css")):
                 with self.get(f"/{module}.{extension}") as resource:

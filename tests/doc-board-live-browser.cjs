@@ -180,17 +180,23 @@ async function reopen(page){
   await b.setViewportSize({width:1440,height:930});
 
   phase="同一属性冲突时保留双方内容";
-  const both=gate(), authors=new Set();
+  const both=gate(), received=gate(), authors=new Set(), start=proof.saves.length;
+  // Response order is independent of the server's commit order.
+  after=async()=>{if(proof.saves.length===start+2) received.resolve();};
   before=async who=>{authors.add(who);if(authors.size===2)both.resolve();await both.wait;};
   await Promise.all([edit(a,2,"财务确认"),edit(b,2,"风控审查")]);
   const conflict=await Promise.race([a,b].map(async(page,i)=>{
     await button(page,"live").filter({hasText:/冲突/}).waitFor();
     return i;
   }));
-  before=null;
+  await Promise.race([received.wait,a.waitForTimeout(11500).then(()=>{throw Error("未收到两端的保存回执")})]);
+  before=after=null;
   const draft=[a,b][conflict],serverDoc=await read();
   assert.equal(serverDoc.version,9);
-  assert.equal(proof.saves.at(-1).status,409);
+  const saves=proof.saves.slice(start).sort((x,y)=>x.who-y.who);
+  assert.deepEqual(saves.map(r=>[r.who,r.from,r.status]),[
+    [0,8,conflict===0?409:200],[1,8,conflict===1?409:200]]);
+  assert.equal(saves[1-conflict].to,9);
   assert.equal(await node(draft,2).locator("title").textContent(),["财务确认","风控审查"][conflict]);
   assert.equal(serverDoc.blocks[0].drawing.nodes[1].label,["风控审查","财务确认"][conflict]);
   await shot(draft,"conflict");

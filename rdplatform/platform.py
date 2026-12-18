@@ -20,18 +20,18 @@ from .git_workspace import GitWorkspace, segment
 from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
-from . import business_gates, github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
+from . import acceptance_reviews, business_gates, github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
 from . import alert_delivery, subscription_monitor, documents, manual_completion, document_review
 from . import product_teams, team_rules, rule_code, rule_conflicts, cross_retest, delivery_metrics, iteration, release_evidence, service_catalog, service_map, service_rollout, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
-from .models import configured_models, is_local, is_remote, probe_model
+from .models import QWEN_ID, QWEN_MODEL, configured_models, is_local, is_remote, probe_model
 from .store import Store
 from .tracked import RepoBinding, TrackedDelivery, configured_integrations, default_bindings, default_integrations
 
 
 EDITOR = {
-    *rule_code.ACTIONS, product_teams.PREVIEW, product_teams.LIBRARY, product_teams.SAVE, product_teams.DRAFT,
+    *rule_code.ACTIONS, *acceptance_reviews.ACTIONS, product_teams.PREVIEW, product_teams.LIBRARY, product_teams.SAVE, product_teams.DRAFT,
     team_rules.RESOLVE, team_rules.PROPOSE,
     manual_completion.COMPLETE,
     alert_delivery.ACK,
@@ -336,8 +336,7 @@ class Platform:
             if (product_project["mode"] == "new" and product_project.get("delivery_repositories_accessible")
                     and req.get("revisions")):
                 requirements[key] = {**req, "revisions": [
-                    dict(revision, business_plan=plan) if (plan := business_gates.preview(state, req, revision))
-                    else revision for revision in req["revisions"]]}
+                    business_gates.revision_view(state, actor, req, revision) for revision in req["revisions"]]}
         visible_followups = {}
         for stored in state["runs"].values():
             if not (stored.get("workflow") or {}).get("template"):
@@ -542,6 +541,10 @@ class Platform:
             return cross_retest.apply(self, actor, action, payload)
         if action in rule_code.ACTIONS:
             return rule_code.apply(self, actor, action, payload)
+        if action == acceptance_reviews.GENERATE:
+            return acceptance_reviews.generate(self, actor, payload)
+        if action == acceptance_reviews.REVIEW:
+            return acceptance_reviews.review(self, actor, payload)
         if action == product_teams.DRAFT:
             from . import team_drafting
             return team_drafting.generate(self, actor, payload)
@@ -912,6 +915,10 @@ class Platform:
                 raise PlatformError("已有交付使用另一份固定设计", 409)
             return run
         design = requirement_design.for_delivery(state, req, payload)
+        if req.get("active") is not None and state["projects"][req["project"]].get("mode") == "new":
+            selected = ([task["repo"] for task in design["tasks"]] if design is not None
+                        else access.project_repositories(state["projects"][req["project"]]))
+            business_gates.require_approval(state, req, selected)
         if design is None:
             run = self.tracked.start(state, req, payload)
         else:
@@ -938,6 +945,12 @@ class Platform:
                 raise PlatformError("仓库依赖必须沿用交付冻结的设计", 409)
             payload = {**payload, "dependencies": requirement_design.dependency_text(design)}
         configuration = self.development.configure(state["workspace"], run, payload)
+        policy = run.get(business_gates.POLICY, {})
+        if configuration and policy.get("plan", {}).get("review_sha256"):
+            model = configuration["model"]
+            if (model.get("id") != QWEN_ID or model.get("destination") != "local"
+                    or model.get("transport") != "managed-qwen" or model.get("model") != QWEN_MODEL):
+                raise PlatformError("已复核的业务用例仅支持受管本机 Qwen 自动开发和返修。", 403)
         if publish:
             if not configuration:
                 raise PlatformError("远程 PR 需要已冻结的自动开发配置", 409)

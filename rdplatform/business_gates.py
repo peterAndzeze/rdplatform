@@ -4,7 +4,7 @@ import json
 from copy import deepcopy
 from hashlib import sha256
 
-from . import access, business_checks
+from . import acceptance_examples, acceptance_reviews, access, business_checks
 from .coordination import commit_group
 from .domain import now
 
@@ -21,7 +21,26 @@ def _digest(data):
 def preview(state, requirement, revision):
     project = state["projects"][requirement["project"]]
     if project.get("mode") == "new" and isinstance(revision.get("source"), str):
-        return business_checks.compile_plan(requirement, revision, access.project_repositories(project))
+        return (acceptance_reviews.approved_plan(state, requirement, revision)
+                or business_checks.compile_plan(requirement, revision, access.project_repositories(project)))
+
+
+def revision_view(state, actor, req, rev):
+    plan = preview(state, req, rev)
+    if plan and plan["profile"] != acceptance_examples.PROFILE:
+        return dict(rev, business_plan=plan)
+    review = acceptance_reviews.view(state, actor, req, rev)
+    if not review:
+        return rev
+    return {**rev, "acceptance_review": review, **({"business_plan": plan} if plan else {})}
+
+
+def require_approval(state, req, repositories):
+    rev = next(r for r in req["revisions"] if r["number"] == req["active"])
+    plan = preview(state, req, rev)
+    if plan and plan["profile"] != acceptance_examples.PROFILE:
+        return  # Preserve the mandatory built-in checks, including their blocked states.
+    acceptance_reviews.require_approval(state, req, rev, repositories)
 
 
 def _policy(state, run):
@@ -51,7 +70,8 @@ def valid_policy(state, run):
     if POLICY not in run:
         return RECEIPTS not in run
     try:
-        return bool(run[POLICY] and run[POLICY] == _policy(state, run))
+        # JSON distinguishes true/false from 1/0, while Python dict equality does not.
+        return bool(run[POLICY] and _digest(run[POLICY]) == _digest(_policy(state, run)))
     except (KeyError, TypeError, StopIteration):
         return False
 
@@ -79,7 +99,8 @@ def evaluate(tracked, workspace, snapshot, is_current):
     with tracked.group_snapshot(workspace, {c["repo"]: c["commit"] for c in binding["commits"]},
                                 group=binding["group"], tasks=snapshot["tasks"]) as root:
         tracked._require_current(is_current)
-        outcome = business_checks.execute(tracked, root, policy["plan"])
+        engine = acceptance_examples if policy["plan"]["profile"] == acceptance_examples.PROFILE else business_checks
+        outcome = engine.execute(tracked, root, policy["plan"])
     tracked._require_current(is_current)
     return dict(binding, results=outcome["results"])
 
@@ -150,6 +171,29 @@ def passed(run):
         return False
 
 
+def design_rules(design, cases):
+    """Read assigned rules from the approved design, never from its Markdown rendering."""
+    by_id = {row["id"]: row for row in design["clauses"]}
+    anchors = {row["line"] for row in cases if "line" in row}
+    result = {}
+    for task in design["tasks"]:
+        repo = task["repo"]
+        lines = []
+        for key in task["items"]:
+            clause = by_id[key]
+            if repo not in clause["repos"]:
+                continue
+            # Each approved example is already supplied with its original criterion.
+            # Do not duplicate it or include examples assigned to a different repository.
+            if not any(clause["start_line"] <= line <= clause["end_line"] for line in anchors):
+                lines.append(clause["text"])
+            lines.extend(clause.get("document_notes", []))
+            if clause.get("note"):
+                lines.append(clause["note"])
+        result[repo] = "\n".join(dict.fromkeys(lines))[:1800]
+    return result
+
+
 def failure(run):
     if not run.get(POLICY) or not run.get(RECEIPTS):
         return None
@@ -160,13 +204,19 @@ def failure(run):
         return None
     findings = [{"repository": r["repo"], "diagnostic": f"{r['id']} {r['detail']}"}
                 for r in row["results"] if not r["passed"]]
+    extra = {}
+    if run[POLICY]["plan"]["profile"] == acceptance_examples.PROFILE:
+        extra = dict(cases=deepcopy(run[POLICY]["plan"]["cases"]),
+                     failed_ids=[r["id"] for r in row["results"] if not r["passed"]])
+        if design := run.get("requirement_design"):
+            extra["design_rules"] = design_rules(design, extra["cases"])
     return dict(group=row["group"], commits=row["commits"], script_sha256=row["script_sha256"],
                 suite=run[POLICY]["plan"]["profile"], failure_kind="business", passed=False, returncode=1,
-                receipt_sha256=row["digest"], output=json.dumps({"findings": findings}, ensure_ascii=False))
+                receipt_sha256=row["digest"], output=json.dumps({"findings": findings}, ensure_ascii=False), **extra)
 
 
 def matches_failure(run, candidate):
-    return bool(candidate and candidate.get("failure_kind") == "business" and candidate == failure(run))
+    return bool(candidate and candidate.get("failure_kind") == "business" and _digest(candidate) == _digest(failure(run)))
 
 
 def view(state, run):

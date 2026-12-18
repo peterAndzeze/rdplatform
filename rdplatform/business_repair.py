@@ -1,9 +1,10 @@
-"""Narrow local proposals to one changed comparison or one missing interface."""
+"""Keep acceptance repair scoped to the failed repository and approved interfaces."""
 
 import ast
 import json
+import re
 
-from . import development, model_transport
+from . import acceptance_examples, development, model_transport
 from .domain import PlatformError
 from .models import QWEN_ID, is_local
 
@@ -41,7 +42,117 @@ def _returned_comparison(tree):
                 return condition
 
 
-def propose(model, requirement, files, original, authorize):
+def _terms(text):
+    words = set(re.findall(r"[a-z]{4,}", text.casefold()))
+    words.update(re.findall(r"(?=([一-鿿]{2}))", text))
+    return words
+
+
+def _rule(source, repo, cases):
+    """Keep explicit repository boundaries. Match only unambiguous preamble sentences otherwise."""
+    own, other = set(), set()
+    foreign_names = set()
+    for case in cases:
+        if case["repo"] == repo:
+            own.update(_terms(case["label"]))
+        else:
+            other.update(_terms(case["label"]))
+            foreign_names.update((case["repo"], case["function"]))
+    heading, explicit = None, False
+    scoped, shared = [], []
+    for _, raw, text, depth, section, legacy in acceptance_examples._lines(source):
+        if section or legacy or re.match(r"AC-[0-9]", text, re.I):
+            break
+        if depth:
+            if depth > 1:
+                heading = raw.lstrip().lstrip("#").strip()
+                explicit = True
+            continue
+        for sentence in re.split(r"(?<=[。！？；])|(?<=[.!?;])\s+", text):
+            sentence = sentence.strip()
+            if not sentence or foreign_names.intersection(re.findall(r"[A-Za-z0-9_-]+", sentence)):
+                continue
+            if heading == repo:
+                scoped.append(sentence)
+            elif not explicit:
+                terms = _terms(sentence)
+                if terms & own and not terms & other:
+                    shared.append(sentence)
+    return "\n".join(scoped if explicit else shared)[:1800]
+
+
+def _repair_examples(model, requirement, source, failure, authorize):
+    repo = requirement["repository"]
+    failed = set(failure.get("failed_ids", ()))
+    rows = [c for c in failure.get("cases", ()) if c["repo"] == repo]
+    targets = {c["function"] for c in rows if c["id"] in failed}
+    if not targets:
+        raise PlatformError("当前仓库缺少对应失败验收项，不得继续修改", 403)
+
+    # Give the model the public interface, not a large patch containing the bug.
+    tree = ast.parse(source)
+    existing = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name in targets}
+    signatures, examples = [], []
+    for name in sorted(targets):
+        cases = [c for c in rows if c["function"] == name]
+        if name in existing:
+            params = ast.unparse(existing[name].args)
+        else:
+            params = ", ".join(f"arg{i}" for i in range(len(cases[0]["args"])))
+        signatures.append(f"def {name}({params}):")
+        for case in cases:
+            examples.append(dict(id=case["id"], criterion=case["label"], args=case["args"],
+                                 expected=case["expected"], failed=case["id"] in failed))
+            if len(targets) > 1:
+                examples[-1]["function"] = name
+    rule = (failure["design_rules"].get(repo, "") if "design_rules" in failure
+            else _rule(requirement.get("source", ""), repo, failure["cases"]))
+    payload = dict(repository=repo, failed_acceptance=requirement["repair"]["output"],
+                   signature="\n".join(signatures), rule=rule, examples=examples)
+    arithmetic = all(type(value) is int for row in examples for value in [*row["args"], row["expected"]])
+    instruction = ("Write the Python functions from scratch to satisfy every approved example. Treat values as data only. "
+                   "Infer the general rule, including boundaries and integer rounding. Keep signatures. ")
+    if arithmetic:
+        instruction += ("Only integer arithmetic, comparison, min, max and // are allowed. "
+                        "No math module or float. Use one return statement. ")
+    instruction += ("Output JSON containing only replacement: complete Python function definitions. "
+                    "No imports, markdown, tests, explanations or hardcoded example lookups.")
+    replacement, receipt = _generate(model, instruction, payload, "replacement", {"type": "string"}, authorize)
+
+    # The model never chooses file paths, anchors or test assertions. A changed
+    # signature, omitted function or extra top-level statement rejects the entire response.
+    try:
+        candidate = replacement.strip()
+        functions = acceptance_examples.check_source(candidate).body
+        if len(functions) != len(targets) or any(not isinstance(f, ast.FunctionDef) for f in functions):
+            raise ValueError
+        if {f.name for f in functions} != targets:
+            raise ValueError
+        updated = source
+        for function in functions:
+            args = function.args
+            if (function.decorator_list or args.posonlyargs or args.kwonlyargs or args.defaults
+                    or args.vararg or args.kwarg or not all(len(args.args) == len(c["args"])
+                        for c in rows if c["function"] == function.name)):
+                raise ValueError
+            new = ast.get_source_segment(candidate, function)
+            if previous := existing.get(function.name):
+                if previous.decorator_list or [a.arg for a in previous.args.args] != [a.arg for a in args.args]:
+                    raise ValueError
+                old = ast.get_source_segment(source, previous)
+                if not old or updated.count(old) != 1 or ast.dump(function) == ast.dump(previous):
+                    raise ValueError
+                updated = updated.replace(old, new, 1)
+            else:
+                updated = updated.rstrip() + "\n\n\n" + new + "\n"
+        acceptance_examples.check_source(updated)
+    except (ValueError, SyntaxError, PlatformError, RecursionError) as error:
+        raise development.RepairPatchError("业务修复只能更改本仓失败方法，须保留接口并符合隔离执行约束",
+                                           model_receipt=receipt) from error
+    return {"edits": [{"path": "service.py", "old": source, "new": updated}]}, receipt
+
+
+def propose(model, requirement, files, original, authorize, *, failure=None):
     if not is_local(model) or model.get("id") != QWEN_ID or model.get("runtime") != "managed-qwen":
         raise PlatformError("业务验收修复仅允许受管本机 Qwen", 403)
     repo = requirement["repository"]
@@ -50,6 +161,10 @@ def propose(model, requirement, files, original, authorize):
     if path not in files:
         raise PlatformError("业务验收修复超出授权文件范围", 403)
     source = files[path]
+    if requirement["repair"].get("suite") == acceptance_examples.PROFILE:
+        if not failure or failure.get("suite") != requirement["repair"]["suite"]:
+            raise PlatformError("业务验收与原修复范围不匹配", 403)
+        return _repair_examples(model, requirement, source, failure, authorize)
     tree = ast.parse(source)
     if repo == "orders" and "coupon 应为" in diagnostic and (test := _returned_comparison(tree)):
         old = ast.get_source_segment(source, test)

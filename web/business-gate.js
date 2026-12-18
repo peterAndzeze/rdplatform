@@ -1,3 +1,5 @@
+import {caseFacts,reviewAudit} from "./acceptance-review.js";
+
 // A business verdict always belongs to one plan, one script and one commit group.
 // Shared projections keep navigation, the workbench and the release form consistent.
 const labels={pending:"待验收",failed:"验收失败",repairing:"自动返修",blocked:"已阻塞",passed:"业务通过",stale:"回执待核对"};
@@ -82,6 +84,7 @@ function gateCase(item,revision,receipt,esc,id){
     <span class="bg-repo">${esc(item.repo)}</span><span class="bg-result">${glyph(status)}${status==="pending"?"待验证":status==="passed"?"通过":"未通过"}</span>
     ${status==="failed" && note?`<span class="bg-diagnostic">${esc(note)}</span>`:""}`;
   const body=`${status!=="failed" && note?`<p>${esc(note)}</p>`:""}
+    ${caseFacts(item,esc)}
     ${source?`<blockquote><b>原文 · 第 ${line} 行</b>${esc(source)}</blockquote>`:""}`;
   return `<details class="bg-case" data-release-evidence="${esc(id)}" data-bg-case="${esc(item.id)}" data-result="${status}">
     <summary>${text}</summary><div>${body.trim() || (result?"当前版本缺少原文定位。":"尚无本组验证记录")}</div></details>`;
@@ -153,6 +156,7 @@ export function gatePanel({req,rev,run,read=false,role,page},ui){
     ${gate?.current?`<code>${esc(gate.current.group.slice(0,14))}</code>`:""}</div>
     <p class="bg-note">${esc(note)}</p>
     ${cases.length?`<div class="bg-cases">${cases.map(c=>gateCase(c,rev,gate?.current,esc,`ac-${req.id}-${rev.number}-${c.id}`)).join("")}</div>`:""}
+    ${visible && plan.profile==="reviewed-examples/v1"?reviewAudit(rev.acceptance_review,ui):""}
     ${historyPanel(gate,run,ui)}
   </section>`;
 }

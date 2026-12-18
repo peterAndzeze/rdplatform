@@ -1,4 +1,5 @@
 import {repositoryWritePermission,runPermission} from "./access.js";
+import {reviewStep} from "./acceptance-review.js";
 import {gateState} from "./business-gate.js";
 import {teamRoute} from "./teams.js";
 
@@ -48,6 +49,14 @@ function beforeRun(data, context, selected, steps) {
     if (!edit) return back("查看需求");
     if (!here) return back(check ? "去核对" : "查看草稿");
     return check ? focus("核对规则","review") : focus("查看确认项","confirm");
+  }
+  const acceptance=reviewStep(req,rev);
+  if(acceptance){
+    const test=steps.find(s=>s.name==="test");
+    test.status=acceptance.label;
+    test.tone="attention";
+    test.path=first.path;
+    return here ? focus(acceptance.action,"acceptance") : back("查看用例");
   }
   if (review && context.page !== "teams") return jump("查看复核",steps[1].path);
   if (!here) return back("回到需求");
@@ -269,7 +278,8 @@ export function bindJourney(root) {
     const controls = {confirm:"confirm",start:"start_delivery",design:"preview_requirement_design",review:"ui:review_document_suggestions"};
     if (button) {
       const key = button.dataset.journeyGo;
-      const target = root.querySelector('.content [data-action="'+controls[key]+'"]');
+      const target = key==="acceptance" ? root.querySelector("[data-acceptance-plan]") :
+        root.querySelector('.content [data-action="'+controls[key]+'"]');
       if (!target) return;
       target.focus({preventScroll:true});
       if (key === "design" || key === "review") target.click();
