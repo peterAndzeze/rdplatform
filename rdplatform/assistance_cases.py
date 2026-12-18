@@ -4,12 +4,14 @@ from hashlib import sha256
 import json
 import re
 
-from . import acceptance_examples, model_transport, models
+from . import acceptance_examples, model_transport, models, spring_cases
 from .domain import PlatformError
 
 
 _HEADING = re.compile(r"#{1,6}\s+执行前澄清[：:]?")
 _ENTRY = re.compile(r"(待确认|已明确)\s+(AC-[0-9]{1,8})\s*[：:]\s*(.+)", re.I)
+_ORDER = ("需求", "产品", "开发", "研发", "测试")
+_ROLE = re.compile(r"(需求|产品|开发|研发|测试中|测试)\s*[：:]\s*")
 _UNAVAILABLE = "执行前澄清仅允许受管本机 Qwen，未切换到外部模型。"
 
 
@@ -18,7 +20,7 @@ def declared(source):
                                           for _, raw, *_ in acceptance_examples._lines(source))
 
 
-def _inputs(source):
+def _inputs(source, *, legacy_roles=False):
     if not declared(source):
         return [], {}
     entries, standard_lines = [], set()
@@ -41,6 +43,11 @@ def _inputs(source):
             if level:
                 standard_lines.add(line)
             continue
+        role = None
+        if not legacy_roles and (prefix := _ROLE.match(text)):
+            role, text = prefix[1], text[prefix.end():]
+            if _ROLE.match(text):
+                raise PlatformError(f"第 {line} 行请只标一个岗位。", 400)
         if match := _ENTRY.fullmatch(text):
             status, identifier, question = match[1], match[2].upper(), match[3]
         elif (text.endswith(("？", "?")) and re.search(r"\w", text)
@@ -52,7 +59,7 @@ def _inputs(source):
                 or question in seen):
             raise PlatformError(f"第 {line} 行澄清项重复、过长或正文含额外验收编号，请逐行核对。", 400)
         seen.add(question)
-        entries.append((line, raw, status, identifier, question))
+        entries.append((line, raw, status, identifier, question, role))
     if not 1 <= len(entries) <= 16:
         raise PlatformError("执行前澄清须填写 1 至 16 项。", 400)
 
@@ -60,12 +67,26 @@ def _inputs(source):
     if not criteria:
         raise PlatformError("执行前澄清需要可核对的验收标准。", 400)
     pending = []
-    for line, raw, status, identifier, question in entries:
+    for line, raw, status, identifier, question, role in entries:
         if identifier is not None and identifier not in criteria:
             raise PlatformError(f"第 {line} 行未匹配到验收标准中的 {identifier}。", 400)
         if status == "待确认":
-            pending.append(dict(criterion=identifier, question=question, line=line, text_sha256=sha256(raw.encode()).hexdigest()))
+            row = dict(criterion=identifier, question=question, line=line, text_sha256=sha256(raw.encode()).hexdigest())
+            if role == "测试中":
+                if not spring_cases.declared(source):
+                    raise PlatformError(f"第 {line} 行「测试中」需要 Spring Boot 事务验收。", 400)
+                row.update(role="测试", timing="during")
+            elif role:
+                row.update(role=role, timing="before")
+            pending.append(row)
     return pending, criteria
+
+
+def _order(row):
+    # Spring validates each whole repository in criterion source order, independent of AC numbering.
+    if row.get("timing") == "during":
+        return len(_ORDER), row["criterion_line"]
+    return _ORDER.index(row.get("role", "测试")), 0
 
 
 def _bind(pending, criteria, identifiers):
@@ -73,21 +94,27 @@ def _bind(pending, criteria, identifiers):
     for item, key in zip(pending, identifiers, strict=True):
         if not isinstance(key, str) or key not in criteria or item["criterion"] not in (None, key):
             raise ValueError
+        if item.get("timing") == "during" and key == next(iter(criteria)):
+            raise PlatformError(f"第 {item['line']} 行关联首个仓库，请改用「测试」在执行前确认。", 400)
         anchor = criteria[key]
         rows.append(dict(item, criterion=key, label=anchor["text"], criterion_line=anchor["line"],
                          criterion_sha256=anchor["text_sha256"]))
-    return rows
+    return sorted(rows, key=_order)
 
 
-def validate(source, questions):
+def validate(source, questions, *, legacy_roles=False):
     """Rebuild both anchors from the original source using only the frozen reviewed mapping."""
-    pending, criteria = _inputs(source)
+    pending, criteria = _inputs(source, legacy_roles=legacy_roles)
     try:
-        if not isinstance(questions, list) or not all(isinstance(item, dict) for item in questions):
+        if not isinstance(questions, list) or not all(
+            isinstance(row, dict) and type(row.get("line")) is int and type(row.get("criterion_line")) is int
+            for row in questions
+        ):
             raise ValueError
-        rows = _bind(pending, criteria, [item.get("criterion") for item in questions])
-        if rows != questions or any(type(row["line"]) is not int or type(row["criterion_line"]) is not int
-                                    for row in questions):
+        # Match the model's original source order, then require the exact reviewed execution order.
+        original = sorted(questions, key=lambda row: row["line"])
+        rows = _bind(pending, criteria, [item.get("criterion") for item in original])
+        if rows != questions:
             raise ValueError
         return rows
     except ValueError:

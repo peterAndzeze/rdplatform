@@ -4,6 +4,7 @@ import {assistanceCard, assistanceLink, replyBuilder, replyDialog} from "../web/
 import {reviewBody,reviewPanel} from "../web/acceptance-review.js";
 import {renderWorkbench} from "../web/workbench.js";
 import {journeyState} from "../web/journey.js";
+import {spaceContext,spacePage} from "../web/product-space.js";
 import {completionCard} from "../web/manual-completion.js";
 
 const ui={
@@ -95,4 +96,86 @@ test("复核前可检查批准范围内的求助点，拒绝把说明当作 HTML
     assert.match(html,/补发时券已过期/);
     assert.doesNotMatch(html,/<iframe>|opaque/);
   }
+});
+
+test("澄清复核与员工卡片按岗位、停靠阶段区分，导航标记本次需要处理的步骤",()=>{
+  for(const [role,stage,step,timing,title] of [
+    ["需求","product","requirement","before","需求核对"],
+    ["产品","product","team","before","产品确认"],
+    ["开发","development","development","before","开发"],
+    ["研发","review","development","before","研发联调"],
+    ["测试","test","test","before","测试执行前"],
+    ["测试","test","test","during","测试执行中"],
+  ]){
+    const {req,ask,run,data}=fixture();
+    Object.assign(ask,{role,stage,timing,employee:"内测同事"});
+    data.product_teams=[{id:"P1",projects:["P"],reviews:[{requirement:"R",version:2,role:"product"}]}];
+    const rev=req.revisions[0];rev.source="返券";
+    rev.acceptance_review={requirement:"R",version:2,status:"pending",can_review:true,repos:["coupon"],token:"opaque",
+      criteria:[{id:"AC-03",line:1,text:"返券"}],cases:[{id:"AC-03",repo:"coupon",expected:1,args:[],line:1}],
+      clarifications:[{question:ask.question,criterion:"AC-03",role,timing,label:"返券"}]};
+    for(const html of [reviewPanel(req,rev,"product",ui),reviewBody(rev,rev.acceptance_review,ui),
+      assistanceCard(run,ui),replyDialog(run,ui),assistanceLink(run,"qa",ui)]){
+      assert.ok(html.includes(title),title);
+      assert.doesNotMatch(html,/测试岗不会继续|测试岗会在原交付|undefined/);
+    }
+    const state=journeyState(data,{page:"requirements",requirement:"R",version:2});
+    assert.equal(state.next.path,"#delivery/K/section/workflow");
+    assert.equal(state.steps.find(s=>s.name===step).status,"待答复");
+    assert.equal(state.steps.find(s=>s.name==="online").status,"未放行");
+    data.actor.role="editor";data.access={effective:{P:{environments:{test:["read"]}}}};
+    assert.notEqual(journeyState(data,{page:"requirements",requirement:"R",version:2}).next.title,"答复求助");
+  }
+});
+
+test("答复前显示暂停时已对账仓库及剩余项，续跑不把暂停快照误作最终验收",()=>{
+  const {run,ask,data}=fixture();
+  Object.assign(ask,{timing:"during",progress:{checked:10,total:15,repos:["refund","stock<&"]}});
+  for(const html of [assistanceCard(run,ui),replyDialog(run,ui)]){
+    for(const part of ["已对账","10 / 15","剩余 5 项","refund","stock&lt;&amp;"])assert.ok(html.includes(part),part);
+    assert.doesNotMatch(html,/stock<&|全部通过|自动重放/);
+  }
+  for(const role of ["intake","product","engineering","qa"]){
+    const link=assistanceLink(run,role,ui);
+    assert.match(link,/已对账 10 \/ 15/);
+    assert.doesNotMatch(link,/refund|stock/);
+  }
+  const summary=renderWorkbench(data,{},ui);
+  assert.match(summary,/测试执行中/);
+  assert.doesNotMatch(summary,/refund|补发时券已过期/);
+  Object.assign(ask,{status:"resumed",can_answer:false});
+  assert.match(assistanceCard(run,ui),/暂停时/);
+  assert.doesNotMatch(assistanceCard(run,ui),/ui:answer_assistance|全部通过/);
+});
+
+test("历史记录追明岗位与对账快照，旧问题、结果未知和失效任务不冒充可恢复凭据",()=>{
+  const {run,ask}=fixture();
+  ask.history=[{criterion:"AC-01",question:"退款前提",answer:"旧结论",decision:"confirm",answered_by:"甲",role:"需求"},
+    {criterion:"AC-02",question:"库存时点",role:"测试",timing:"during",answer:"已确认",decision:"confirm",
+      progress:{checked:5,total:15,repos:["refund"]}}];
+  const html=assistanceCard(run,ui);
+  for(const p of ["需求核对","测试执行中","5 / 15","旧结论","测试执行前"])assert.ok(html.includes(p),p);
+  ask.history=[];
+  Object.assign(ask,{timing:"during",status:"stale",reason:"业务结果未知，请核对账本。",progress:{checked:16,total:15,repos:["bad"]}});
+  const stale=assistanceCard(run,ui);
+  assert.match(stale,/核对账本/);
+  assert.doesNotMatch(stale,/bad|已对账|ui:answer_assistance|剩余 -|按已审规则续跑/);
+});
+
+test("产品空间的需求和交付索引直接引导至同一岗位求助，索引不泄露答复与原问题",()=>{
+  const {data,ask}=fixture();
+  Object.assign(ask,{role:"需求",stage:"product",employee:"云溪"});
+  data.team_roles=[];
+  data.product_teams=[{id:"B",name:"履约",projects:["P"],positions:[],memory_counts:{P:0}}];
+  const render=tab=>spacePage(data,spaceContext(data,["teams","B","space","P",tab]),ui);
+  for(const tab of ["requirements","development","tests","delivery"]){
+    const html=render(tab);
+    assert.match(html,/需求核对/);
+    assert.match(html,/待负责人答复/);
+    assert.match(html,/答复求助/);
+    assert.match(html,/#delivery\/K\/section\/workflow/);
+    assert.doesNotMatch(html,/补发时券已过期/);
+  }
+  data.actor.role="viewer";
+  assert.doesNotMatch(render("development"),/需求核对|答复求助|补发时券已过期/);
 });

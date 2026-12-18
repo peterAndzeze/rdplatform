@@ -2,7 +2,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 from . import java_sandbox, spring_database, spring_receiver, spring_service
@@ -86,7 +85,8 @@ def _control(service, sandbox, url, amount):
 
 def _trial(case, service, sandbox, url, key, authorize):
     amount, fault = case["expected"], case["fault"]
-    sandbox.arm(url, key, fault)
+    sandbox.arm(url, key, fault, account=service.account if fault.startswith("timeout") else None)
+    authorize()  # Recheck after opening the witness connection and before the first write.
     e = dict(_LABELS, operation_id=key, requests=1, process_before=service.pid, restarts=0,
              intermediate_local=0, intermediate_pending=0, intermediate_external=0, rolled_back=False)
 
@@ -95,17 +95,16 @@ def _trial(case, service, sandbox, url, key, authorize):
         remote = sandbox.read(url, key)
         e.update(intermediate_local=local["local_count"], intermediate_pending=local["pending"],
                  intermediate_external=remote["external_count"])
-        return remote["attempts"]
 
     if fault.startswith("timeout"):
-        with ThreadPoolExecutor(1) as pool:
-            job = pool.submit(service.post, key, amount)
-            deadline = monotonic()+10
-            while not sandbox.read(url, key)["attempts"] and not job.done() and monotonic() < deadline:
-                sleep(.005)
-            if snapshot() != 1:
-                raise PlatformError("未捕获外部超时重试前的第一笔请求，请检查沙箱负载。")
-            job.result()
+        # The 500 ms retry can finish before Python is scheduled. Read point-in-time facts
+        # from the actual database and receiver, never infer them from the injected fault.
+        service.post(key, amount)
+        first = sandbox.first(url, key)
+        if any(first[f"{side}_total"] != first[f"{side}_count"] * amount for side in ("local", "external")):
+            raise PlatformError("首次请求金额与验收依据不一致。", 503)
+        e.update(intermediate_local=first["local_count"], intermediate_pending=first["pending"],
+                 intermediate_external=first["external_count"])
     elif fault == "duplicate":
         # The Spring controller holds all four HTTP calls at a server-side barrier.
         with ThreadPoolExecutor(4) as pool:
@@ -128,15 +127,33 @@ def _trial(case, service, sandbox, url, key, authorize):
     if e["timed_out"] not in (0, 1):
         raise PlatformError("接口超时次数异常，无法确认验收结果。")
     e["timed_out"] = bool(e["timed_out"])
+    authorize()  # Both ledger reads can block. The control is a separate business operation.
     e["control_passed"] = _control(service, sandbox, url, amount)
     return result(case, e)
+
+
+FAULT_PHASES = dict(zip(FAULTS, ("入账前超时", "入账后超时", "并发重试", "事务回滚", "服务重启")))
+PHASES = (*FAULT_PHASES.values(), "MySQL 初始化", "接口沙箱启动", "Spring Boot 编译与启动", "服务对账", "沙箱清理")
+
+
+# Persist only reviewed labels. Driver errors can contain credentials, SQL or host paths.
+ISSUES = {
+    "接收方缺少首次请求快照。": "缺少首次快照",
+    "接收方首次请求快照不可核验。": "首次快照无效",
+    "Spring Boot 提交状态与故障场景不符。": "服务响应状态异常",
+    "Spring Boot 接口断开或超时，未判定通过。": "服务请求中断",
+    "隔离 MySQL 查询失败，请核对事务和数据库授权。": "账本查询失败",
+    "inconsistent MySQL, outbox or receiver evidence": "账本数据不一致",
+    "fault not demonstrated": "故障证据不完整",
+    spring_receiver.ERROR: "接收方不可用",
+}
 
 
 class ProbeUnavailable(PlatformError):
     """Contains only a fixed checkpoint label, never SQL, process output, credentials or paths."""
 
 
-def execute(root, plan, authorize, *, workspace=None, project=None):
+def execute(root, plan, authorize, *, workspace=None, project=None, journal=None):
     from contextlib import ExitStack
     from .git_workspace import SLUG
     cases = plan.get("cases")
@@ -160,8 +177,14 @@ def execute(root, plan, authorize, *, workspace=None, project=None):
         repos.append(repo)
     if spring_service.trust_digest(versions) != plan.get("service_pins_sha256"):
         raise PlatformError("Spring Boot 服务登记已变化，需重新复核。", 409)
-    results = []
-    operations = {fault: str(uuid4()) for fault in FAULTS}
+    results = list(journal.results) if journal else []
+    limit = journal.limit if journal else len(cases)
+    start = len(results)
+    if not start <= limit <= len(cases) or start % len(FAULTS) or limit % len(FAULTS):
+        raise PlatformError("服务检查点与已审用例不匹配。")
+    if start == limit:
+        return dict(results=results)
+    operations = journal.operations if journal else {fault: str(uuid4()) for fault in FAULTS}
     phase = "MySQL 初始化"
     try:
         with ExitStack() as stack:
@@ -169,22 +192,32 @@ def execute(root, plan, authorize, *, workspace=None, project=None):
             phase = "接口沙箱启动"
             box = stack.enter_context(spring_receiver.Sandbox())
             services = {}
-            for repo in repos:
+            for repo in repos[start//len(FAULTS):limit//len(FAULTS)]:
                 authorize()
                 phase = "Spring Boot 编译与启动"
                 url = box.open()
                 service = stack.enter_context(spring_service.Service(Path(root)/repo, db.create(), url, versions=versions[repo]))
                 services[repo] = service, url
-            for case in cases:
+            for index in range(start, limit):
+                case = cases[index]
                 authorize()
+                if journal and index % len(FAULTS) == 0:
+                    phase = "服务对账"
+                    journal.begin(case["repo"])
                 service, url = services[case["repo"]]
-                phase = dict(zip(FAULTS, ("入账前超时", "入账后超时", "并发重试", "事务回滚", "服务重启")))[case["fault"]]
+                phase = FAULT_PHASES[case["fault"]]
                 results.append(_trial(case, service, box, url, operations[case["fault"]], authorize))
+                if journal and (index + 1) % len(FAULTS) == 0:
+                    phase = "服务对账"
+                    journal.commit(results[-len(FAULTS):])
             phase = "沙箱清理"
     except (OSError, ValueError, PlatformError) as error:
         if isinstance(error, PlatformError) and error.status in (401, 403):
             raise
-        raise ProbeUnavailable(f"事务沙箱未完成「{phase}」，请检查本机运行环境后复验原提交组。", 503) from error
+        failure = ProbeUnavailable(f"事务沙箱未完成「{phase}」，请检查本机运行环境后复验原提交组。", 503)
+        failure.phase = phase
+        failure.issue = ISSUES.get(str(error))
+        raise failure from error
     return dict(results=results)
 
 

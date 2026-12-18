@@ -12,7 +12,7 @@ from time import time
 from uuid import uuid4
 
 from . import (
-    access, assistance, business_gates, delivery_trace, dispatch_maintenance, handoff, improvement_events, managed_development, model_approvals, native_recovery,
+    access, assistance, assistance_ledger, business_gates, delivery_trace, dispatch_maintenance, handoff, improvement_events, managed_development, model_approvals, native_recovery,
     precheck_diagnostics, precheck_skills, quality_gate_skills, quality_gates, quality_scan,
     iteration, record_fields, recovery_improvements, release_access, release_evidence, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
@@ -273,7 +273,7 @@ def public(workflow):
         return public_stages
 
     result = {key: value for key, value in workflow.items()
-              if key not in {assistance.RECORDS, "initiator", "committer", "repair_authority", "remote_authority", "remote_employee", "repairs",
+              if key not in {assistance.RECORDS, assistance_ledger.KEY, "initiator", "committer", "repair_authority", "remote_authority", "remote_employee", "repairs",
                              "quality_authority", "quality_source", "quality_retry"}}
     if "repairs" in workflow:
         result["repairs"] = [{key: value for key, value in row.items() if key != "authorization"}
@@ -305,7 +305,9 @@ def _new_round(workflow):
     outcome = "superseded" if workflow["status"] == "active" else workflow["status"]
     workflow["history"].append({"round": workflow["round"], "status": outcome, "stages": stages})
     workflow.update(round=workflow["round"] + 1, status="active", stages=_stages(workflow["definition"]), code_revision=None)
-    workflow["stages"][0] = deepcopy(stages[0])
+    workflow.pop(assistance_ledger.KEY, None)
+    if not any(r["stage"] == "product" for r in workflow.get(assistance.RECORDS, ())):
+        workflow["stages"][0] = deepcopy(stages[0])
 
 
 def _active_repair(flow):
@@ -672,7 +674,7 @@ class Dispatcher:
             self._accept(state, run, index, step, employee)
             reassigned = True
 
-        if step["id"] == "test" and assistance.pause(db, state, run, step, _actor(employee, state["workspace"])):
+        if assistance.pause(db, state, run, step, _actor(employee, state["workspace"])):
             return True, None
         if status == "waiting_evidence":
             completed, job = self._complete_development(state, run, step)
@@ -760,8 +762,10 @@ class Dispatcher:
             snapshot["iteration_plan"] = deepcopy(run["iteration_plan"])
         if business_gates.POLICY in run:
             snapshot[business_gates.POLICY] = deepcopy(run[business_gates.POLICY])
-            if stage == "test" and (digest := assistance.proof(run)):
+            if stage == "test" and (digest := assistance.proof(run, partial=True)):
                 snapshot["assistance_sha256"] = digest
+                if assistance_ledger.current(run):
+                    snapshot["resume_business"] = True
         if "quality_policy" in run:
             snapshot["quality_policy"] = run["quality_policy"]
         if (flow.get("development") or {}).get("remote_pr"):
@@ -987,7 +991,7 @@ class Dispatcher:
     @contextmanager
     def _model_send(self, job, repo, base, requirement, files):
         def check(db, state):
-            run = self._leased_run(state, job)
+            run = self._leased_execution(db, state, job)
             if run is None:
                 raise PlatformError("员工授权已变化，无法向外部模型发送源码")
             approval = self._model_authority(db, state, run)
@@ -1020,8 +1024,8 @@ class Dispatcher:
     def _candidate_write(self, job):
         with self.store.transaction() as db:
             state = self.store.load(db, job.workspace)
-            run = self._leased_run(state, job)
-            if run is None or not remote_authorized(db, state, run):
+            run = self._leased_execution(db, state, job)
+            if run is None:
                 raise PlatformError("需求版本或员工授权已变化，无法写入候选提交")
             self._model_authority(db, state, run)
             yield
@@ -1037,8 +1041,8 @@ class Dispatcher:
             return True
         with self.store.transaction() as db:
             state = self.store.load(db, job.workspace)
-            run = self._leased_run(state, job)
-            if run is None or not remote_authorized(db, state, run):
+            run = self._leased_execution(db, state, job)
+            if run is None:
                 return False
             self._model_authority(db, state, run)
             self._check_repair_scope(state, run)
@@ -1084,7 +1088,7 @@ class Dispatcher:
             improvement_events.note_remote_ci(state, run, ci_observations)
             if job.stage == "review":
                 self._finish_review(db, state, run, step, receipts, error, employee)
-            elif assistance.finished(state, run, receipts):
+            elif assistance.finished(db, state, run, step, employee, receipts):
                 self._finish_tests(db, state, run, step, receipts, error, employee)
             self.store.save(db, job.workspace, state)
             return True
@@ -1352,8 +1356,8 @@ class Dispatcher:
     def _remote_current(self, job):
         with self.store.transaction() as db:
             state = self.store.load(db, job.workspace)
-            run = self._leased_run(state, job)
-            if run is None or not remote_authorized(db, state, run):
+            run = self._leased_execution(db, state, job)
+            if run is None:
                 raise PlatformError("需求版本、员工或发起人授权已变化，已停止远程交付", 403)
             self._job_step(run, job)["lease"]["until"] = time() + LEASE_SECONDS
             self.store.save(db, job.workspace, state)
@@ -1364,8 +1368,8 @@ class Dispatcher:
         failure = None
         with self.store.transaction() as db:
             state = self.store.load(db, job.workspace)
-            run = self._leased_run(state, job)
-            if run is None or not remote_authorized(db, state, run):
+            run = self._leased_execution(db, state, job)
+            if run is None:
                 raise PlatformError("需求版本、员工或发起人授权已变化，已停止远程写入", 403)
             flow = run["workflow"]
             if flow["development"]["remote_pr"] != remote_pr.plan(self.tracked, job.workspace, run["tasks"]):
@@ -1416,8 +1420,8 @@ class Dispatcher:
     def _wait_for_ci(self, job, pending, observations):
         with self.store.transaction() as db:
             state = self.store.load(db, job.workspace)
-            run = self._leased_run(state, job)
-            if run is None or not remote_authorized(db, state, run):
+            run = self._leased_execution(db, state, job)
+            if run is None:
                 return
             if (repair := _active_repair(run["workflow"])) and not _repair_authorized(db, state, run, repair):
                 return
@@ -1440,6 +1444,54 @@ class Dispatcher:
                 delay = CI_FAILURE_RECHECK_SECONDS if isinstance(pending, remote_pr.CIFailed) else CI_RECHECK_SECONDS
             step.update(status="waiting_ci", detail=detail, retry_at=time() + delay)
             self.store.save(db, job.workspace, state)
+
+    def _journal(self, job, template=None):
+        """Open a verified prefix. Reservations and completions share the lease transaction."""
+        def persist(digest, repo, rows, limit):
+            with self.store.transaction() as db:
+                state = self.store.load(db, job.workspace)
+                run = self._leased_execution(db, state, job)
+                if run is None or limit != assistance.limit(run):
+                    raise PlatformError(assistance.STALE, 403)
+                updated = assistance_ledger.write(run, digest, repo, rows, limit)
+                self.store.save(db, job.workspace, state)
+                return updated
+
+        with self.store.transaction() as db:
+            state = self.store.load(db, job.workspace)
+            run = self._leased_execution(db, state, job)
+            if run is None or job.stage != "test" or not job.snapshot.get("assistance_sha256"):
+                raise PlatformError(assistance.STALE, 403)
+            scope = assistance._scope(db, state, run, self._job_step(run, job))
+            data = assistance_ledger.open_book(run, scope, template)
+            self.store.save(db, job.workspace, state)
+            return assistance_ledger.Book(data, assistance.limit(run), persist)
+
+    def _evaluate_business(self, job, is_current, outcome=None):
+        journal = None
+        if job.snapshot.get("assistance_sha256"):
+            plan = job.snapshot[business_gates.POLICY]["plan"]
+            if plan["profile"] == business_gates.spring_sandbox.PROFILE:
+                journal = self._journal(job, outcome)
+                outcome = journal.template
+            else:
+                with self.store.transaction() as db:
+                    state = self.store.load(db, job.workspace)
+                    run = self._leased_execution(db, state, job)
+                    if run is None:
+                        raise PlatformError(assistance.STALE)
+                    assistance.mark_started(run)
+                    self.store.save(db, job.workspace, state)
+        try:
+            extra = {"journal": journal} if journal else {}
+            outcome["business_gate"] = business_gates.evaluate(self.tracked, job.workspace, job.snapshot, is_current, **extra)
+        except business_gates.spring_sandbox.ProbeUnavailable as error:
+            outcome.update(business_gate=None, sandbox_error=str(error), sandbox_phase=getattr(error, "phase", None),
+                           sandbox_issue=getattr(error, "issue", None))
+        except PlatformError:
+            # Never infer success from a transport failure or an incomplete ledger.
+            outcome["business_gate"] = None
+        return outcome
 
     def _execute_job(self, job, slot, *, ci_observations=None):
         def is_current():
@@ -1470,6 +1522,10 @@ class Dispatcher:
             remote_ci = self._verify_remote_ci(job, ci_observations) if job.snapshot.get("remote_pr") else None
             result = self.tracked.integrate(job.workspace, job.snapshot, slot, is_current=is_current) if job.snapshot.get("commit_group") else {"passed": True}
             return {**result, "remote_ci": remote_ci} if remote_ci else result
+        if job.snapshot.get("resume_business"):
+            if job.snapshot.get("remote_pr"):
+                self._verify_remote_ci(job, ci_observations)
+            return self._evaluate_business(job, is_current)
         results = self.tracked.verify(job.workspace, job.snapshot, lock_fds=slot, is_current=is_current)
         remote_ci = self._verify_remote_ci(job, ci_observations) if job.snapshot.get("remote_pr") and all(row["passed"] for row in results) else None
         group = job.snapshot.get("commit_group")
@@ -1491,21 +1547,7 @@ class Dispatcher:
             snapshot = {**job.snapshot, "commit_group": quality_gates.group(job.workspace, job.snapshot)}
             outcome["quality_gate"] = quality_scan.scan(self.tracked, job.workspace, snapshot, is_current=is_current)
         if business and group and (outcome.get("integration") or {}).get("passed"):
-            if job.snapshot.get("assistance_sha256"):
-                with self.store.transaction() as db:
-                    state = self.store.load(db, job.workspace)
-                    run = self._leased_execution(db, state, job)
-                    if run is None:
-                        raise PlatformError(assistance.STALE)
-                    assistance.mark_started(run)
-                    self.store.save(db, job.workspace, state)
-            try:
-                outcome["business_gate"] = business_gates.evaluate(self.tracked, job.workspace, job.snapshot, is_current)
-            except business_gates.spring_sandbox.ProbeUnavailable as error:
-                outcome.update(business_gate=None, sandbox_error=str(error))
-            except PlatformError:
-                # Preserve the template receipts, but never infer business success or a repair from runner errors.
-                outcome["business_gate"] = None
+            return self._evaluate_business(job, is_current, outcome)
         return outcome
 
     def tick(self, *, client=None):

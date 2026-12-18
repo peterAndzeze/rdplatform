@@ -20,7 +20,7 @@ import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats
 import {workspaceShell, icon, contextProject, openNavigator, bindSections} from "./workspace.js";
 import {spacePage, spaceContext, spaceLink, mountSpace, productTrail} from "./product-space.js";
 import {openReview,requiresCases,reviewPanel,transactionPaths,transactionPlan,transactionSpec,springPlan} from "./acceptance-review.js";
-import {assistanceCard,assistanceLink,needsAssistance,openAnswer} from "./assistance.js";
+import {assistanceCard,assistanceLink,assistanceSummary,needsAssistance,openAnswer} from "./assistance.js";
 import {businessFailure,filterScenarios,gateBadge,gatePanel,gateSummary,holdsCompletion} from "./business-gate.js";
 import {renderJourney, bindJourney} from "./journey.js";
 import {searchable, filterList, deliverySections} from "./navigation.js";
@@ -526,7 +526,7 @@ function trackedLinks() {
   if (!runs.length) return "";
   return card("真实工程交付", searchable("runs-query", "搜索交付名称或需求编号", runs.map((run) =>
     `<div data-list-row class="rail-item"><h3>${esc(data.requirements[run.requirement].title)}</h3>
-      <p>${esc(run.requirement)} · v${run.version} · ${gateBadge(run) || completionLabel(run) || releaseVerdict(run, badge)}</p>
+      <p>${esc(run.requirement)} · v${run.version} · ${needsAssistance(run)?esc(assistanceSummary(run)):gateBadge(run) || completionLabel(run) || releaseVerdict(run, badge)}</p>
       ${btn(needsAssistance(run)?"查看员工求助":"查看真实交付", "ui:open_tracked", {key: run.key}, "small")}</div>`).join("")));
 }
 
@@ -1412,7 +1412,7 @@ function employeeDispatch(deliveries) {
   const rows = deliveries.flatMap((run) => {
     const step = run.workflow.stages.find((stage) => stage.status !== "completed");
     if(step && needsAssistance(run) && runPermission(data,run,"test","read"))
-      return [[dispatchRunLink(run),esc(step.role),assistanceLink(run,null,caseUI())]];
+      return [[dispatchRunLink(run),esc(run.assistance.role||step.role),assistanceLink(run,null,caseUI())]];
     const recoveryBlocked = run.workflow.status === "blocked" && recoveryBlocksOrdinaryRetry(step);
     if (!step || (run.workflow.status !== "active" && !recoveryBlocked)) return [];
     const status = step.status === "queued" ? "等待派发" : badge("flow_" + step.status);
@@ -3426,7 +3426,7 @@ function visibleWorkflowRuns(workspace) {
     return [notices,workspace.workbench, ...Object.values(workspace.runs).filter((run) => run.kind !== "tracked")];
   }
   const key = pathParts()[1];
-  const summaries = key ? [] : Object.values(workspace.runs).filter(r => r.completion||r.assistance).map(r => [r.key, r.status, r.completion, r.assistance?.status]);
+  const summaries = key ? [] : Object.values(workspace.runs).filter(r => r.completion||r.assistance).map(r => [r.key, r.status, r.completion, r.assistance?.id, r.assistance?.status]);
   const run = key ? workspace.runs[key] : Object.values(workspace.runs)
     .filter((item) => item.kind !== "tracked").sort((a, b) => b.version - a.version)[0];
   if (!run) return summaries;

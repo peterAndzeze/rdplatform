@@ -101,7 +101,7 @@ def _binding(run):
                 script_sha256=policy["plan"]["script_sha256"])
 
 
-def evaluate(tracked, workspace, snapshot, is_current):
+def evaluate(tracked, workspace, snapshot, is_current, *, journal=None):
     policy = snapshot[POLICY]
     if policy["plan"]["blocked"] or policy["workspace"] != workspace or policy["key"] != snapshot["key"]:
         return None
@@ -118,7 +118,7 @@ def evaluate(tracked, workspace, snapshot, is_current):
         engine = REVIEWED.get(policy["plan"]["profile"], business_checks)
         if engine is spring_sandbox:
             outcome = engine.execute(root, policy["plan"], lambda: tracked._require_current(is_current),
-                                     workspace=workspace, project=policy["project"])
+                                     workspace=workspace, project=policy["project"], **({"journal":journal} if journal else {}))
         else:
             outcome = engine.execute(tracked, root, policy["plan"])
     tracked._require_current(is_current)

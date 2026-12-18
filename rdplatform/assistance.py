@@ -1,10 +1,11 @@
-"""Durable, version-scoped questions between a successful review and the first test effect."""
+"""Durable, version-scoped questions at authorized handoffs and service boundaries."""
 from hashlib import sha256
 import json
 import re
 from time import time
 from uuid import uuid4
 
+from . import assistance_ledger as ledger
 from . import access, acceptance_reviews, document_decisions, document_library, release_access
 from .coordination import commit_group
 from .domain import PlatformError, activity, now
@@ -60,11 +61,30 @@ def _scope(db, state, run, step):
         if (current != (req["project"], link["version"]) or document_library.is_trashed(db, state["workspace"], doc)
                 or not document_decisions.valid(db, state, state["projects"][req["project"]], link)):
             return None
-    group = commit_group(state["workspace"], run["key"], run["tasks"])
-    review = run.get("integration_review") or {}
     assignee = step["assignee"]
     employee = dict(kind="employee", id=assignee["id"], role=assignee["role"],
                     generation=access.grant_generation(state, req["project"], "employee", assignee["id"]))
+    if not _questions(run) or step["role"] != employee["role"]:
+        return None
+    if step["id"] != "test":
+        repos = access.repositories(run)
+        write = repos if step["id"] == "development" and flow.get("development") else ()
+        if not access.execution_allowed(db, state, employee, req["project"], repos=repos, write_repos=write):
+            return None
+        # Product and development are bound to bases before the commits exist.
+        # The review is bound to the commits, but cannot yet require a review receipt.
+        group = None
+        if step["id"] == "review":
+            group = commit_group(state["workspace"], run["key"], run["tasks"])
+            if not group or group != run.get("commit_group"):
+                return None
+        return _hash([state["workspace"], req["project"], run["key"], run["version"], link,
+                      run.get("requirement_design"), flow["id"], flow["round"], step["id"],
+                      flow.get("initiator"), flow.get("development"), employee, step.get("handoff"),
+                      run["business_policy"], run.get("quality_policy"), run.get("release_policy"), group,
+                      sorted((t["repo"], t["base"]) for t in run["tasks"])])
+    group = commit_group(state["workspace"], run["key"], run["tasks"])
+    review = run.get("integration_review") or {}
     if (step["id"] != "test" or step["role"] != employee["role"]
             or not access.execution_allowed(db, state, employee, req["project"], repos=access.repositories(run),
                                             environment="test", permission="test")
@@ -79,8 +99,17 @@ def _scope(db, state, run, step):
                   run["business_policy"], run.get("quality_policy"), run.get("release_policy")])
 
 
+def _stage(question):
+    return {"需求":"product", "产品":"product", "开发":"development", "研发":"review",
+            "测试":"test"}[question.get("role", "测试")]
+
+
 def _test(run):
     return next(s for s in run["workflow"]["stages"] if s["id"] == "test")
+
+
+def _active(run):
+    return next((s for s in run["workflow"]["stages"] if s["status"] != "completed"), _test(run))
 
 
 def _confirmed(row):
@@ -88,24 +117,48 @@ def _confirmed(row):
                   row["decision"], row["answer"], row["message"], row["authority"], row["answered_at"]])
 
 
+def _position(run):
+    return _hash([run.get("evidence_revision", 0), run.get("code_revision", 0), run.get("commit_group"),
+                  [t.get("change") for t in run["tasks"]]])
+
+
+def _matches(row, question):
+    return (row["stage"] == _stage(question) and row["role"] == question.get("role", "测试")
+            and row.get("timing", "before") == question.get("timing", "before")
+            and row["question"] == question["question"] and row["criterion"] == question["criterion"]
+            and row["rule"] == question["label"])
+
+
 def valid(db, state, run):
-    """Called at the answer, claim, renew and commit boundaries, inside the same SQLite transaction."""
+    """Re-evaluate every handoff, including the grant generations of prior roles."""
     records = _current(run)
-    if not records:
+    journal = ledger.current(run)
+    if not records and journal is None:
         return True
     try:
-        scope = _scope(db, state, run, _test(run))
         owners = _responsible(db, state)
-        if not scope:
-            return False
+        scopes = {}
+        stages = {s["id"]:s for s in run["workflow"]["stages"]}
+        if journal is not None:
+            scopes["test"] = _scope(db, state, run, stages["test"])
+            if not ledger.verify(run, scopes["test"]):
+                return False
         for i, row in enumerate(records):
             question = _questions(run)[i]
-            if (row["checkpoint"] != scope or row["index"] != i+1
-                    or row["question"] != question["question"] or row["criterion"] != question["criterion"]
-                    or row["rule"] != question["label"]):
+            stage = _stage(question)
+            if stage not in scopes:
+                scopes[stage] = _scope(db, state, run, stages[stage])
+            if (not scopes[stage] or row["checkpoint"] != scopes[stage] or row["index"] != i+1
+                    or not _matches(row, question)):
                 return False
+            if row["status"] in {"waiting", "answered"}:
+                if (row is not records[-1] or _active(run)["id"] != stage
+                        or row.get("position", _position(run)) != _position(run)):
+                    return False
+                if row.get("timing") == "during" and row.get("progress") != ledger.progress(run):
+                    return False
             if row["status"] == "waiting":
-                return row is records[-1] and any(owners.get(k) == v for k, v in row["owners"].items())
+                return any(owners.get(k) == v for k, v in row["owners"].items())
             authority = row["authority"]
             if (row["status"] not in {"answered", "resumed"} or row["decision"] != "confirm"
                     or row["confirmation"] != _confirmed(row)
@@ -118,23 +171,24 @@ def valid(db, state, run):
         return False
 
 
-def proof(run):
-    """Reconstruct the decision digest for the business receipt without exposing private answers."""
+def proof(run, *, partial=False):
+    """Only the execution lease may carry a prefix. Completion requires every answer."""
     if not (questions := _questions(run)):
         return None
     rows = _current(run)
     if len(rows) != len(questions):
-        raise ValueError("missing assistance")
-    for i, (row, question) in enumerate(zip(rows, questions, strict=True)):
+        if not partial or len(rows) > len(questions) or any(
+                q.get("timing") != "during" for q in questions[len(rows):]):
+            raise ValueError("missing assistance")
+    for i, row in enumerate(rows):
         if (row["status"] != "resumed" or row["decision"] != "confirm" or row["index"] != i+1
-                or row["confirmation"] != _confirmed(row) or row["question"] != question["question"]
-                or row["criterion"] != question["criterion"]):
+                or row["confirmation"] != _confirmed(row) or not _matches(row, questions[i])):
             raise ValueError("unconfirmed assistance")
     return _hash([r["confirmation"] for r in rows])
 
 
 def stop(state, run, reason=STALE):
-    flow, step = run["workflow"], _test(run)
+    flow, step = run["workflow"], _active(run)
     if records := _current(run):
         records[-1].update(status="stale", reason=reason)
     step.pop("lease", None)
@@ -151,16 +205,15 @@ def guard(db, state, run):
         return False, None
     if flow["status"] not in {"active", WAIT}:
         return
-    if records := _current(run):
-        row = records[-1]
+    records, book = _current(run), ledger.current(run)
+    if records or book is not None:
         if not valid(db, state, run):
             stop(state, run)
             return True, None
         if flow["status"] == WAIT:
             return False, None
-        # Once external effects might have happened, an expired lease must never trigger automatic replay.
         lease = _test(run).get("lease", {})
-        if row.get("executing") and lease.get("until", 0) <= time():
+        if ((records and records[-1].get("executing")) or (book and book["inflight"])) and lease.get("until", 0) <= time():
             stop(state, run, UNKNOWN)
             return True, None
     elif flow["status"] == WAIT:
@@ -168,45 +221,71 @@ def guard(db, state, run):
         return True, None
 
 
+def limit(run):
+    n = len(_current(run))
+    questions = _questions(run)
+    if n == len(questions):
+        return len(run["business_policy"]["plan"]["cases"])
+    return ledger.boundary(run, questions[n])
+
+
 def pause(db, state, run, step, employee):
-    if step["id"] != "test" or not (questions := _questions(run)):
+    questions = _questions(run)
+    if not questions:
         return False
     flow = run["workflow"]
     previous = _current(run)
-    if len(previous) == len(questions):
-        if previous[-1]["status"] == "waiting":
-            return True
-        if previous[-1]["status"] == "answered":
-            previous[-1].update(status="resumed", resumed_at=now())
-            activity(state, "测试岗从原提交组继续", previous[-1]["criterion"], run["key"], actor=employee)
+    i = len(previous)
+    if previous and previous[-1]["status"] == "answered":
+        last = previous[-1]
+        last.update(status="resumed", resumed_at=now())
+        activity(state, f"{last['role']}岗从确认处继续", last["criterion"], run["key"], actor=employee)
+    if i == len(questions):
         return False
+    item = questions[i]
+    if _stage(item) != step["id"]:
+        if step["id"] == "test":
+            stop(state, run)
+            return True
+        return False
+    timing = item.get("timing", "before")
+    progress = ledger.progress(run)
+    if timing == "during":
+        if not progress or progress["checked"] < limit(run):
+            return False
+        if progress["checked"] != limit(run):
+            stop(state, run)
+            return True
     scope = _scope(db, state, run, step)
     owners = _responsible(db, state)
     if not scope or not owners:
         stop(state, run)
         return True
-    i = len(previous)
-    if previous:
-        previous[-1].update(status="resumed", resumed_at=now())
-    item = questions[i]
-    row = dict(id="ASK-"+uuid4().hex, stage=step["id"], role=step["role"], employee=employee.name,
+    row = dict(id="ASK-"+uuid4().hex, stage=step["id"], role=item.get("role","测试"), employee=employee.name,
                round=flow["round"], index=i+1, total=len(questions), criterion=item["criterion"],
                question=item["question"], rule=item["label"], opened_at=now(), status="waiting", reason="",
-               owners=owners, checkpoint=scope, group=run["commit_group"]["id"])
+               timing=timing, position=_position(run), owners=owners, checkpoint=scope,
+               group=(run.get("commit_group") or {}).get("id",""))
+    if progress:
+        row["progress"] = progress
     flow.setdefault(RECORDS, []).append(row)
     flow["status"] = WAIT
     for key in ("lease", "executor", "queued_at", "lock_retry_at", "retry_at"):
         step.pop(key, None)
     step.update(status=WAIT, detail="正在等待负责人核对验收依据，已释放执行资源")
-    activity(state, "测试岗发起求助", f"{item['criterion']} · 等待负责人答复", run["key"], actor=employee)
+    activity(state, f"{row['role']}岗发起求助", f"{item['criterion']} · 等待负责人答复", run["key"], actor=employee)
     return True
 
 
 def authorize_job(db, state, run, job):
-    if job.stage != "test" or not (_questions(run) or job.snapshot.get("assistance_sha256")):
+    if not (_questions(run) or job.snapshot.get("assistance_sha256") or _current(run)):
         return True
     try:
-        return valid(db, state, run) and job.snapshot.get("assistance_sha256") == proof(run)
+        if not valid(db, state, run):
+            return False
+        if job.stage != "test":
+            return all(r["status"] == "resumed" for r in _current(run))
+        return job.snapshot.get("assistance_sha256") == proof(run, partial=True)
     except (KeyError, ValueError, TypeError):
         return False
 
@@ -219,13 +298,35 @@ def mark_started(run):
     row["executing"] = now()
 
 
-def finished(state, run, outcome):
-    rows = _current(run)
-    if rows and rows[-1].get("executing"):
-        if not isinstance(outcome, dict) or not outcome.get("business_gate"):
-            stop(state, run, UNKNOWN)
+def finished(db, state, run, step, employee, outcome):
+    rows, data = _current(run), ledger.current(run)
+    if data or (rows and rows[-1].get("executing")):
+        from .spring_sandbox import ISSUES, PHASES
+        phase = outcome.get("sandbox_phase") if isinstance(outcome, dict) else None
+        issue = outcome.get("sandbox_issue") if isinstance(outcome, dict) else None
+        context = f"中断阶段「{phase}」。" if phase in PHASES else ""
+        if issue in ISSUES.values():
+            context += issue + "。"
+        result = outcome.get("business_gate") if isinstance(outcome, dict) else None
+        if result is None and data and ledger.allow_recovery(data):
+            reason = f"已对账 {len(data['results'])} 项，将从安全检查点恢复"
+            reason = context + reason
+            step.pop("executor", None)
+            step.update(status="queued", queued_at=now(), detail=reason)
+            activity(state, "已安排对账恢复", reason, run["key"], actor=employee)
             return False
-        rows[-1].pop("executing")
+        if not isinstance(result, dict) or (data and (data["inflight"] or data["results"] != result.get("results")
+                                    or len(data["results"]) != limit(run))):
+            stop(state, run, context + UNKNOWN)
+            return False
+        if data:
+            if len(rows) < len(_questions(run)):
+                if not pause(db, state, run, step, employee):
+                    stop(state, run)
+                return False
+            run["workflow"].pop(ledger.KEY)
+        else:
+            rows[-1].pop("executing")
     return True
 
 
@@ -259,7 +360,7 @@ def answer(db, state, run, actor, payload):
         raise PlatformError("该求助已处理或失效，请刷新交付。")
     if not valid(db, state, run):
         raise PlatformError(STALE, 403)
-    step = _test(run)
+    step = _active(run)
     if step["status"] != WAIT or step.get("lease"):
         raise PlatformError(STALE)
     row.update(answer=answer_text, decision=decision, answered_at=now(), answered_by=actor.name, message=message,
@@ -272,7 +373,7 @@ def answer(db, state, run, actor, payload):
     else:
         row.update(status="answered")
         flow["status"] = "active"
-        step.update(status="queued", queued_at=now(), detail="负责人已确认原依据，等待测试岗继续")
+        step.update(status="queued", queued_at=now(), detail=f"负责人已确认原依据，等待{row['role']}岗继续")
     activity(state, "负责人已确认原依据" if decision == "confirm" else "负责人要求修订规则",
              row["criterion"], run["key"], actor=actor)
     return dict(result, duplicate=False)
@@ -285,7 +386,7 @@ def view(db, state, run, actor):
                                      repos=access.repositories(run), environment="test"):
         return None
     def public(row):
-        return {k: v for k, v in row.items() if k not in {"message", "authority", "owners", "executing", "checkpoint"}}
+        return {k: v for k, v in row.items() if k not in {"message", "authority", "owners", "executing", "checkpoint", "position"}}
     last = rows[-1]
     item = public(last)
     if (item["status"] in {"waiting", "answered"} and

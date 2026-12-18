@@ -6,9 +6,18 @@ const states={
 const hints={
   intake:"核对原文是否覆盖这个边界，补充条件需走需求修订。",
   product:"判断已有规则能否解答，规则变化时请发起新版本。",
-  engineering:"保留现有提交，等待规则确认，避免重复提交。",
+  engineering:"对照变更范围和仓库依赖，先核对已提交的改动。",
   qa:"保留已通过的检查，答复后核对待验证项和原提交组。"
 };
+// Only the reviewed role and pause point determine the label. Do not infer them
+// from the employee name: intake and product may share the same assignee.
+const phases={
+  需求:["需求核对","requirement"],产品:["产品确认","team"],开发:["开发执行","development"],
+  研发:["研发联调","development"],测试:["测试执行前","test"]
+};
+const phase=item=>phases[Object.hasOwn(phases,item.role)?item.role:"测试"];
+export const pauseTitle=item=>item.timing==="during"?"测试执行中":phase(item)[0];
+export const pauseStep=item=>phase(item)[1];
 const symbol=`<svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
   <path d="M21 14a4 4 0 0 1-4 4H9l-5 3v-4a4 4 0 0 1-1-3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4zM9.8 8a2.3 2.3 0 1 1 3.8 2.2c-.9.7-1.6 1-1.6 1.7M12 14.7v.05"/>
 </svg>`;
@@ -24,15 +33,32 @@ export function needsAssistance(run){
   const state=requestState(run);
   return !!state && state!=="resumed" && run.status!=="superseded";
 }
+export function assistanceSummary(run){
+  const status=requestState(run);
+  return status?pauseTitle(run.assistance)+" · "+states[status]:"";
+}
 export const canAnswer=(run,ui)=>requestState(run)==="waiting" && run.workflow?.status==="waiting_assistance" &&
   !!run.assistance.id && run.assistance.can_answer===true && ui.isOwner();
 
+// Snapshot at the pause only. Never infer completion from these counts.
+function progressAtPause(item,esc,compact=false){
+  const {checked,total,repos}=item.progress??{};
+  if(!Number.isSafeInteger(checked) || !Number.isSafeInteger(total) || checked<0 || checked>total || total<=0 ||
+    !Array.isArray(repos) || repos.some(repo=>typeof repo!=="string" || !repo.trim()))return "";
+  if(compact)return `<small>暂停时已对账 ${checked} / ${total} 项 · 剩余 ${total-checked} 项</small>`;
+  return `<div class="ask-audit">
+    <div><b>暂停时已对账 ${checked} / ${total} 项</b><span>剩余 ${total-checked} 项</span></div>
+    <progress max="${total}" value="${checked}" aria-label="暂停时已对账的用例"></progress>
+    ${repos.length?`<small>已核对仓库 ${repos.map(repo=>`<code>${esc(repo)}</code>`).join(" ")}</small>`:""}
+  </div>`;
+}
+
 export function reviewQuestions(plan,esc){
   if(!Array.isArray(plan?.clarifications) || !plan.clarifications.length)return "";
-  return `<aside class="ask-questions"><h4>测试前需负责人答复 · ${plan.clarifications.length} 项</h4>
-    ${plan.clarifications.map(item=>`<p><b>${esc(item.criterion)}${item.line?` · 原文第 ${esc(item.line)} 行`:""}</b> ${esc(item.question)}</p>
+  return `<aside class="ask-questions"><h4>需要负责人答复 · ${plan.clarifications.length} 项</h4>
+    ${plan.clarifications.map(item=>`<p><b>${pauseTitle(item)} · ${esc(item.criterion)}${item.line?` · 原文第 ${esc(item.line)} 行`:""}</b> ${esc(item.question)}</p>
       ${item.label?`<small>对应规则 · ${esc(item.label)}</small>`:""}`).join("")}
-    <p>批准用例后，测试岗会在原交付逐项求助。答复只能确认原规则或要求修订。</p></aside>`;
+    <p>请核对每个问题的发起岗位和暂停时点。批准后，员工会在对应步骤求助。</p></aside>`;
 }
 
 // The original delivery is the single action surface. Other pages link to that same checkpoint.
@@ -43,8 +69,8 @@ export function assistanceLink(run,role,ui){
   const item=run.assistance;
   const tip=status==="waiting" && Object.hasOwn(hints,role)?hints[role]:"";
   return `<a class="ask-link" href="${esc(requestPath(run))}" data-ask="${status}">
-    <span>${symbol}<b>${states[status]}</b>${esc(item.criterion)}</span>
-    <span>${esc(item.question)}${tip?`<small>${tip}</small>`:""}</span>
+    <span>${symbol}<b>${pauseTitle(item)}</b>${states[status]}</span>
+    <span>${esc(item.criterion)} · ${esc(item.question)}${progressAtPause(item,esc,true)}${tip?`<small>${tip}</small>`:""}</span>
     <strong>${canAnswer(run,ui)?"答复求助":"查看求助"} →</strong></a>`;
 }
 
@@ -66,9 +92,9 @@ export function assistanceCard(run,ui){
   const item=run.assistance;
   const history=Array.isArray(item.history)?item.history:[];
   const detail={
-    waiting:"已释放执行资源。负责人答复前，测试岗不会继续执行。",
-    answered:"已保存答复。核对当前版本、提交组和权限后才会继续。",
-    resumed:"已从原任务继续。最终结果以本次交付的测试回执为准。",
+    waiting:"已释放执行资源。请负责人核对原规则，确认后继续或退回修订。",
+    answered:"已保存答复。系统将核对输入和权限，符合条件后从原任务继续。",
+    resumed:"已从原任务继续。验收结果请查看本次交付的测试回执。",
     revision_required:"本轮不再继续。请在需求中创建新版本，重新确认并复核。",
     stale:"原求助不再接受答复。请核对当前版本与权限。"
   };
@@ -77,13 +103,15 @@ export function assistanceCard(run,ui){
     status==="revision_required"?`<a class="btn" href="#requirements/${encodeURIComponent(run.requirement)}/${run.version}">查看需求</a>`:"";
   return `<section class="ask-card" aria-label="数字员工求助" data-ask="${status}" tabindex="-1">
     <header><span class="ask-tag">${symbol}${states[status]}</span>
-      <div class="ask-line"><b>${esc(who(item.employee)||item.role)} 发起求助${order}</b>${stamp(item.opened_at,ui)}</div></header>
+      <div class="ask-line"><b>${pauseTitle(item)}${order}</b><span>${esc(who(item.employee)||item.role)} 发起</span>${stamp(item.opened_at,ui)}</div></header>
     ${context(item,esc)}
-    ${item.group?`<small class="ask-origin">测试检查点 · 第 ${esc(item.round)} 轮 · 提交组 <code title="${esc(item.group)}">${esc(item.group.slice(0,14))}</code></small>`:""}
+    ${progressAtPause(item,esc)}
+    ${item.group?`<small class="ask-origin">${esc(item.role||"测试")}检查点 · ${item.round?`第 ${esc(item.round)} 轮 · `:""}提交组 <code title="${esc(item.group)}">${esc(item.group.slice(0,14))}</code></small>`:""}
     ${answerRecord(item,ui)}
-    <footer><p>${esc(item.reason||detail[status])}</p>${controls}</footer>
-    ${history.length?`<details data-release-evidence="ask-${esc(run.key)}"><summary>此前的答复 · ${history.length} 项</summary>
-      ${history.map(row=>`<h4>${esc(row.criterion)} · ${esc(row.question)}</h4>${answerRecord(row,ui)}`).join("")}</details>`:""}
+    <footer><p>${esc(item.reason||detail[status])}${status==="waiting" && !controls?" 当前仅可查看。":""}</p>${controls}</footer>
+    ${history.length?`<details data-release-evidence="ask-${esc(run.key)}"><summary>此前的求助与答复 · ${history.length} 项</summary>
+      <ol class="ask-history">${history.map(row=>`<li><b>${pauseTitle(row)} · ${esc(row.criterion)}</b>
+        <h4>${esc(row.question)}</h4>${progressAtPause(row,esc)}${answerRecord(row,ui)}</li>`).join("")}</ol></details>`:""}
   </section>`;
 }
 
@@ -91,18 +119,19 @@ export function replyDialog(run,ui){
   if(!canAnswer(run,ui))return "";
   const {esc}=ui;
   return `<form class="ask-form" data-form="assistance" data-run="${esc(run.key)}">
-    <header><div><h2 id="dialog-title">答复数字员工</h2><small>${esc(run.requirement)} · v${esc(run.version)} · ${esc(who(run.assistance.employee)||run.assistance.role)}</small></div>
+    <header><div><h2 id="dialog-title">答复数字员工</h2><small>${esc(run.requirement)} · v${esc(run.version)} · ${pauseTitle(run.assistance)}</small></div>
       <button type="button" class="btn light" data-ask-close>取消</button></header>
     <div class="ask-scroll">${context(run.assistance,esc)}
+      ${progressAtPause(run.assistance,esc)}
       <fieldset><legend>处理方式</legend>
         <label><input type="radio" name="decision" value="confirm" required>
-          <span><b>按已审规则续跑</b><small>保留原任务和已完成步骤，重新校验权限后继续。</small></span></label>
+          <span><b>按已审规则续跑</b><small>${run.assistance.timing==="during"?"重新核对权限与回执，只继续未执行的用例。":"保留原任务和已完成步骤，重新校验权限后继续。"}</small></span></label>
         <label><input type="radio" name="decision" value="revise" required>
           <span><b>要求修订需求</b><small>停止本轮，另建需求版本并重新复核。</small></span></label>
       </fieldset>
       <label class="ask-note">答复依据或修订说明
         <textarea name="answer" required maxlength="500" rows="3" placeholder="请注明已有规则的依据，或需进一步澄清的边界。"></textarea></label>
-      <p class="ask-hint">答复仅用于本次验证，不修改已审规则，不会触发真实交易或上线。</p>
+      <p class="ask-hint">答复不改变已审规则、执行权限或上线状态。</p>
     </div>
     <footer><p role="alert" hidden></p><button type="submit" class="btn primary">提交答复</button></footer>
   </form>`;

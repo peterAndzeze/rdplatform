@@ -1,6 +1,6 @@
 import {repositoryWritePermission,runPermission} from "./access.js";
 import {reviewStep} from "./acceptance-review.js";
-import {needsAssistance,requestState} from "./assistance.js";
+import {canAnswer,needsAssistance,pauseStep,requestState} from "./assistance.js";
 import {gateState} from "./business-gate.js";
 import {teamRoute} from "./teams.js";
 
@@ -25,7 +25,7 @@ function selection(data, {requirement, version, run:key}) {
   const history = run?.status === "superseded" || (rev.status === "confirmed" && req.active !== version);
   const read = run && run.status !== "scope_limited" && runPermission(data,run,"test","read");
   const edit = full && !history && ["owner","editor"].includes(data.actor.role);
-  return {req,rev,full,run,team,review,source,history,read,edit};
+  return {req,rev,full,run,team,review,source,history,read,edit,owner:data.actor.role==="owner"};
 }
 
 const encode = encodeURIComponent;
@@ -155,12 +155,14 @@ function trackedSteps(selected, steps) {
   }
   if (needsAssistance(run)) {
     const status=requestState(run);
-    test.status={waiting:"待答复",answered:"待续跑",revision_required:"需修订",stale:"求助已失效"}[status];
-    test.tone=status==="answered"?"now":"attention";
-    test.path=workflow;
+    const paused=steps.find(s=>s.name===pauseStep(run.assistance))??dev;
+    paused.status={waiting:"待答复",answered:"待续跑",revision_required:"需修订",stale:"求助已失效"}[status];
+    paused.tone=status==="answered"?"now":"attention";
+    if(paused===test || paused===dev)paused.path=workflow;
+    for(const step of [dev,test])if(step!==paused && step.tone==="now")step.tone="idle";
     online.status="未放行";
     online.tone="idle";
-    return jump(status==="waiting" && run.assistance.can_answer?"答复求助":"查看求助",workflow);
+    return jump(canAnswer(run,{isOwner:()=>selected.owner})?"答复求助":"查看求助",workflow);
   }
   if (detachedReceipt(run) || evidence?.group && evidence.group!==run.commit_group?.id) {
     test.tone="attention";
@@ -246,7 +248,7 @@ export function journeyState(data, context) {
   let next;
   if (run) {
     next = req.sample ? caseSteps(data,selected,scenario,steps) : trackedSteps(selected,steps);
-    if (review && !history && context.page !== "teams" && !steps.slice(2).some(s=>s.tone === "attention"))
+    if (review && !history && !needsAssistance(run) && context.page !== "teams" && !steps.slice(2).some(s=>s.tone === "attention"))
       next = jump("查看复核",steps[1].path);
   } else {
     steps.push(step("development","研发执行","未启动"),step("test","联调测试","待交付"),

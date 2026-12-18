@@ -6,6 +6,7 @@
 :is(.ask-card,.ask-link)[data-ask="answered"] {--ask-ink:#353483;--ask-fill:#eeefff;--ask-line:#d6d9fa}
 :is(.ask-card,.ask-link)[data-ask="resumed"] {--ask-ink:#0f604e;--ask-fill:#e4f6ef;--ask-line:#b7e7d8}
 :is(.ask-card,.ask-link)[data-ask="stale"] {--ask-ink:#48556d;--ask-fill:#f1f4f8;--ask-line:#d7dfe8}
+.ask-card,.ask-card summary,.ask-link {scroll-margin-block:76px 88px}
 .ask-card {padding:19px 22px;background:linear-gradient(115deg,#ffffffc7,#fff 60%),var(--ask-fill);box-shadow:var(--shadow)}
 .ask-card header,.ask-card footer,.ask-line,.ask-tag,.ask-link>span:first-child,.ask-form header {
   display:flex;flex-wrap:wrap;align-items:center;gap:5px 11px;
@@ -22,23 +23,39 @@
 .ask-rule {display:grid;gap:3px;margin-top:11px;border-left:3px solid #acb3db;padding-left:12px;white-space:pre-wrap}
 .ask-rule b {font-size:13px;color:#4d5986}
 .ask-origin {display:block;margin-top:11px}
+.ask-audit {margin-top:13px;padding:12px 14px;border:1px solid #d9ebe7;border-radius:10px;color:#146458;background:#f4faf8;font-size:13px;font-variant-numeric:tabular-nums}
+.ask-audit>div {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:3px 12px}
+.ask-audit progress {height:6px;width:100%;display:block;margin:7px 0;border:0;appearance:none;background:#dcebe6;border-radius:6px;overflow:hidden;accent-color:#148873}
+.ask-audit progress::-webkit-progress-bar {background:#dcebe6}
+.ask-audit progress::-webkit-progress-value {background:#148873;border-radius:6px}
+.ask-audit progress::-moz-progress-bar {background:#148873;border-radius:6px}
+.ask-audit small {font-size:13px;color:#425c61}
+.ask-audit code {display:inline-block;max-width:100%;padding:1px 6px;border-radius:4px;color:#195f55;background:#e3f1ed;font-size:12px;white-space:normal;overflow-wrap:anywhere}
 .ask-link + .bg-panel {margin-top:12px}
 .ask-card footer {justify-content:space-between;margin-top:15px;gap:10px 18px;color:#485671}
 .ask-card footer>p {flex:1 1 220px;min-width:0}
 .ask-card details {margin-top:14px;border-top:1px solid var(--ask-line);font-size:13px}
-.ask-card summary {padding-top:12px;font-weight:600;cursor:pointer;color:var(--blue)}
-.ask-card h4,.ask-questions h4 {margin:14px 0 0;font-size:14px}
+.ask-card summary {padding:12px 0 3px;font-weight:600;cursor:pointer;color:var(--blue)}
+.ask-history {margin:10px 0 0 6px;list-style:none;padding:0 0 0 18px;border-left:2px solid #d9dff0}
+.ask-history li {position:relative;margin-top:16px}
+.ask-history li::before {content:"";position:absolute;left:-24px;top:5px;width:10px;height:10px;background:#6973a5;border-radius:50%;box-shadow:0 0 0 4px white}
+.ask-history li>b {color:#4d5986}
+.ask-history h4,.ask-questions h4 {margin:4px 0 0;font-size:14px}
+.ask-history .ask-record {margin-top:6px}
 .ask-record {margin-top:12px;background:#f3f6fb;border-radius:10px;padding:11px 14px}
 .ask-record p {white-space:pre-wrap;margin-top:4px}
 .ask-link {
   padding:13px 16px;display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;
 }
 .ask-link:hover {border-color:#988fe0}
+.ask-link:focus-visible,.ask-card summary:focus-visible,.ask-form :is(textarea,input,button):focus-visible {outline:3px solid #777fe7;outline-offset:2px}
 .ask-link>span:nth-child(2) {flex:1 1 240px;min-width:0}
 .ask-link>strong {color:var(--blue);white-space:nowrap}
 .ask-link small {display:block;font-size:13px;color:#53607a}
 .ask-questions {padding:11px 14px;margin-top:12px;background:#fffaf0}
 .ask-questions h4 {margin:0 0 5px;color:var(--ask-ink)}
+.ask-questions p:not(:last-child) {margin-top:8px}
+.ask-questions p b {color:#715024}
 .ask-questions p:last-child {margin-top:6px;color:#5f6576;font-size:13px}
 .real-workbench .real-workbench-items [data-list-row^="assistance:"]>a {background:#fff9ec}
 .real-workbench .real-workbench-items [data-list-row^="assistance:"]>a:hover {background:#fff2d6}
@@ -63,6 +80,10 @@
 @media(max-width:620px) {
   .ask-card,.ask-link {padding:14px}
   .ask-card footer .btn {width:100%}
+  .ask-history {padding-left:12px}
+  .ask-history li::before {left:-18px}
+  .ask-audit {padding:9px 10px}
+  .ask-card summary {min-height:44px}
   .ask-card .btn,.ask-form .btn {min-height:44px}
   .ask-link>span:nth-child(2) {flex-basis:100%}
   .dialog:has(.ask-form) {width:100%;max-width:100%;max-height:100dvh;border-radius:0}

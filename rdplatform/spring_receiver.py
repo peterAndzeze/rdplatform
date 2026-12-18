@@ -1,6 +1,7 @@
 """Independent HTTP fault injection. No remote endpoint or arbitrary class path from an issue."""
 from contextlib import ExitStack
 from hashlib import sha256
+import os
 from pathlib import Path
 from select import select
 import subprocess
@@ -19,7 +20,10 @@ def _libraries(root=None):
     repo = Path.home() / ".m2/repository"
     for n, line in enumerate(_LOCK.decode().splitlines()):
         digest, name = line.split()
-        data = (repo / name).read_bytes()
+        base = Path(os.getenv("AI_RD_SPRING_REPOSITORY") or repo) if name.startswith("com/mysql/") else repo
+        if not base.is_absolute():
+            raise ValueError
+        data = (base / name).read_bytes()
         if sha256(data).hexdigest() != digest:
             raise ValueError
         if root:
@@ -93,11 +97,25 @@ class Sandbox:
         self.ports[url] = port
         return url
 
-    def arm(self, url, operation, fault):
+    def arm(self, url, operation, fault, *, account=None):
         if fault not in ("timeout_before", "timeout_after", "duplicate", "rollback", "restart"):
             raise ValueError
-        if self._command("arm", self.ports[url], UUID(operation), fault) != "ok":
+        args = ()
+        if account is not None:
+            reader = account.observer()
+            args = (reader.port, reader.database, reader.username, reader.password)
+        if self._command("arm", self.ports[url], UUID(operation), fault, *args) != "ok":
             raise PlatformError(ERROR, 503)
+
+    def first(self, url, operation):
+        line = self._command("first", self.ports[url], UUID(operation))
+        if line == "missing":
+            raise PlatformError("接收方缺少首次请求快照。", 503)
+        count, total, attempts, local, amount, pending = map(int, line.split())
+        if attempts != 1:
+            raise PlatformError("接收方首次请求快照不可核验。", 503)
+        return dict(external_count=count, external_total=total, attempts=attempts,
+                    local_count=local, local_total=amount, pending=pending)
 
     def read(self, url, operation):
         line = self._command("read", self.ports[url], UUID(operation))

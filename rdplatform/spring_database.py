@@ -55,6 +55,15 @@ class Account:
     password: str = field(repr=False)
     _server: object = field(repr=False)
 
+    def observer(self):
+        """Dedicated credentials for a read-only witness on one disposable service."""
+        user, password = "obs" + token_hex(10), token_hex(24)
+        self._server.admin(
+            f"CREATE USER '{user}'@'127.0.0.1' IDENTIFIED BY '{password}';"
+            f"GRANT SELECT ON {self.database}.ledger TO '{user}'@'127.0.0.1';"
+            f"GRANT SELECT ON {self.database}.outbox TO '{user}'@'127.0.0.1';")
+        return self._server.account(self.database, user, password)
+
     def query(self, sql):
         self._server.check()
         root = self._server.root
@@ -79,6 +88,9 @@ class _Server:
         self.admin(f"CREATE DATABASE {schema} CHARACTER SET utf8mb4;"
                    f"CREATE USER '{user}'@'127.0.0.1' IDENTIFIED BY '{password}';"
                    f"GRANT CREATE,SELECT,INSERT,UPDATE,DELETE,INDEX ON {schema}.* TO '{user}'@'127.0.0.1';")
+        return self.account(schema, user, password)
+
+    def account(self, schema, user, password):
         _private(self.root / user, f"[client]\nprotocol=tcp\nhost=127.0.0.1\nport={self.port}\n"
                  f"user={user}\npassword={password}\ndatabase={schema}\n")
         return Account(self.port, schema, user, password, self)

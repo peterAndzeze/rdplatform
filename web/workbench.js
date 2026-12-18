@@ -1,4 +1,4 @@
-import {canAnswer} from "./assistance.js";
+import {assistanceSummary,canAnswer} from "./assistance.js";
 import {reviewStep} from "./acceptance-review.js";
 import {holdsCompletion} from "./business-gate.js";
 import {searchable} from "./navigation.js";
@@ -111,7 +111,8 @@ function workItem(item, projectName, workspace, {esc, time}) {
     {execution:"查看进度", attention:"查看阻塞", confirmation:"核对需求", approval:"查看审批"}[item.kind];
   const timestamp = typeof item.at === "string" && Number.isFinite(Date.parse(item.at))
     ? `<time datetime="${esc(item.at)}">${esc(time(item.at))}</time>` : "";
-  const detail = category === "confirmation" && item.detail === `需求 v${version} 待确认` ? "" : item.detail;
+  const detail = category === "assistance" ? assistanceSummary(run) || item.detail :
+    category === "confirmation" && item.detail === `需求 v${version} 待确认` ? "" : item.detail;
   const contents = `<span class="wb-symbol ${item.kind}">${icon(item.kind)}</span>
     <div class="real-workbench-item-copy">
       <div class="wb-subject"><strong>${esc(item.title)}</strong><span class="real-workbench-item-kind ${item.kind}">${kinds[item.kind]}</span></div>

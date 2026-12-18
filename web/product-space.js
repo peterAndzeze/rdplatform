@@ -1,4 +1,5 @@
 import {environmentPermission} from "./access.js";
+import {assistanceSummary,needsAssistance} from "./assistance.js";
 import {gateSummary} from "./business-gate.js";
 import {journeyState} from "./journey.js";
 import {navIcon, searchable} from "./navigation.js";
@@ -45,7 +46,9 @@ export function spaceContext(data,parts){
       const state=journeyState(data,{page:"space",requirement:r.id,version:v.number,run:run?.key});
       if(!state)continue;
       const steps=Object.fromEntries(state.steps.map(s=>[s.name,s]));
-      rows.push({...state,steps,run,latest:r.revisions.at(-1)===v});
+      const paused=state.read && !state.history && needsAssistance(run)
+        ? {status:assistanceSummary(run),tone:"attention"} : null;
+      rows.push({...state,steps,run,paused,latest:r.revisions.at(-1)===v});
     }
   }
   rows.sort((a,b)=>Number(b.latest)-Number(a.latest)||String(b.rev.created??"").localeCompare(String(a.rev.created??"")));
@@ -158,8 +161,8 @@ function requirementList(ctx,ui,brief=false){
       [s.online,s.test,s.development].find(t=>["done","now"].includes(t?.tone))??s.development;
     const jump=next?.path?anchor(esc,next.path,esc(next.title)+arrow):anchor(esc,s.requirement.path,"查看需求"+arrow);
     const filter=anchor(esc,href("overview",row),"按版本查看","ps-trace");
-    return `<article class="ps-row" data-list-row>${rowTitle(row,esc)}
-      ${stageBadge(status,esc)}<div class="ps-actions">${brief?filter:
+    return `<article class="ps-row"${row.paused?" data-paused":""} data-list-row>${rowTitle(row,esc)}
+      ${stageBadge(row.paused||status,esc)}<div class="ps-actions">${brief?filter:
         (s.team?anchor(esc,s.team.path,"岗位产出"):"")+filter}${jump}</div></article>`;
   }).join("");
   return panel(brief?"当前需求":"需求与版本",items?(brief?items:searchable("ps-req-query","搜索需求、编号或版本",items)):
@@ -209,9 +212,10 @@ function deliveryList(ctx,ui,brief=false){
       ${group?`<code title="${esc(group)}">提交组 ${esc(group.slice(0,12))}</code>`:""}
       ${run.quality_gate?.status==="failed"?anchor(esc,"#delivery/"+enc(run.key)+"/section/approval","核对门禁"):""}
       ${!group&&!row.req.sample&&!run.validation?.length?"等待同组提交":""}</div>`:"";
-    return `<article class="ps-run" data-list-row><div class="ps-row">${rowTitle(row,esc)}
-      ${stageBadge(status,esc)}
-      <div class="ps-actions">${path?anchor(esc,path,label+arrow):""}</div></div>
+    return `<article class="ps-run" data-list-row><div class="ps-row"${row.paused?" data-paused":""}>${rowTitle(row,esc)}
+      ${stageBadge(row.paused||status,esc)}
+      <div class="ps-actions">${row.paused && row.next?.path?anchor(esc,row.next.path,esc(row.next.title)+arrow):""}
+        ${path && (!row.paused || path!==row.next?.path)?anchor(esc,path,label+arrow):""}</div></div>
       ${tasks}${details}${read?gateSummary(run,ui):""}</article>`;
   }).join("");
   const empty=note("当前范围还没有交付，先从已确认的需求发起。",anchor(esc,href("requirements"),"查看需求"+arrow));

@@ -106,7 +106,9 @@ def _approved(state, req, rev):
     engine = adapter(rev["source"])
     try:
         cases = engine.validate(rev["source"], list(repos), row["cases"])
-        questions = assistance_cases.validate(rev["source"], row.get("clarifications", []))
+        # Approved pre-routing records can contain literal "研发：" text. Preserve their exact test-only plan.
+        questions = assistance_cases.validate(rev["source"], row.get("clarifications", []),
+                                               legacy_roles="question_format" not in row)
         if engine in (transaction_cases, spring_cases) and _hash(cases) != _hash(row["candidate"]):
             return None
     except (KeyError, ValueError, TypeError, PlatformError):
@@ -251,6 +253,8 @@ def generate(platform, actor, payload):
             state, user, req, rev = verify(db)
             candidate = dict(attempt, status="pending", generated_at=now(), cases=cases, usage=usage)
             candidate.pop("until")
+            if assistance_cases.declared(source):
+                candidate["question_format"] = "role-routed/v1"
             if questions:
                 candidate.update(clarifications=questions, matching_usage=matching_usage)
             activity(state, "业务验收用例待复核", f"v{rev['number']} · {len(cases)} 项", req["id"], actor=user)

@@ -169,6 +169,9 @@ a.ps-person:hover {background:#f6f7ff;border-color:#c6cafa}
   .ps-trail a {font-size:12px}
 }
 @media(max-width:560px) {
+  .ps-row[data-paused] {grid-template-columns:minmax(0,1fr)}
+  .ps-row[data-paused] .ps-tag {justify-self:start;max-width:100%}
+  .ps-row[data-paused] .ps-actions a {min-height:44px}
   .ps-tools {gap:6px}
   .ps-pick svg {display:none}
   .ps-pick select {padding-left:6px;padding-right:1px;font-size:12px}
