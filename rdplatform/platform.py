@@ -20,7 +20,7 @@ from .git_workspace import GitWorkspace, segment
 from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
-from . import acceptance_reviews, assistance, business_gates, github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
+from . import acceptance_reviews, assistance, assistance_memory, business_gates, github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
 from . import alert_delivery, subscription_monitor, documents, manual_completion, document_review
 from . import product_teams, team_rules, rule_code, rule_conflicts, cross_retest, delivery_metrics, iteration, release_evidence, service_catalog, service_map, service_rollout, workbench
 from .coordination import repository_order
@@ -337,7 +337,7 @@ class Platform:
             if (product_project.get("delivery_repositories_accessible")
                     and req.get("revisions")):
                 requirements[key] = {**req, "revisions": [
-                    business_gates.revision_view(state, actor, req, revision) for revision in req["revisions"]]}
+                    business_gates.revision_view(state, actor, req, revision, db=db) for revision in req["revisions"]]}
         visible_followups = {}
         for stored in state["runs"].values():
             if not (stored.get("workflow") or {}).get("template"):
@@ -744,6 +744,8 @@ class Platform:
                         raise PlatformError("裁决依据不一致，请先按最新业务规则核对设计并审批")
                     result = (self.delivery.start_delivery(state, payload) if req["sample"]
                               else self._start_tracked_delivery(state, req, payload))
+                    if not assistance_memory.authorized(db, state, result):
+                        raise PlatformError("研判依据授权已变化，请重新复核。", 403)
                     link = state.get("document_links", {}).get(f"{req['id']}/{result['version']}")
                     if link:
                         result["document_origin"] = {k: link[k] for k in ("document", "version", "digest")}
@@ -944,6 +946,12 @@ class Platform:
             release_evidence.freeze(state, run)
             iteration.freeze(state, run)
         business_gates.freeze(state, run)
+        scan = state.get(acceptance_reviews.LEDGER, {}).get(f"{req['id']}/{number}", {}).get("scan")
+        if scan:
+            bases = {task["repo"]:task["base"] for task in run["tasks"]}
+            if any(e["kind"] == "code" and bases.get(e["repo"]) != e["commit"]
+                   for item in scan["items"] for e in item["evidence"]):
+                raise PlatformError("代码研判引用的 Git 基线已变化，请重新核对。")
         quality_gates.freeze(state, run)
         return run
 

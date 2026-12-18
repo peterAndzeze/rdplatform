@@ -7,6 +7,7 @@ import json
 from time import time
 from uuid import uuid4
 
+from . import ambiguity, assistance_memory
 from . import access, assistance_cases, acceptance_examples as examples, development, maintenance, models, spring_cases, transaction_cases
 from .domain import PlatformError, activity, entity, now
 
@@ -98,6 +99,26 @@ def _expired(row):
     return row.get("status") == "generating" and row.get("until", 0) < time()
 
 
+def _questions(state, req, rev, row):
+    from . import ambiguity_context
+    source = rev["source"]
+    entries = row.get("clarifications", [])
+    if not isinstance(entries, list) or any(not isinstance(q, dict) for q in entries):
+        raise PlatformError(STALE)
+    declared = assistance_cases.validate(source, [q for q in entries if q.get("origin") != "inferred"],
+                                          legacy_roles="question_format" not in row)
+    questions = list(declared)
+    if "scan" in row:
+        scan = row["scan"]
+        if scan.get("scope") != ambiguity_context.scope(state, req, rev):
+            raise PlatformError(STALE)
+        questions += ambiguity.validate(source, scan, declared)
+    questions.sort(key=assistance_cases._order)
+    if _hash(questions) != _hash(entries):
+        raise PlatformError(STALE)
+    return questions
+
+
 def _approved(state, req, rev):
     row = _row(state, req, rev)
     if not row or row["status"] != "approved" or not _intact(state, req, rev, row):
@@ -107,13 +128,14 @@ def _approved(state, req, rev):
     try:
         cases = engine.validate(rev["source"], list(repos), row["cases"])
         # Approved pre-routing records can contain literal "研发：" text. Preserve their exact test-only plan.
-        questions = assistance_cases.validate(rev["source"], row.get("clarifications", []),
-                                               legacy_roles="question_format" not in row)
+        questions = _questions(state, req, rev, row)
         if engine in (transaction_cases, spring_cases) and _hash(cases) != _hash(row["candidate"]):
             return None
     except (KeyError, ValueError, TypeError, PlatformError):
         return None
     pins = {"service_pins_sha256": _service_pins(state, req, repos)} if engine is spring_cases else {}
+    if "scan" in row:
+        pins["discovery_sha256"] = ambiguity.digest(row["scan"])
     if questions:
         pins["clarifications"] = questions
     return dict(profile=engine.PROFILE, cases=deepcopy(cases), script_sha256=engine.SCRIPT, blocked="", **pins,
@@ -135,7 +157,14 @@ def require_approval(state, req, rev, repos):
         raise PlatformError("已批准的验收用例包含本次交付范围外的仓库，请核对需求设计。")
 
 
-def view(state, actor, req, rev):
+def _stale_scan(db, state, req, rev, row):
+    from . import ambiguity_context
+    scan = row.get("scan")
+    return scan is not None and (scan["scope"] != ambiguity_context.scope(state, req, rev)
+        or (db is not None and not assistance_memory.current(db, state, req["project"], scan)))
+
+
+def view(state, actor, req, rev, *, db=None):
     project = state["projects"][req["project"]]
     repos = list(access.project_repositories(project))
     if not access.allowed(state, actor, req["project"], repos=repos, environment="test"):
@@ -150,7 +179,8 @@ def view(state, actor, req, rev):
     current = latest and req["active"] == rev["number"] and not _started(state, req, rev)
     status = row.get("status", "ready")
     reason = error or row.get("reason", "")
-    if error or (row and not _intact(state, req, rev, row)):
+    expired_basis = _stale_scan(db, state, req, rev, row)
+    if error or (row and not _intact(state, req, rev, row)) or expired_basis:
         status, reason = "blocked", error or STALE
     elif _expired(row):
         status, reason = "failed", "上次生成已超时，可以重新生成。"
@@ -161,9 +191,11 @@ def view(state, actor, req, rev):
     mutable = current and actor.role in ("owner", "editor")
     return dict(requirement=req["id"], version=rev["number"], repos=repos, criteria=criteria, status=status,
                 profile=adapter(rev["source"]).PROFILE,
-                can_generate=mutable and status in ("ready", "rejected", "failed"),
+                can_generate=mutable and (status in ("ready", "rejected", "failed")
+                                         or (expired_basis and row.get("status") == "pending" and _intact(state, req, rev, row))),
                 can_review=mutable and actor.role == "owner" and status == "pending",
                 required=_required(rev, row, criteria, error), reason=reason, model=models.QWEN_ID,
+                discovery=deepcopy(row.get("scan", {}).get("items", [])) if status != "blocked" else [],
                 clarifications=deepcopy(row.get("clarifications", [])) if status != "blocked" else [],
                 cases=deepcopy(row.get("cases", [])) if status != "blocked" else [], usage=row.get("usage", {}),
                 **{k: row.get(k, "") for k in ("token", "note", "reviewer", "reviewed_at", "generated_at")})
@@ -208,6 +240,7 @@ def _model(platform, workspace):
 
 
 def generate(platform, actor, payload):
+    from . import ambiguity_context
     if set(payload) != {"requirement", "version"}:
         raise PlatformError("生成验收仅接受需求编号和版本。", 400)
     with platform.store.transaction() as db:
@@ -217,9 +250,16 @@ def generate(platform, actor, payload):
             raise PlatformError("已批准或已失效的用例不能覆盖，请创建新需求版本。")
         if prior.get("status") == "generating" and not _expired(prior):
             raise PlatformError("本版用例正在生成，请勿重复提交。")
-        if prior.get("status") == "pending":
+        if prior.get("status") == "pending" and not _stale_scan(db, state, req, rev, prior):
             raise PlatformError("请先复核或退回当前用例，再重新生成。")
         subject = access.subject(db, state, user, req["project"])
+        scan = None
+        link = state.get("document_links", {}).get(_key(req, rev)) or {}
+        if ambiguity.needed(rev["source"], link):
+            context = ambiguity_context.collect(platform, db, state, user, req, rev, repos)
+            context.extend(ambiguity.checked_times(rev["source"], link))
+            context.extend(assistance_memory.citations(db, state, user, req, rev))
+            scan = dict(scope=ambiguity_context.scope(state, req, rev), context=context)
         attempt = dict(status="generating", scope=_scope(state, req, rev), job=uuid4().hex,
                        until=time()+300, generator=user.identity)
         if prior.get("decision") == "reject":
@@ -233,6 +273,9 @@ def generate(platform, actor, payload):
         if (attempt != _row(current, requirement, revision) or _expired(attempt)
                 or not _intact(current, requirement, revision, attempt)
                 or subject != access.subject(db, current, member, requirement["project"])
+                or (scan is not None and (
+                    scan["scope"] != ambiguity_context.scope(current, requirement, revision)
+                    or not assistance_memory.current(db, current, requirement["project"], scan)))
                 or _model(platform, actor.workspace) != model):
             raise PlatformError(STALE)
         return current, member, requirement, revision
@@ -249,11 +292,16 @@ def generate(platform, actor, payload):
         cases, usage = engine.generate(model, source, repos, authorize)
         cases = engine.validate(source, repos, cases)
         questions, matching_usage = assistance_cases.generate(model, source, authorize)
+        if scan is not None:
+            scan.update(ambiguity.generate(model, source, authorize, scan["context"], questions))
+            questions = sorted(questions+scan["questions"], key=assistance_cases._order)
         with platform.store.transaction() as db:
             state, user, req, rev = verify(db)
             candidate = dict(attempt, status="pending", generated_at=now(), cases=cases, usage=usage)
             candidate.pop("until")
-            if assistance_cases.declared(source):
+            if scan is not None:
+                candidate["scan"] = scan
+            if assistance_cases.declared(source) or scan is not None:
                 candidate["question_format"] = "role-routed/v1"
             if questions:
                 candidate.update(clarifications=questions, matching_usage=matching_usage)
@@ -289,7 +337,9 @@ def review(platform, actor, payload):
         cases = prior["cases"]
         if decision == "approve":
             engine = adapter(rev["source"])
-            assistance_cases.validate(rev["source"], prior.get("clarifications", []))
+            _questions(state, req, rev, prior)
+            if "scan" in prior and not assistance_memory.current(db, state, req["project"], prior["scan"]):
+                raise PlatformError(STALE)
             submitted = payload.get("cases", cases)
             if engine in (transaction_cases, spring_cases) and _hash(submitted) != _hash(cases):
                 raise PlatformError("事务边界须整组复核，修改请退回并重新生成。", 409)
@@ -297,7 +347,7 @@ def review(platform, actor, payload):
         reviewed = dict(prior, cases=deepcopy(cases), candidate=prior["cases"], candidate_token=prior["token"],
                         reviewer=user.name, reviewer_id=user.identity, reviewed_at=now(), note=note.strip(),
                         decision=decision, status="approved" if decision == "approve" else "rejected")
-        if decision == "approve" and prior.get("clarifications"):
+        if decision == "approve" and (prior.get("clarifications") or "scan" in prior):
             reviewed["review_authority"] = access.subject(db, state, user, req["project"])
         label = "已复核业务验收用例" if decision == "approve" else "业务验收用例已退回"
         activity(state, label, f"v{rev['number']} · {len(cases)} 项", req["id"], actor=user)

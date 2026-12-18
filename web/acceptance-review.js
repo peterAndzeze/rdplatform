@@ -14,6 +14,12 @@ const tips={
   engineering:"按用例中的仓库和函数签名实现接口。",
   qa:"复核输入类型、预期结果和条件边界。"
 };
+const discoveryTips={
+  intake:"展开条目对照原文，检查遗漏或重复的提问。",
+  product:"核对历史决策的适用范围，确认提问岗位和时点。",
+  engineering:"核对仓库和代码行，确认实现是否符合业务规则。",
+  qa:"按歧义涉及的条件逐项对照测试边界。"
+};
 const json=v=>JSON.stringify(v);
 const txTips={
   intake:"核对每条标准的原文、业务动作及目标仓库。",
@@ -142,7 +148,7 @@ export function reviewPanel(req,rev,role,ui){
       <summary>${line}${call}</summary>${details}${caseFacts(item,esc,tx)}${related.length?boundaryList(related,esc,tx):""}</details>`;
   }).join("");
   const statusText=Object.hasOwn(states,status)?states[status]:"待核对";
-  const roleTips=tx?.tips??tips;
+  const roleTips=pending && info.discovery?.length ? discoveryTips : tx?.tips??tips;
   const hint=current && roleTips[role] ? roleTips[role]+" " : "";
   return `<section class="ar-plan" data-acceptance-plan="${esc(status)}" aria-label="业务验收用例" tabindex="-1">
     <header><div class="ar-heading">${icon}<h3>业务验收用例</h3><span class="ar-chip">${statusText}</span></div>

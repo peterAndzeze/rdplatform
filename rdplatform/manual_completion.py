@@ -45,6 +45,9 @@ def _failed_check(state, run, group):
 
 
 def blocker(db, state, run, actor, group):
+    from . import assistance_memory
+    if not assistance_memory.authorized(db, state, run):
+        return "歧义研判所引用的授权或依据已变化，请重新核对。"
     if not business_gates.passed(run) or not business_gates.valid_policy(state, run):
         return "当前提交组尚未通过业务验收，请核对失败项并完成复验。"
     # Do not infer a pass from a human review of a failed scan, or from a retry in progress.

@@ -5,7 +5,7 @@ import re
 from time import time
 from uuid import uuid4
 
-from . import assistance_ledger as ledger
+from . import assistance_memory, assistance_ledger as ledger
 from . import access, acceptance_reviews, document_decisions, document_library, release_access
 from .coordination import commit_group
 from .domain import PlatformError, activity, now
@@ -371,6 +371,7 @@ def answer(db, state, run, actor, payload):
         flow["status"] = "revision_required"
         step.update(status="revision_required", detail=REVISE)
     else:
+        assistance_memory.record(db, state, run, row, answer_text)
         row.update(status="answered")
         flow["status"] = "active"
         step.update(status="queued", queued_at=now(), detail=f"负责人已确认原依据，等待{row['role']}岗继续")
@@ -386,7 +387,9 @@ def view(db, state, run, actor):
                                      repos=access.repositories(run), environment="test"):
         return None
     def public(row):
-        return {k: v for k, v in row.items() if k not in {"message", "authority", "owners", "executing", "checkpoint", "position"}}
+        if finding := assistance_memory.finding(state, run, row["index"]):
+            row = dict(row, discovery=finding)
+        return {k: v for k, v in row.items() if k not in {"message", "authority", "owners", "executing", "checkpoint", "position", "document_pin"}}
     last = rows[-1]
     item = public(last)
     if (item["status"] in {"waiting", "answered"} and

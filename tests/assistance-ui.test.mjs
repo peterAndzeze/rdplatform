@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {assistanceCard, assistanceLink, replyBuilder, replyDialog} from "../web/assistance.js";
 import {reviewBody,reviewPanel} from "../web/acceptance-review.js";
+import {gatePanel} from "../web/business-gate.js";
 import {renderWorkbench} from "../web/workbench.js";
 import {journeyState} from "../web/journey.js";
 import {spaceContext,spacePage} from "../web/product-space.js";
@@ -178,4 +179,88 @@ test("产品空间的需求和交付索引直接引导至同一岗位求助，�
   }
   data.actor.role="viewer";
   assert.doesNotMatch(render("development"),/需求核对|答复求助|补发时券已过期/);
+});
+
+function inferred(status="ask"){
+  const {req,run,ask}=fixture(),rev=req.revisions[0];
+  rev.source="补发时优惠券已过期";
+  const item={status,criterion:ask.criterion,role:"产品",topic:"返券资格时点",question:ask.question,
+    reason:"时点未定义 <script>",line:1,excerpt:rev.source+"<b>",
+    evidence:[
+      {kind:"knowledge",label:"营销规则",text:"同一券仅返一次"},
+      {kind:"decision",label:"运营 <iframe>",text:"核对有效期"},
+      {kind:"code",label:"检查状态",text:"isValid()",repo:"coupon",path:'Coupon.java"<img>',line:42,commit:"abcd567890abcdef"}
+    ]};
+  const resolved={criterion:"AC-02",topic:"库存释放次数",reason:"已知重试只记一次",line:2,excerpt:"库存重试",status:"resolved",
+    evidence:[{kind:"memory",label:"历史求助",text:"按业务号去重"}]};
+  const review={requirement:req.id,version:rev.number,status:"pending",can_review:true,repos:["coupon"],token:"private-token",
+    criteria:[{id:ask.criterion,line:1,text:"返券"}],cases:[{id:ask.criterion,repo:"coupon",expected:1,args:[],line:1}],
+    discovery:[resolved,item],clarifications:[{...item,origin:"inferred"}]};
+  rev.acceptance_review=review;
+  Object.assign(ask,{role:"产品",discovery:item});
+  return {req,rev,review,run,ask,item,resolved};
+}
+
+test("四岗和复核窗口只显示一次自动求助，已有依据和人工问题分列，原文、推断、代码可查",()=>{
+  const {req,rev,review,item}=inferred();
+  item.evidence.push({kind:"document",line:item.line,label:"重复引用",text:item.excerpt});
+  review.clarifications.push({role:"开发",criterion:"AC-02",question:"库位是否改变？"});
+  for(const html of [reviewBody(rev,review,ui),...["intake","product","engineering","qa"].map(role=>reviewPanel(req,rev,role,ui))]){
+    assert.equal(html.split(item.question).length,2);
+    assert.doesNotMatch(html,/重复引用/);
+    for(const fragment of ["库位是否改变","原文第 1 行","时点未定义","已明确","已知重试只记一次","产品确认","团队知识",
+      "历史决策","代码实现","coupon","Coupon.java&quot;&lt;img>","42","abcd5678","按业务号去重","&lt;script>"])
+      assert.ok(html.includes(fragment),fragment);
+    assert.doesNotMatch(html,/<img>|<script>|<iframe>|private-token|undefined/);
+  }
+});
+
+test("全部明确时也可查看核对依据，没有求助按钮或重复答复；缺少推断详情时保留原问题",()=>{
+  const {req,rev,review,resolved,item}=inferred();
+  review.discovery=[resolved];
+  review.clarifications=[];
+  const html=reviewPanel(req,rev,"intake",ui);
+  assert.match(html,/已明确/);
+  assert.match(html,/按业务号去重/);
+  assert.doesNotMatch(html,/需要负责人答复|ui:answer_assistance/);
+  review.clarifications=[{...item,origin:"inferred"}];
+  assert.ok(reviewBody(rev,review,ui).includes(item.question));
+  review.status="blocked";
+  assert.doesNotMatch(reviewPanel(req,rev,"qa",ui),/按业务号去重|哪个时间/);
+});
+
+test("冲突在求助卡、岗位和答复弹窗明确提示，依据仅在授权详情展示，答复区分可见性",()=>{
+  const {run,ask,item}=inferred("conflict");
+  for(const html of [assistanceCard(run,ui),replyDialog(run,ui)]){
+    assert.match(html,/冲突/);
+    assert.match(html,/时点未定义/);
+    assert.match(html,/代码实现/);
+    assert.doesNotMatch(html,/<script>|<img>|<iframe>/);
+  }
+  assert.match(replyDialog(run,ui),/不改变已审规则/);
+  for(const role of ["intake","product","engineering","qa"]){
+    const link=assistanceLink(run,role,ui);
+    assert.match(link,/冲突/);
+    assert.doesNotMatch(link,/营销规则|isValid|Coupon.java/);
+  }
+  Object.assign(ask,{status:"resumed",can_answer:false,decision:"confirm",answer:"核对时点",memory:"recorded"});
+  assert.match(assistanceCard(run,ui),/已记录/);
+  ask.memory="private";
+  assert.match(assistanceCard(run,ui),/未共享/);
+  ask.history=[{...ask,discovery:{...item,topic:"历史冲突"}}];
+  assert.match(assistanceCard(run,ui),/历史冲突/);
+  run.status="scope_limited";
+  assert.equal(assistanceCard(run,ui),"");
+  assert.equal(assistanceLink(run,"intake",ui),"");
+});
+
+test("交付后可回查复核时的依据，只在有权且同一审核的交付上显示",()=>{
+  const {req,rev,review,run}=inferred();
+  review.status="approved";
+  run.business_gate={status:"pending",plan:{profile:"reviewed-examples/v1",cases:review.cases,review_sha256:review.token}};
+  const render=read=>gatePanel({req,rev,run,read,role:"qa"},ui);
+  assert.match(render(true),/返券资格时点/);
+  assert.doesNotMatch(render(false),/返券资格时点/);
+  review.token="new-token";
+  assert.doesNotMatch(render(true),/返券资格时点/);
 });

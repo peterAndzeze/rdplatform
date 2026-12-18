@@ -53,12 +53,84 @@ function progressAtPause(item,esc,compact=false){
   </div>`;
 }
 
+const sources={document:"需求原文",knowledge:"团队知识",decision:"历史决策",code:"代码实现",memory:"求助记忆"};
+const findings={ask:"需确认",conflict:"依据冲突",resolved:"已明确"};
+const known=item=>item && Object.hasOwn(findings,item.status);
+const inferred=(row,item)=>row.origin==="inferred" && row.criterion===item.criterion &&
+  row.question===item.question && item.status!=="resolved";
+
+// Read only the permission-filtered snapshot of this revision. Evidence is display text,
+// never a link to a repository or another workspace.
+function evidence(item,esc){
+  const refs=Array.isArray(item.evidence)?item.evidence:[];
+  const quote=item.excerpt?`<blockquote><b>原文${item.line?`第 ${esc(item.line)} 行`:""}</b>${esc(item.excerpt)}</blockquote>`:"";
+  const rows=refs.filter(ref=>ref && Object.hasOwn(sources,ref.kind) &&
+    !(ref.kind==="document" && ref.line===item.line && ref.text===item.excerpt)).map(ref=>{
+    const path=[ref.repo,ref.path].filter(Boolean).join("/");
+    const commit=ref.commit?` · <span title="${esc(ref.commit)}">${esc(String(ref.commit).slice(0,12))}</span>`:"";
+    const code=ref.kind==="code" && path
+      ? `<code>${esc(path)}${ref.line?` · 第 ${esc(ref.line)} 行`:""}${commit}</code>`:"";
+    const label=ref.kind==="document" && ref.line?`第 ${ref.line} 行`:ref.label;
+    return `<li><b>${sources[ref.kind]}</b>${esc(label)}${code}${ref.text?`<p>${esc(ref.text)}</p>`:""}</li>`;
+  }).join("");
+  return `<div class="ask-basis">${quote}${rows?`<ul>${rows}</ul>`:""}</div>`;
+}
+
+function finding(item,esc,key,route,archive){
+  const resolved=item.status==="resolved";
+  return `<details class="ask-finding" data-finding="${item.status}" data-release-evidence="${esc(key)}">
+    <summary><span class="ask-caption"><b>${findings[item.status]}</b>${esc(item.criterion)} · ${esc(item.topic)}
+      ${!resolved?`<span>${pauseTitle(route??item)}</span>`:""}</span>
+      ${!resolved && item.question?`<strong>${esc(item.question)}</strong>`:""}
+      ${!archive && item.reason?`<span class="ask-why">${esc(item.reason)}</span>`:""}
+    </summary>
+    ${archive && item.reason?`<p class="ask-why">${esc(item.reason)}</p>`:""}${evidence(item,esc)}
+  </details>`;
+}
+
+export function discoveryPanel(plan,esc,archive=false){
+  const rows=Array.isArray(plan?.discovery)?plan.discovery.filter(known):[];
+  if(!rows.length)return "";
+  const pending=rows.filter(r=>r.status!=="resolved");
+  const resolved=rows.filter(r=>r.status==="resolved");
+  const body=[...pending,...resolved].map((item,i)=>finding(item,esc,
+    `scan-${plan.requirement}-${plan.version}-${i}`,plan.clarifications?.find(r=>inferred(r,item)),archive)).join("");
+  const counts=[pending.length && `${pending.length} 项求助`,resolved.length && `${resolved.length} 项已明确`]
+    .filter(Boolean).join(" · ");
+  if(archive)return `<details class="ask-discovery ask-archive" data-release-evidence="scan-${esc(plan.requirement)}-${esc(plan.version)}">
+    <summary>复核时的歧义检查 · ${counts}</summary>${body}</details>`;
+  const delivery=pending.length?"批准后，员工会在对应步骤求助。":"已有依据的条目不发起求助。";
+  const help=plan.status==="pending" ? `<p>${delivery}${plan.can_review?"若判断有误，请填写原因并退回。":""}</p>`:"";
+  return `<aside class="ask-discovery"><div class="ask-strip"><strong>本机 Qwen · 歧义检查</strong><span>${counts}</span></div>${body}${help}</aside>`;
+}
+
 export function reviewQuestions(plan,esc){
-  if(!Array.isArray(plan?.clarifications) || !plan.clarifications.length)return "";
-  return `<aside class="ask-questions"><h4>需要负责人答复 · ${plan.clarifications.length} 项</h4>
-    ${plan.clarifications.map(item=>`<p><b>${pauseTitle(item)} · ${esc(item.criterion)}${item.line?` · 原文第 ${esc(item.line)} 行`:""}</b> ${esc(item.question)}</p>
+  if(plan?.status==="blocked")return "";
+  const discovery=discoveryPanel(plan,esc);
+  const questions=Array.isArray(plan?.clarifications)?plan.clarifications.filter(
+    row=>!(discovery && plan.discovery.some(item=>known(item) && inferred(row,item)))):[];
+  if(!questions.length)return discovery;
+  return discovery+`<aside class="ask-questions"><h4>${discovery?"其他求助":"需要负责人答复"} · ${questions.length} 项</h4>
+    ${questions.map(item=>`<p><b>${pauseTitle(item)} · ${esc(item.criterion)}${item.line?` · 原文第 ${esc(item.line)} 行`:""}</b> ${esc(item.question)}</p>
       ${item.label?`<small>对应规则 · ${esc(item.label)}</small>`:""}`).join("")}
-    <p>请核对每个问题的发起岗位和暂停时点。批准后，员工会在对应步骤求助。</p></aside>`;
+    <p>请核对每个问题的发起岗位和暂停时点。${discovery?"":"批准后，员工会在对应步骤求助。"}</p></aside>`;
+}
+
+function explanation(row,esc){
+  const item=row.discovery;
+  if(!known(item))return "";
+  return `<div class="ask-reason" data-finding="${item.status}">
+    <span class="ask-caption"><b>${item.status==="conflict"?"依据冲突":"主动识别"}</b>${esc(item.topic)}</span>
+    ${item.reason?`<p>${esc(item.reason)}</p>`:""}
+    <details data-release-evidence="basis-${esc(row.id)}"><summary>查看原文与依据</summary>${evidence(item,esc)}</details>
+  </div>`;
+}
+
+function memoryNote(row){
+  if(row.decision!=="confirm")return "";
+  if(row.memory==="recorded")return `<small class="ask-saved">已记录到项目记忆 · 后续引用仍需核对依据并复核</small>`;
+  if(row.memory==="private")return `<small class="ask-private">包含敏感信息，未共享到项目记忆</small>`;
+  return "";
 }
 
 // The original delivery is the single action surface. Other pages link to that same checkpoint.
@@ -70,7 +142,9 @@ export function assistanceLink(run,role,ui){
   const tip=status==="waiting" && Object.hasOwn(hints,role)?hints[role]:"";
   return `<a class="ask-link" href="${esc(requestPath(run))}" data-ask="${status}">
     <span>${symbol}<b>${pauseTitle(item)}</b>${states[status]}</span>
-    <span>${esc(item.criterion)} · ${esc(item.question)}${progressAtPause(item,esc,true)}${tip?`<small>${tip}</small>`:""}</span>
+    <span>${esc(item.criterion)} · ${esc(item.question)}
+      ${known(item.discovery)?`<small>${item.discovery.status==="conflict"?"依据冲突":"主动识别"} · ${esc(item.discovery.topic)}</small>`:""}
+      ${progressAtPause(item,esc,true)}${tip?`<small>${tip}</small>`:""}</span>
     <strong>${canAnswer(run,ui)?"答复求助":"查看求助"} →</strong></a>`;
 }
 
@@ -80,10 +154,10 @@ function answerRecord(row,ui){
   const title=row.decision==="confirm"?"确认已有规则":"要求修订";
   return `<div class="ask-record">
     <div class="ask-line"><b>${esc(who(row.answered_by)||"负责人")} · ${title}</b>${stamp(row.answered_at,ui)}</div>
-    <p>${esc(row.answer)}</p>${row.resumed_at?`<small>续跑时间　${stamp(row.resumed_at,ui)}</small>`:""}</div>`;
+    <p>${esc(row.answer)}</p>${memoryNote(row)}${row.resumed_at?`<small>续跑时间　${stamp(row.resumed_at,ui)}</small>`:""}</div>`;
 }
 const context=(item,esc)=>`<h3>${esc(item.question)}</h3>
-  <p class="ask-rule"><b>${esc(item.criterion)} · 已审规则</b><span>${esc(item.rule)}</span></p>`;
+  <p class="ask-rule"><b>${esc(item.criterion)} · 已审规则</b><span>${esc(item.rule)}</span></p>${explanation(item,esc)}`;
 
 export function assistanceCard(run,ui){
   const status=requestState(run);
@@ -111,7 +185,7 @@ export function assistanceCard(run,ui){
     <footer><p>${esc(item.reason||detail[status])}${status==="waiting" && !controls?" 当前仅可查看。":""}</p>${controls}</footer>
     ${history.length?`<details data-release-evidence="ask-${esc(run.key)}"><summary>此前的求助与答复 · ${history.length} 项</summary>
       <ol class="ask-history">${history.map(row=>`<li><b>${pauseTitle(row)} · ${esc(row.criterion)}</b>
-        <h4>${esc(row.question)}</h4>${progressAtPause(row,esc)}${answerRecord(row,ui)}</li>`).join("")}</ol></details>`:""}
+        <h4>${esc(row.question)}</h4>${explanation(row,esc)}${progressAtPause(row,esc)}${answerRecord(row,ui)}</li>`).join("")}</ol></details>`:""}
   </section>`;
 }
 
@@ -123,6 +197,7 @@ export function replyDialog(run,ui){
       <button type="button" class="btn light" data-ask-close>取消</button></header>
     <div class="ask-scroll">${context(run.assistance,esc)}
       ${progressAtPause(run.assistance,esc)}
+      ${run.assistance.discovery?.status==="conflict"?`<p class="ask-conflict">请核实冲突依据。只有已审规则确实适用时才能续跑，否则请选择修订。</p>`:""}
       <fieldset><legend>处理方式</legend>
         <label><input type="radio" name="decision" value="confirm" required>
           <span><b>按已审规则续跑</b><small>${run.assistance.timing==="during"?"重新核对权限与回执，只继续未执行的用例。":"保留原任务和已完成步骤，重新校验权限后继续。"}</small></span></label>
@@ -130,7 +205,7 @@ export function replyDialog(run,ui){
           <span><b>要求修订需求</b><small>停止本轮，另建需求版本并重新复核。</small></span></label>
       </fieldset>
       <label class="ask-note">答复依据或修订说明
-        <textarea name="answer" required maxlength="500" rows="3" placeholder="请注明已有规则的依据，或需进一步澄清的边界。"></textarea></label>
+        <textarea name="answer" required maxlength="500" rows="3" placeholder="请写清适用条件和判断依据。需要改动规则时，请说明修订范围。"></textarea></label>
       <p class="ask-hint">答复不改变已审规则、执行权限或上线状态。</p>
     </div>
     <footer><p role="alert" hidden></p><button type="submit" class="btn primary">提交答复</button></footer>

@@ -1,4 +1,4 @@
-import {needsAssistance} from "./assistance.js";
+import {discoveryPanel,needsAssistance} from "./assistance.js";
 import {caseFacts,reviewAudit,springPlan,transactionSpec,transactionPlan,completeMatrix} from "./acceptance-review.js";
 
 // A business verdict always belongs to one plan, one script and one commit group.
@@ -241,6 +241,9 @@ export function gatePanel({req,rev,run,read=false,role,page},ui){
   const plan=gate?.plan??rev.business_plan;
   if(!plan || transactionPlan(plan) && run && !visible)return "";
   const cases=list(plan.cases);
+  const review=rev.acceptance_review;
+  const showDiscovery=visible && review?.status==="approved" && review.requirement===req.id &&
+    review.version===rev.number && review.token && review.token===gate?.plan?.review_sha256;
   const status=gate?.status??(plan.blocked?"blocked":"pending");
   const tag=gate??{status,label:plan.blocked?"需补充":run?"计划":"待执行"};
   const reason=plan.blocked;
@@ -267,6 +270,7 @@ export function gatePanel({req,rev,run,read=false,role,page},ui){
     <div class="bg-info"><span>需求 v${rev.number}</span>${hint?`<span>${hint}</span>`:""}<b>${detail}</b>
     ${gate?.current?`<code>${esc(gate.current.group.slice(0,14))}</code>`:""}</div>
     <p class="bg-note">${esc(note)}</p>
+    ${showDiscovery?discoveryPanel(review,esc,true):""}
     ${cases.length?`<div class="bg-cases">${body}</div>`:""}
     ${visible && (tx || plan.profile==="reviewed-examples/v1")?reviewAudit(rev.acceptance_review,ui):""}
     ${historyPanel(gate,run,ui)}

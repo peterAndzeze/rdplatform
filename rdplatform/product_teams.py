@@ -94,6 +94,9 @@ def _library(db, state, actor, product):
         return _review_issue(db, state, member, *args)
     incoming, statuses = team_rules.publications(db, state, actor, product, check)
     library = team_memory.Library(state, actor, product, lambda *args: check(actor, *args), incoming)
+    from . import assistance_memory
+    for project in product["projects"]:
+        library.items.extend(assistance_memory.library(db, state, actor, project))
     library.publication_status = statuses
     return library
 

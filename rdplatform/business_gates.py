@@ -31,13 +31,15 @@ def preview(state, requirement, revision):
         return business_checks.compile_plan(requirement, revision, access.project_repositories(project))
 
 
-def revision_view(state, actor, req, rev):
+def revision_view(state, actor, req, rev, *, db=None):
     plan = preview(state, req, rev)
     if plan and plan["profile"] not in REVIEWED:
         return dict(rev, business_plan=plan)
-    review = acceptance_reviews.view(state, actor, req, rev)
+    review = acceptance_reviews.view(state, actor, req, rev, db=db)
     if not review:
         return rev
+    if review["status"] == "blocked":
+        plan = None
     return {**rev, "acceptance_review": review, **({"business_plan": plan} if plan else {})}
 
 
