@@ -352,3 +352,98 @@ test("答复记录区分生效范围、过期和待核对，答复及返工统�
   run.status="scope_limited";
   assert.doesNotMatch(render(),/ask-metrics/);
 });
+
+function learnedPolicy(status="ask"){
+  const example=inferred(status);
+  const {ask,item,review}=example;
+  ask.question=item.question="请核对允许的借用次数。";
+  Object.assign(item,{key:"policy-4ac598d83a4d",topic:"借用次数上限",
+    policy:{subject:"共享设备",attribute:"借用次数上限",condition:"日间开放",relation:"上限",unit:"次"},
+    reason:"需确认上限",excerpt:"日间开放时按原规定借用。",evidence:[]});
+  review.discovery=[item];
+  review.clarifications=status==="resolved"?[]:[{...item,origin:"inferred"}];
+  return example;
+}
+test("通用决策在四岗与复核页展示对象、条件、属性和单位，可展开查来源并区分冲突",()=>{
+  const {req,rev,review,item,run}=learnedPolicy("conflict");
+  item.evidence.push({kind:"memory",label:"求助决策 · R-2 v3 · 有效至 2099-04-05",text:"旧答复 <img>"});
+  item.policy.condition+='<svg>';
+  item.policy.extra="内部字段";
+  const pages=new Set();
+  for(const role of ["intake","product","engineering","qa"]){
+    const link=assistanceLink(run,role,ui);
+    assert.match(link,/共享设备/);
+    assert.doesNotMatch(link,/旧答复|2099-04-05|R-2/);
+    pages.add(reviewPanel(req,rev,role,ui));
+  }
+  assert.equal(pages.size,4);
+  for(const html of [...pages,reviewBody(rev,review,ui),replyDialog(run,ui),assistanceCard(run,ui)]){
+    for(const piece of ["共享设备","日间开放&lt;svg>","借用次数上限","上限","单位","次","依据冲突",
+      "R-2 v3","有效至 2099-04-05","旧答复 &lt;img>"])assert.ok(html.includes(piece),piece);
+    assert.doesNotMatch(html,/内部字段|policy-4ac|<svg>|<img>|引用历史答复|name="share_decision"/);
+  }
+  const body=reviewBody(rev,review,ui);
+  assert.ok(body.indexOf("共享设备")<body.indexOf("</summary>"));
+  assert.doesNotMatch(reviewPanel(req,{...rev,acceptance_review:{...review,status:"blocked"}},"product",ui),/共享设备/);
+  run.status="scope_limited";
+  assert.equal(replyDialog(run,ui),"");
+});
+test("通用规则答复不预填数字，答复草稿与退回修订说明分离，未知和旧格式回退原答复",()=>{
+  const {run,ask,item}=learnedPolicy();
+  ask.can_share=true;
+  const form=replyDialog(run,ui);
+  assert.match(form,/name="policy_value"/);
+  assert.match(form,/<output/);
+  assert.match(form,/name="answer"/);
+  assert.doesNotMatch(form,/name="policy_value"[^>]* value=| checked|policy-4ac/);
+  assert.match(form,/name="share_decision" disabled/);
+  assert.match(form,/name="valid_until" disabled/);
+  for(const patch of [{policy:null},{policy:{...item.policy,attribute:null}},{key:"legacy"}]){
+    ask.discovery={...item,...patch};
+    const body=replyDialog(run,ui);
+    assert.doesNotMatch(body,/name="policy_value"|undefined/);
+    assert.match(body,/name="answer"/);
+  }
+});
+test("答复只使用当前规则的对象、属性和单位，预览与实际提交一致，不接受范围、公式或多值", async()=>{
+  const {policyAnswer}=await import("../web/assistance.js");
+  const {run,item}=learnedPolicy();
+  const expected="日间开放，共享设备的借用次数上限为4次。";
+  const answer=policyAnswer(item," ４ ");
+  assert.equal(answer,expected);
+  assert.equal(replyBuilder(run)("confirm",answer).answer,expected);
+  for(const value of [""," ","1 2","4次","3至5","<script>","-3","4e2","2.44444","0123456789","3\n4"])
+    assert.throws(()=>policyAnswer(item,value));
+  Object.assign(item.policy,{subject:"访客",attribute:"停留时限",relation:"时限",unit:"天",condition:""});
+  assert.equal(policyAnswer(item,"3"),"访客的停留时限为3天。");
+  assert.equal(policyAnswer(item,"0"),"访客的停留时限为0天。");
+  assert.equal(policyAnswer(item,"０．１２５"),"访客的停留时限为0.125天。");
+  assert.equal(policyAnswer(item,"999999999.1234"),"访客的停留时限为999999999.1234天。");
+  item.policy=null;
+  assert.throws(()=>policyAnswer(item,"3"));
+});
+test("单位不明须填写，取值型规则填写短语，无数字或单位的默认推断",async()=>{
+  const {policyAnswer}=await import("../web/assistance.js");
+  const {run,item}=learnedPolicy();
+  delete item.policy.unit;
+  assert.match(replyDialog(run,ui),/name="policy_unit"/);
+  for(const unit of ["", "3", "次数。另加", "<img>"])assert.throws(()=>policyAnswer(item,"2",unit));
+  assert.equal(policyAnswer(item,"2","次"),"日间开放，共享设备的借用次数上限为2次。");
+  Object.assign(item.policy,{attribute:"借用方式",relation:"取值"});
+  const form=replyDialog(run,ui);
+  assert.doesNotMatch(form,/name="policy_unit"|inputmode="decimal"/);
+  assert.match(form,/短语/);
+  assert.equal(policyAnswer(item,"现场登记"),"日间开放，共享设备的借用方式为现场登记。");
+  for(const text of ["", "  ", "现场登记。额外借用", "<img>"])assert.throws(()=>policyAnswer(item,text));
+});
+test("通用规则有冲突时只显示退回修订，不允许确认旧值或授权复用",()=>{
+  const {run,ask}=learnedPolicy("conflict");
+  ask.can_share=true;
+  const form=replyDialog(run,ui);
+  assert.match(form,/要求修订需求/);
+  assert.match(form,/value="revise"/);
+  assert.doesNotMatch(form,/name="policy_value"|name="share_decision"|value="confirm"|已审规则续跑/);
+  const build=replyBuilder(run);
+  assert.throws(()=>build("confirm","旧答复"));
+  assert.equal(build("revise","重新核对条件").decision,"revise");
+});

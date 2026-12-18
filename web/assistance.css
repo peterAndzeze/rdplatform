@@ -141,7 +141,7 @@
 .ask-basis li p,.ask-basis code {display:block;margin:2px 0 0;white-space:pre-wrap}
 .ask-basis code {font-size:12px;color:#48597a}
 .ask-basis code span {user-select:all;white-space:nowrap}
-.ask-conflict {border-left:3px solid #d58d99;padding-left:10px;color:#8d2746;font-size:13px}
+.ask-conflict {margin-bottom:14px;border-left:3px solid #d58d99;padding-left:10px;color:#8d2746;font-size:13px}
 .ask-record :is(.ask-saved,.ask-private) {display:block;margin:4px 0;font-size:13px;color:#096050}
 .ask-record .ask-private {color:#74510b}
 @media(max-width:620px){
@@ -183,4 +183,34 @@
   .ask-form:has(.ask-sharing) fieldset label {padding-block:8px}
   .ask-form:has(.ask-sharing) textarea {height:78px}
   .ask-metrics {gap:4px 12px;padding:8px 10px}
+}
+
+/* Keep the reviewed dimensions visible beside the finding, even when evidence is folded. */
+.ask-policy {
+  display:flex;flex-wrap:wrap;gap:3px 16px;color:#52627b;font-size:13px;line-height:1.6;
+}
+.ask-reason .ask-policy {margin-top:6px}
+.ask-policy b {margin-left:6px;font-weight:600;color:#253a5a}
+.ask-policy-source {font-size:13px;color:#146459}
+[data-finding=conflict] .ask-policy-source {color:#962943}
+.ask-finding[open] .ask-policy-source {display:none}
+.ask-value {scroll-margin:12px;padding:12px 14px;border-radius:10px;background:#f3f6fc;color:#344567;font-size:14px}
+.ask-value>div {display:flex;gap:10px;align-items:end}
+.ask-value label {min-width:0;flex:1;font-weight:600}
+.ask-value label+label {flex:0 0 38%}
+.ask-value b {max-width:40%;line-height:1.55;padding:9px 2px}
+.ask-value input {
+  display:block;border:1px solid #bfc9da;border-radius:8px;min-width:0;width:100%;min-height:42px;
+  background:white;color:var(--ink);margin-top:5px;padding:8px 10px;font-size:16px;font-weight:450;
+  font-variant-numeric:tabular-nums;
+}
+.ask-value small {display:block;margin-top:6px;font-size:13px;color:#51617e}
+.ask-value p {margin:10px 0 0;border-top:1px solid #dbe2ef;padding-top:8px;color:#4c6081;font-size:13px}
+.ask-value output {display:block;font-weight:600;line-height:1.55;color:#13665a;font-size:15px}
+.ask-value output:empty::before {content:"填写后可核对完整答复";font-size:14px;color:#536481;font-weight:450}
+.ask-value:has(input:user-invalid) output {color:#9d2141}
+@media(max-width:620px){
+  .ask-policy {gap:2px 12px}
+  .ask-value {padding:10px 12px}
+  .ask-value input {min-height:44px}
 }

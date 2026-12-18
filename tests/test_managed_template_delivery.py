@@ -152,7 +152,14 @@ class ManagedTemplateDeliveryTests(unittest.TestCase):
         targets = {task["repo"]: self.platform.tracked.binding_for_task(workspace, task) for task in tasks}
         self.assertTrue(all("check_service.py" in item.protected_paths for item in targets.values()))
         self.assertTrue(all("check_integration.py" in item.protected_paths for item in targets.values()))
-        config = self.platform.tracked.integration_config(workspace, reversed(tasks))
+        tracked = self.platform.tracked
+        with patch.object(tracked, "binding_for_task", wraps=tracked.binding_for_task) as lookup:
+            config = tracked.integration_config(workspace, reversed(tasks))
+        self.assertEqual(lookup.call_count, len(tasks))
+        # Never share the verified input across checks, roles or revocations.
+        with patch.object(tracked, "binding_for_task", side_effect=PlatformError("已撤权")):
+            with self.assertRaisesRegex(PlatformError, "已撤权"):
+                tracked.integration_config(workspace, tasks)
         self.assertEqual((config["repo"], config["script"]), ("audit", "check_integration.py"))
         commits = {task["repo"]: task["base"] for task in tasks}
         with self.platform.tracked.group_snapshot(workspace, commits, tasks=tasks) as root:

@@ -2,7 +2,7 @@
 from datetime import date, datetime, timedelta, timezone
 import re
 
-from . import access, ambiguity, ambiguity_context, decision_rules, document_review, requirement_intake, team_evidence
+from . import access, ambiguity, ambiguity_context, decision_ontology, decision_rules, document_review, requirement_intake, team_evidence
 from .domain import PlatformError
 
 
@@ -16,13 +16,30 @@ def expired(row):
 
 def shareable(item):
     if item and item["status"] == "ask" and not team_evidence._SENSITIVE.search(item["excerpt"]):
+        if item.get("policy"):
+            return item["key"]
         return decision_rules.scope(item["key"], item["excerpt"])
     return ""
+
+
+def _value(item, text, *, criterion=False):
+    if item.get("policy"):
+        return decision_ontology.read(item, text, criterion=criterion)
+    return decision_rules.value(item["key"], text, criterion=criterion)
+
+
+def _same_scope(item, text):
+    if item.get("policy"):
+        return bool(_value(item, text))
+    return bool(shareable(item) and decision_rules.scope(item["key"], text) == shareable(item))
 
 
 def check_answer(state, run, row, decision, answer, share, until):
     item = finding(state, run, row["index"])
     scene = shareable(item)
+    if decision == "confirm" and item and item.get("policy") and item["status"] == "conflict":
+        # A disagreement over units, an exception or multiple answers requires a new review.
+        raise PlatformError("存在冲突，请选择要求修订需求，重新核对本版的取值和单位。", 409)
     if decision == "confirm" and item and item["key"] in decision_rules.TOPICS and item["status"] == "conflict":
         # Only the explicit current clause can be confirmed. History cannot silently win.
         key = item["key"]
@@ -43,10 +60,11 @@ def check_answer(state, run, row, decision, answer, share, until):
                 raise ValueError
         except ValueError:
             raise PlatformError("有效期请填写今天或之后的日期，格式为 YYYY-MM-DD。", 400) from None
-    key = item["key"]
-    if (not decision_rules.value(key, answer) or decision_rules.scope(key, answer) != scene
+    if (not _value(item, answer) or not _same_scope(item, answer)
             or team_evidence._SENSITIVE.search(answer)
             or (share and team_evidence._SENSITIVE.search(state["requirements"][run["requirement"]]["title"]))):
+        if item.get("policy"):
+            raise PlatformError("请保留原有业务对象和条件，填写唯一取值并核对单位。", 400)
         raise PlatformError("请在答复中写清适用对象、唯一数值及单位，核对无误后再提交。", 400)
 
 
@@ -82,7 +100,9 @@ def record(db, state, run, row, answer):
     elif (key in decision_rules.TOPICS and (not shareable(item)
           or decision_rules.scope(key, answer) != shareable(item))):
         row["memory"] = "review"
-    elif key in ambiguity.TOPICS and len(ambiguity.values(key, answer)) == 1 and item["status"] != "conflict":
+    elif item["status"] != "conflict" and (
+            (item.get("policy") and _value(item, answer)) or
+            (key in ambiguity.TOPICS and len(ambiguity.values(key, answer)) == 1)):
         row["memory"] = "recorded"
         if link := state.get("document_links", {}).get(f"{run['requirement']}/{run['version']}"):
             row["document_pin"] = ambiguity_context._document_pin(db, state, access.project_for_run(state, run), link)
@@ -90,7 +110,7 @@ def record(db, state, run, row, answer):
         row["memory"] = "review"
 
 
-def _entries(db, state, project, *, include_expired=False):
+def _entries(db, state, project, *, include_expired=False, relevant=None):
     from . import acceptance_reviews, assistance
     repos = access.project_repositories(state["projects"][project])
     for run in state["runs"].values():
@@ -103,6 +123,8 @@ def _entries(db, state, project, *, include_expired=False):
                 or req["active"] != run["version"] or req["revisions"][-1]["number"] != run["version"]):
             continue
         for row in flow.get(assistance.RECORDS, []):
+            if relevant and not relevant(req, row):
+                continue
             if ((not include_expired and expired(row)) or row.get("memory") != "recorded" or row.get("decision") != "confirm"
                     or row["round"] != flow["round"] or row["status"] not in {"answered", "resumed"}
                     or row.get("confirmation") != assistance._confirmed(row)
@@ -138,7 +160,9 @@ def library(db, state, actor, project):
             yield dict(id=row["id"], project=project, requirement=req["id"], title=req["title"],
                        version=req["active"], role="product", revision=row["index"], kind="decision",
                        label="求助决策", at=row["answered_at"], current=True, digest=token,
-                       fields={"判定事项":item["topic"], "关联验收":row["criterion"], "产品决策":row["answer"],
+                       fields={**({"适用对象":item["policy"]["subject"], "适用条件":item["policy"]["condition"] or "原文未限定"}
+                                  if item.get("policy") else {}),
+                               "判定事项":item["topic"], "关联验收":row["criterion"], "产品决策":row["answer"],
                                "复用范围": "本项目同场景" if row.get("share_decision") else "同题同条款",
                                "有效期": row.get("valid_until") or "随来源版本与授权"})
 
@@ -147,18 +171,29 @@ def _matches(db, state, req, rev, *, include_expired=False):
     from .acceptance_examples import criteria
     title = requirement_intake._title_key(req["title"])
     labels = {r["text"] for r in criteria(rev["source"])}
-    scenes = {scene for clause in ambiguity._rows(rev["source"]).values()
+    clauses = ambiguity._rows(rev["source"]).values()
+    scenes = {scene for clause in clauses
               for key in decision_rules.TOPICS if (scene := decision_rules.scope(key, clause))}
-    for origin, item, row, token in _entries(db, state, req["project"], include_expired=include_expired):
+    scenes.update(p.key for text in clauses if (p := decision_ontology.parse(text, criterion=True)))
+
+    def relevant(origin, row):
+        # Cheap exclusion only. All positive matches still need live authority and document checks.
         if origin["id"] == req["id"]:
-            continue
+            return False
+        if row.get("share_decision"):
+            if p := decision_ontology.parse(row.get("answer")):
+                return p.key in scenes or any(decision_rules.scope(k, row["answer"]) in scenes
+                                              for k in decision_rules.TOPICS)
+            return bool(scenes)
+        return title and requirement_intake._title_key(origin["title"]) == title and row["rule"] in labels
+
+    for origin, item, row, token in _entries(db, state, req["project"], include_expired=include_expired,
+                                              relevant=relevant):
         scene = shareable(item)
         if row.get("share_decision"):
-            if (not scene or scene not in scenes or decision_rules.scope(item["key"], row["answer"]) != scene
-                    or not decision_rules.value(item["key"], row["answer"])):
+            if (not scene or scene not in scenes or not _same_scope(item, row["answer"])
+                    or not _value(item, row["answer"])):
                 continue
-        elif not title or requirement_intake._title_key(origin["title"]) != title or row["rule"] not in labels:
-            continue
         yield origin, item, row, token, scene
 
 
@@ -236,13 +271,13 @@ def development_rules(state, run):
     cases = {case["id"]: case for case in plan["cases"]}
     for item in _items(state, run):
         key = item["key"]
-        if key not in decision_rules.TOPICS:
+        if key not in decision_rules.TOPICS and not item.get("policy"):
             continue
         if item["status"] == "resolved":
-            values = {decision_rules.value(key, e["text"], criterion=e["kind"] == "document")
+            values = {_value(item, e["text"], criterion=e["kind"] == "document")
                       for e in item["evidence"] if e["kind"] != "code"}
         else:
-            values = {decision_rules.value(key, row["answer"]) for row in assistance._current(run)
+            values = {_value(item, row["answer"]) for row in assistance._current(run)
                       if (row.get("memory") == "recorded" or (item["status"] == "conflict"
                           and row.get("memory") == "review" and row.get("decision") == "confirm"))
                       and not expired(row)
@@ -250,7 +285,8 @@ def development_rules(state, run):
                       and finding(state, run, row["index"]) == item}
         case = cases.get(item["criterion"])
         if len(values) == 1 and "" not in values and case:
-            yield dict(repo=case["repo"], criterion=item["criterion"], topic=item["topic"], value=values.pop())
+            fields = {k:v for k,v in item.get("policy", {}).items() if k in {"subject","condition","relation"} and v}
+            yield dict(repo=case["repo"], criterion=item["criterion"], topic=item["topic"], value=values.pop(), **fields)
 
 
 def authorized(db, state, run):

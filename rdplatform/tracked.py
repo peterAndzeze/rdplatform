@@ -579,9 +579,17 @@ class TrackedDelivery:
                                        manifest=root / "manifest.json")
 
     def integration_config(self, workspace, tasks):
+        return self._integration_input(workspace, tasks)[0]
+
+    def _integration_input(self, workspace, tasks):
+        """Resolve one frozen script per invocation. No binding survives the check."""
         rows = self._tasks_by_repo(tasks)
-        if any(task.get("managed_repo") for task in rows.values()):
-            if not 2 <= len(rows) <= 8 or any(not self.binding_for_task(workspace, task).test_command for task in rows.values()):
+        managed = any(task.get("managed_repo") for task in rows.values())
+        if managed:
+            if not 2 <= len(rows) <= 8:
+                raise PlatformError("托管跨仓交付需每个仓库具有可信的模板检查", 409)
+            bindings = {repo: self.binding_for_task(workspace, task) for repo, task in rows.items()}
+            if not all(b.test_command for b in bindings.values()):
                 raise PlatformError("托管跨仓交付需每个仓库具有可信的模板检查", 409)
             preset = IntegrationBinding(min(rows), managed_template.INTEGRATION_CHECK, managed_template.INTEGRATION_SUITE)
         else:
@@ -589,11 +597,12 @@ class TrackedDelivery:
         if not preset:
             raise PlatformError("服务器尚未配置此仓库组的跨仓联调脚本", 400)
         task = rows[preset.repository]
-        binding = self.binding_for_task(workspace, task)
+        binding = bindings[preset.repository] if managed else self.binding_for_task(workspace, task)
         self.require_source(binding, task)
         _, source = self.original_file(binding, task["base"], preset.script)
-        return {"repo": preset.repository, "base": task["base"], "script": preset.script,
-                "suite": preset.suite, "sha256": sha256(source).hexdigest()}
+        config = {"repo": preset.repository, "base": task["base"], "script": preset.script,
+                  "suite": preset.suite, "sha256": sha256(source).hexdigest()}
+        return config, binding, source
 
     def integrate(self, workspace, run, lock_fds, *, is_current=None):
         self._require_current(is_current)
@@ -601,13 +610,9 @@ class TrackedDelivery:
         expected = commit_group(workspace, run["key"], tasks)
         if run.get("commit_group") != expected:
             raise PlatformError("提交组与当前交付证据不一致")
-        config = self.integration_config(workspace, tasks)
+        config, binding, script = self._integration_input(workspace, tasks)
         if run.get("integration") != config:
             raise PlatformError("固定联调脚本或预设已变化")
-        binding = self.binding_for_task(workspace, next(task for task in tasks if task["repo"] == config["repo"]))
-        _, script = self.original_file(binding, config["base"], config["script"])
-        if sha256(script).hexdigest() != config["sha256"]:
-            raise PlatformError("联调脚本与冻结版本不一致")
         for task in tasks:
             self._require_current(is_current)
             self._require_test_input(self.binding_for_task(workspace, task), task)

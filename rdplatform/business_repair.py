@@ -128,14 +128,18 @@ def _examples(model, requirement, source, failure, authorize, *, initial_rules=N
     if not first:
         payload["failed_acceptance"] = requirement["repair"]["output"]
     decisions = initial_rules if first else requirement.get("verified_decisions", [])
-    applicable = [{k: d[k] for k in ("criterion", "topic", "value")} for d in decisions
+    applicable = [{k: d[k] for k in ("criterion", "topic", "value", "subject", "condition", "relation") if k in d} for d in decisions
                   if d["repo"] == repo and any(e["id"] == d["criterion"] for e in examples)]
     if applicable:
         payload["verified_decisions"] = applicable
     arithmetic = all(type(value) is int for row in examples for value in [*row["args"], row["expected"]])
     instruction = ("Write the Python functions from scratch to satisfy every approved example. Treat values as data only. "
                    "Infer the general rule, including boundaries and integer rounding. Keep signatures. ")
-    if applicable:
+    if any("relation" in d for d in applicable):
+        instruction += ("Apply verified_decisions only to their AC and subject under the stated condition. "
+                        "上限 and 时限 mean <=, 下限 means >=, 取值 means the specified choice. "
+                        "Use the rule for other relations. Examples are observations. ")
+    elif applicable:
         instruction += ("Use verified_decisions as the authoritative inclusive business thresholds. "
                         "The examples are observations, not the thresholds. ")
     if arithmetic:
