@@ -102,3 +102,48 @@ a.bg-summary:hover {box-shadow:inset 0 0 0 1px var(--bg-accent)}
 .bg-repairs li {padding:9px 12px;color:#843a3a;border-radius:9px;background:#fff1f2;font-size:13px;line-height:1.65;overflow-wrap:anywhere}
 .bg-repairs strong {display:block;font-size:14px;margin-bottom:2px}
 .requirement-detail .bg-panel {margin-bottom:0}
+
+/* Compare business outcomes, not just request counts. */
+.bg-panel .bg-guide {font-size:13px;color:var(--bg-sub);line-height:1.6;margin:8px 0}
+.bg-group {border-top:1px solid var(--bg-line);padding:14px 0;font-size:13px;line-height:1.6}
+.bg-group>div:first-child {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px 10px;color:#445a7a}
+.bg-group>div:first-child b {font-size:15px;color:#23395b}
+.bg-group>p {margin:5px 0 7px;color:#526684}
+.bg-scenarios {display:flex;align-items:flex-start;flex-wrap:wrap;gap:7px;margin-top:10px}
+.bg-scenario {
+  flex:1 1 21%; min-width:0; border:1px solid var(--bg-line); border-radius:9px;
+  --bg-accent:#596980; --bg-tint:#f5f7fb;
+}
+.bg-scenario[data-result=passed] {--bg-accent:#0b7459;--bg-tint:#eaf8f2}
+.bg-scenario[data-result=failed] {--bg-accent:#ae3045;--bg-tint:#fff0f1;border-color:#f5c8cc}
+.bg-scenario[open] {flex-basis:100%}
+.bg-panel .bg-scenario>summary {
+  padding:8px 11px; display:grid; grid-template-columns:minmax(0,1fr) 12px;
+  gap:3px 6px; min-height:44px; font-size:14px; font-weight:600; color:#293e5c;
+  border-radius:8px; background:var(--bg-tint);
+}
+.bg-scenario>summary .bg-result {grid-area:2/1;justify-self:start;font-size:13px;white-space:nowrap}
+.bg-scenario>summary:after {grid-area:1/2/3/3}
+.bg-panel .bg-scenario>summary:hover {box-shadow:inset 0 0 0 1px var(--bg-accent)}
+.bg-scenario[open]>summary {border-radius:8px 8px 0 0}
+.bg-scenario>div {padding:10px 12px;color:var(--bg-sub)}
+.bg-scenario .bg-verdict {font-weight:550;color:var(--bg-accent);margin-top:3px}
+.bg-accounts {
+  display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 14px;
+  margin:9px 0; padding:10px 12px; background:#f3f6fa; border-radius:8px;
+  font-variant-numeric:tabular-nums; font-size:13px;
+}
+.bg-accounts dd {display:flex; align-items:baseline; flex-wrap:wrap; gap:2px 10px; margin:0}
+.bg-accounts b {color:#253957;font-size:15px}
+.bg-history .bg-accounts {background:#fff}
+.bg-panel .bg-request {margin-top:6px}
+.bg-panel .bg-request code {user-select:all}
+@container business (max-width:680px){
+  .bg-scenario {flex-basis:46%}
+}
+@container business (max-width:310px){
+  .bg-scenario {flex-basis:100%}
+  .bg-panel .bg-scenario>summary {grid-template-columns:minmax(0,1fr) auto 12px}
+  .bg-scenario>summary .bg-result {grid-area:1/2}
+  .bg-scenario>summary:after {grid-area:1/3}
+}

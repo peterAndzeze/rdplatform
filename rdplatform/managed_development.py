@@ -5,10 +5,11 @@ import re
 from contextlib import nullcontext
 from copy import copy, deepcopy
 
-from . import business_repair, development, field_examples, model_handoff_context, model_transport, quality_scan, record_fields, repair_skills
+from . import (business_repair, development, field_examples, java_sandbox, model_handoff_context,
+               model_transport, quality_scan, record_fields, repair_skills, transaction_cases)
 from .development import Development
 from .domain import PlatformError
-from .models import QWEN_ID, is_local
+from .models import QWEN_ID, QWEN_MODEL, is_local
 
 
 REPOSITORY_HEADING = re.compile(r"##[ \t]+([a-z0-9-]+)([ \t]*仓(?:库)?)?[ \t]*")
@@ -143,6 +144,22 @@ def propose_quality(model, requirement, base, files, *, authorize=None, skill=No
     return _submit_quality(model, instruction, data, schema, authorize)
 
 
+def _transaction_plan(run):
+    plan = (run.get("business_policy") or {}).get("plan", {})
+    return plan if plan.get("profile") == java_sandbox.PROFILE else None
+
+
+def _require_java_scope(plan, config):
+    model = (config or {}).get("model", {})
+    if (model.get("id") != QWEN_ID or model.get("model") != QWEN_MODEL or model.get("destination") != "local"
+            or model.get("transport") != "managed-qwen"):
+        raise PlatformError("事务交付仅允许使用受管本机 Qwen。", 403)
+    entries = config.get("repositories") or []
+    if ({e["repo"] for e in entries} != {c["repo"] for c in plan["cases"]}
+            or any(list(e["paths"]) != ["Effect.java"] for e in entries)):
+        raise PlatformError("事务交付每仓仅可授权 Effect.java，且须覆盖全部复核用例。", 403)
+
+
 class ManagedDevelopment(Development):
     _record_targets = None
     _check_examples = False
@@ -197,6 +214,9 @@ class ManagedDevelopment(Development):
     def _local_repair_proposal(self, model, requirement, base, files, original, require_current, authorize):
         if self._business_repair:
             require_current()
+            if self._business_repair.get("suite") == transaction_cases.PROFILE:
+                return transaction_cases.propose(model, requirement, files, original, authorize,
+                                                 failure=self._business_repair)
             if result := business_repair.propose(model, requirement, files, original, authorize,
                                                  failure=self._business_repair):
                 return result
@@ -217,8 +237,13 @@ class ManagedDevelopment(Development):
         return scoped
 
     def configure(self, workspace, run, payload, *, preview=False):
-        return Development.configure(self._scoped(workspace, run.get("tasks", ())), workspace, run, payload,
-                                     preview=preview)
+        scoped = self._scoped(workspace, run.get("tasks", ()))
+        config = Development.configure(scoped, workspace, run, payload, preview=preview)
+        if plan := _transaction_plan(run):
+            _require_java_scope(plan, config)
+            if not java_sandbox.available():
+                raise PlatformError("事务验收需要 JDK 17 及以上和已校验的 H2 2.2.224，请先配置本机运行环境。", 503)
+        return config
 
     def check_current_scope(self, workspace, tasks, configuration, *, repair=False):
         return Development.check_current_scope(self._scoped(workspace, tasks), workspace, tasks, configuration,
@@ -230,11 +255,14 @@ class ManagedDevelopment(Development):
         targets = snapshot.get("record_fields") if self.propose in (development.propose, model_handoff_context.propose) else None
         fixes = snapshot.get("rule_repairs")
         business = ((snapshot.get("repair") or {}).get("failure") or {}).get("failure_kind") == "business"
+        transaction = _transaction_plan(snapshot)
+        if transaction:
+            _require_java_scope(transaction, snapshot["development"])
         if fixes or business:
             model = self.models.get(snapshot["development"]["model"]["id"])
             if not is_local(model) or model.get("id") != QWEN_ID or model.get("runtime") != "managed-qwen":
                 raise PlatformError("规则修复仅允许使用受管本机 Qwen", 403)
-        if scoped is self and (business or targets or fixes or snapshot.get("requirement", {}).get("quality_gate_feedback")):
+        if scoped is self and (transaction or business or targets or fixes or snapshot.get("requirement", {}).get("quality_gate_feedback")):
             scoped = copy(self)
         if scoped is not self:
             scoped._business_repair = snapshot["repair"]["failure"] if business else None
@@ -247,6 +275,13 @@ class ManagedDevelopment(Development):
             proposal = scoped.propose
 
             def propose(model, requirement, base, files, **options):
+                if transaction and not snapshot.get("repair"):
+                    repo = requirement["repository"]
+                    cases = [c for c in transaction["cases"] if c["repo"] == repo]
+                    request = {"repository": repo, "approved_cases": cases, "source": cases[0]["label"]}
+                    if proposal in (development.propose, model_handoff_context.propose):
+                        return transaction_cases.initial(model, request, files, candidate_write)
+                    return proposal(model, request, base, files, authorize=candidate_write)
                 if is_local(model) and requirement.get("repository") in aliases and isinstance(requirement.get("source"), str):
                     requirement = {**requirement, "source": _legacy_repository_headings(requirement["source"], aliases)}
                 if fixes and not snapshot.get("repair") and not snapshot.get("precheck_feedback"):

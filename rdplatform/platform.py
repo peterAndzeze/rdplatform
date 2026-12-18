@@ -918,7 +918,7 @@ class Platform:
         if req.get("active") is not None and state["projects"][req["project"]].get("mode") == "new":
             selected = ([task["repo"] for task in design["tasks"]] if design is not None
                         else access.project_repositories(state["projects"][req["project"]]))
-            business_gates.require_approval(state, req, selected)
+            business_gates.require_approval(state, req, selected, design)
         if design is None:
             run = self.tracked.start(state, req, payload)
         else:

@@ -110,3 +110,53 @@
   .ar-form {max-height:none;height:auto}
   .ar-body {overflow:visible}
 }
+
+/* A signed transaction plan always keeps all four tests beside its original rule. */
+.ar-scenario {
+  display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:12px;
+  font-size:13px; color:#405577;
+}
+.ar-scenario b {margin-right:4px;color:#344c70}
+.ar-scenario span {background:#f2f5fc;border-radius:6px;padding:3px 7px}
+.ar-tx-facts {
+  justify-content:space-between; gap:8px 16px; margin:10px 0;
+  background:#f4f7fc; border-radius:8px; padding:7px 12px; color:#253752;
+  font-variant-numeric:tabular-nums; font-weight:600;
+}
+.ar-tx-facts dd {margin:0}
+.ar-tx-facts code {font-size:13px; color:#364b6b}
+.ar-editor {overflow-wrap:anywhere}
+.ar-risks {display:grid;list-style:none;margin:10px 0;padding:0;font-size:13px;color:#526786}
+.ar-risks:last-child {margin-bottom:1px}
+.ar-risks li {
+  display:grid; grid-template-columns:90px minmax(0,1fr) auto; gap:3px 10px;
+  align-items:center;padding:7px 0; border-bottom:1px solid #e9edf4;
+}
+.ar-risks li:last-child {border:0}
+.ar-risks b {color:#324764;font-weight:600}
+.ar-risks code {font-size:12px}
+@container examples (max-width:540px) {
+  .ar-risks li {grid-template-columns:minmax(0,1fr) auto}
+  .ar-risks span {grid-area:2/1/3/-1}
+  .ar-tx-facts div:first-child {width:100%}
+}
+@media(max-width:600px) {
+  .ar-editor .ar-risks li {grid-template-columns:minmax(0,1fr) auto}
+  .ar-editor .ar-risks span {grid-area:2/1/3/-1}
+  .ar-editor .ar-tx-facts div:first-child {width:100%}
+}
+
+/* Keep the Java launch controls reachable while checking each authorized file. */
+.dialog .form:has([name=source_paths][readonly]) textarea {
+  min-height:58px; font-weight:450;
+}
+.dialog .form [name=source_paths][readonly] {
+  background:#f4f7fb; color:#304966; font:14px/1.6 ui-monospace,monospace;
+}
+@media(max-width:660px) {
+  .dialog .form:has([name=source_paths][readonly])>.actions {
+    background:white; position:sticky; bottom:0; z-index:1; margin:0 -5px -8px;
+    border-top:1px solid var(--edge); padding:10px 5px;
+  }
+  .dialog .form:has([name=source_paths][readonly])>.actions .btn {flex:1; min-height:42px}
+}

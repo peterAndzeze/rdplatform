@@ -53,6 +53,7 @@ def check_service(path, inputs):
 '''
 
 STARTER_FILES = {
+    "Effect.java": "// Pending reviewed transaction implementation.\n",
     "service.py": '''"""Starter contract for this service."""
 
 CONTRACT_VERSION = 1

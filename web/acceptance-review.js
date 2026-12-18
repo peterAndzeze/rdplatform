@@ -13,6 +13,44 @@ const tips={
   qa:"复核输入类型、预期结果和条件边界。"
 };
 const json=v=>JSON.stringify(v);
+const txTips={
+  intake:"核对每条标准的原文、业务动作及目标仓库。",
+  product:"对照原文检查金额单位和数量，重点核对退款与券的边界。",
+  engineering:"实现各仓的 Effect.java，核对重复请求和重试的业务键。",
+  qa:"逐项比对数据库与接口沙箱，检查失败中间态和重试结果。"
+};
+export const transactionPlan=plan=>plan?.profile==="java-transaction/v1";
+export function transactionPaths(run){
+  if(!transactionPlan(run?.business_gate?.plan))return null;
+  return run.tasks.map(t=>run.tasks.length===1?"Effect.java":t.repo+":Effect.java").join("\n");
+}
+export const boundaries={
+  timeout_before:["入账前超时","接口未入账，重试补齐执行"],
+  timeout_after:["入账后超时","接口已入账，重试不得重复执行"],
+  duplicate:["重复请求","同一业务键并发提交，仅执行一次"],
+  rollback:["事务回滚","回滚后两侧均为零，重试仅执行一次"]
+};
+const boundaryName=fault=>Object.hasOwn(boundaries,fault)?boundaries[fault][0]:"未知场景";
+export function completeMatrix(cases,criteria){
+  if(!cases?.length || !criteria?.length || cases.length!==criteria.length*Object.keys(boundaries).length)return false;
+  return new Set(cases.map(c=>c.id)).size===cases.length && criteria.every(({id})=>{
+    const rows=cases.filter(c=>c.criterion===id);
+    return rows.length===4 && Object.keys(boundaries).every(fault=>rows.some(c=>c.fault===fault &&
+      c.repo===rows[0].repo && c.effect===rows[0].effect && c.expected===rows[0].expected &&
+      Number.isSafeInteger(c.expected) && c.expected>0 && c.args?.[0]===fault && c.args[1]===c.expected));
+  });
+}
+function boundaryList(items,esc){
+  return `<ul class="ar-risks">${items.map(c=>`<li><b>${boundaryName(c.fault)}</b><span>${esc(boundaries[c.fault]?.[1])}</span>
+    <code>${esc(c.id)}</code></li>`).join("")}</ul>`;
+}
+function txFacts(item,esc){
+  return `<dl class="ar-facts ar-tx-facts">
+    <div><dt>Java 服务</dt><dd><code>${esc(item.repo)}/Effect.java · ${esc(item.function)}</code></dd></div>
+    <div><dt>业务动作</dt><dd>${esc(item.effect)}</dd></div>
+    <div><dt>预期数值 · 原文单位</dt><dd>${esc(item.expected)}</dd></div>
+  </dl>`;
+}
 const proposal=(req,rev)=>{
   const info=rev?.acceptance_review;
   return info && info.requirement===req?.id && info.version===rev.number ? info : null;
@@ -34,6 +72,7 @@ const icon=`<svg width="19" height="19" viewBox="0 0 24 24" stroke="currentColor
   stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M7 4H5a1 1 0 0 0-1 1v15a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V5a1 1 0 0 0-1-1h-2M8 2h8v5H8zM8 13l3 3 5-6"/></svg>`;
 
 export function caseFacts(item,esc){
+  if(item?.fault && item.criterion)return txFacts(item,esc);
   if(!item?.function || !Array.isArray(item.args) || !Object.hasOwn(item,"expected"))return "";
   return `<dl class="ar-facts">
     <div><dt>调用函数</dt><dd><code>${esc(item.repo)}/service.py · ${esc(item.function)}</code></dd></div>
@@ -54,7 +93,7 @@ export function reviewPanel(req,rev,role,ui){
   const {esc,btn}=ui;
   const current=rev.number===req.active || rev.status==="draft" && rev.number===req.revisions.at(-1)?.number;
   const {status,criteria=[],cases=[]}=info;
-  const pending=status==="pending",approved=status==="approved";
+  const pending=status==="pending",approved=status==="approved",java=transactionPlan(info);
   const payload={requirement:req.id,version:rev.number};
   const canGenerate=current && info.can_generate===true && ui.canEdit() && !approved && status!=="generating";
   const generate=btn(cases.length?"重新生成":actions[status]||"生成验收用例","generate_acceptance_cases",
@@ -64,24 +103,28 @@ export function reviewPanel(req,rev,role,ui){
     "已固定验收用例。交付后可在测试页核对同一组提交的结果。" :
     pending ? "人工批准后才能按这些用例执行验收。" :
     status==="generating" ? "本机 Qwen 正在提取验收标准并生成用例，完成后会自动更新。" :
+    java ? "本机 Qwen 将为每项标准补齐 4 类故障用例。需负责人批准后才能执行。" :
     "本机 Qwen 将根据需求原文生成输入和预期结果，复核后用于交付验收。");
   const rows=criteria.map(criterion=>{
-    const item=cases.find(r=>r.id===criterion.id);
-    const call=item ? `<code>${esc(item.repo)} · ${esc(item.function)}(…) → ${esc(json(item.expected))}</code>`:"";
+    const related=java ? cases.filter(c=>c.criterion===criterion.id):[];
+    const item=java ? related[0]:cases.find(r=>r.id===criterion.id);
+    const call=related.length ? `<code>${esc(item.repo)} · ${esc(item.effect)} · ${related.length} 条</code>` : item ? `<code>${esc(item.repo)} · ${esc(item.function)}(…) → ${esc(json(item.expected))}</code>`:"";
     const line=`<span class="ar-id">${esc(criterion.id)}</span><span>${esc(criterion.text)}</span>`;
     const source=rev.source?.split(/\r?\n/)[criterion.line-1];
     const details=`<blockquote>第 ${esc(criterion.line)} 行 · ${esc(source||criterion.text)}</blockquote>`;
     return `<details data-release-evidence="plan-${esc(req.id)}-${rev.number}-${esc(criterion.id)}">
-      <summary>${line}${call}</summary>${details}${caseFacts(item,esc)}</details>`;
+      <summary>${line}${call}</summary>${details}${caseFacts(item,esc)}${related.length?boundaryList(related,esc):""}</details>`;
   }).join("");
   const statusText=Object.hasOwn(states,status)?states[status]:"待核对";
-  const hint=current && tips[role] ? tips[role]+" " : "";
+  const roleTips=java?txTips:tips;
+  const hint=current && roleTips[role] ? roleTips[role]+" " : "";
   return `<section class="ar-plan" data-acceptance-plan="${esc(status)}" aria-label="业务验收用例" tabindex="-1">
     <header><div class="ar-heading">${icon}<h3>业务验收用例</h3><span class="ar-chip">${statusText}</span></div>
       <div class="ar-tools">${generate}${review}</div></header>
     <p class="ar-tip" aria-live="polite">${esc(hint+next)}</p>
     <div class="ar-meta"><span>需求 v${rev.number}</span><span>${criteria.length} 项标准</span><span>${cases.length} 条用例</span>
       ${info.generated_at?`<span>本机 Qwen · ${esc(ui.time(info.generated_at))}</span>`:""}</div>
+    ${java?`<div class="ar-scenario"><b>Java 事务验收</b>${Object.values(boundaries).map(([title])=>`<span>${title}</span>`).join("")}</div>`:""}
     ${reviewAudit(info,ui)}
     ${rows?`<div class="ar-list">${rows}</div>`:""}
   </section>`;
@@ -104,6 +147,11 @@ export function reviewPayload(info,decision,comment,rows){
   const note=comment.trim();
   if(!note && decision==="reject")throw new Error("请填写退回原因。");
   if(note.length>500)throw new Error("复核意见不能超过 500 字。");
+  if(transactionPlan(info)){
+    if(decision==="approve" && !completeMatrix(info.cases,info.criteria))
+      throw new Error("边界用例缺失或重复，请退回重新生成。");
+    return {requirement,version,token,decision,note,cases:info.cases};
+  }
   if(decision==="approve" && (!rows.length || rows.length!==info.cases.length))throw new Error("请逐条核对全部用例。");
   const cases=decision==="reject"?info.cases:info.cases.map((original,i)=>{
     const row=rows[i],name=row.function.trim(),label=original.id+" · ";
@@ -118,12 +166,22 @@ export function reviewPayload(info,decision,comment,rows){
 
 export function reviewBody(rev,info,{esc}){
   const lines=rev.source.split(/\r?\n/);
+  const java=transactionPlan(info);
+  const txReview=()=>`<p class="ar-help">逐条核对业务动作、仓库和原文单位。每项将执行 4 类故障，重试后数据库与接口沙箱应各生效一次。整组批准或填写原因退回。</p>
+    ${info.criteria.map(c=>{
+      const items=info.cases.filter(item=>item.criterion===c.id);
+      return `<fieldset class="ar-editor" data-case="${esc(c.id)}">
+        <legend>${esc(c.id)} <span>原文 · 第 ${esc(c.line)} 行</span></legend>
+        <p>${esc(lines[c.line-1]||c.text)}</p>
+        ${caseFacts(items[0],esc)}${boundaryList(items,esc)}
+      </fieldset>`;
+    }).join("")}`;
   return `<form data-form="acceptance-review" class="ar-form">
     <header><div><h2 id="dialog-title">复核验收用例</h2>
       <p>需求 v${rev.number} · 本机 Qwen 生成 · ${info.cases.length} 条用例</p></div>
       <button type="button" class="btn light small" data-ar-close>关闭</button></header>
     <div class="ar-body">
-      <p class="ar-help">请对照原文核对每条用例。输入参数按函数顺序填入数组，文本用英文双引号包围，如 <code>[12, "普通"]</code>。</p>
+      ${java?txReview():`<p class="ar-help">请对照原文核对每条用例。输入参数按函数顺序填入数组，文本用英文双引号包围，如 <code>[12, "普通"]</code>。</p>
       ${info.cases.map(item=>`<fieldset class="ar-editor" data-case="${esc(item.id)}">
         <legend>${esc(item.id)} <span>原文 · 第 ${esc(item.line)} 行</span></legend>
         <p>${esc(lines[item.line-1]||item.label)}</p>
@@ -134,7 +192,7 @@ export function reviewBody(rev,info,{esc}){
           <label>输入参数<textarea name="args" rows="1" spellcheck="false">${esc(json(item.args))}</textarea></label>
           <label>预期返回值<textarea name="expected" rows="1" spellcheck="false">${esc(json(item.expected))}</textarea></label>
         </div>
-      </fieldset>`).join("")}
+      </fieldset>`).join("")}`}
       <label class="ar-comment">复核意见 <span>退回时必填</span>
         <textarea name="note" maxlength="500" rows="2" placeholder="记录修正的原因或待澄清的边界"></textarea></label>
     </div>

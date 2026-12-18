@@ -7,7 +7,7 @@ import json
 from time import time
 from uuid import uuid4
 
-from . import access, acceptance_examples as examples, development, maintenance, models
+from . import access, acceptance_examples as examples, development, maintenance, models, transaction_cases
 from .domain import PlatformError, activity, entity, now
 
 GENERATE = "generate_acceptance_cases"
@@ -17,6 +17,10 @@ LEDGER = "acceptance_reviews"
 UNAVAILABLE = "受管本机 Qwen 不可用，未切换到外部模型。"
 PENDING = "请先生成业务验收用例，并由负责人复核通过后再启动交付。"
 STALE = "验收依据已变化，请刷新当前版本后重新核对。"
+
+
+def adapter(source):
+    return transaction_cases if transaction_cases.declared(source) else examples
 
 
 def _hash(value):
@@ -40,9 +44,10 @@ def _row(state, req, rev):
 def _scope(state, req, rev):
     project = state["projects"][req["project"]]
     link = state.get("document_links", {}).get(_key(req, rev)) or {}
+    engine = adapter(rev["source"])
     return _hash([state["workspace"], req["project"], req["id"], rev["number"], rev["source"],
                   [link.get(k) for k in ("document", "version", "digest", "source_sha256")],
-                  list(access.project_repositories(project)), examples.PROFILE, examples.SCRIPT])
+                  list(access.project_repositories(project)), engine.PROFILE, engine.SCRIPT])
 
 
 def _inputs(state, req, rev):
@@ -50,13 +55,13 @@ def _inputs(state, req, rev):
     if project.get("mode") != "new" or req.get("sample") or not isinstance(rev.get("source"), str):
         return [], ""
     try:
-        return examples.criteria(rev["source"]), ""
+        return adapter(rev["source"]).criteria(rev["source"]), ""
     except PlatformError as error:
         return [], str(error)
 
 
 def _required(rev, row, criteria, error):
-    return bool(row or ((criteria or error) and examples.declared(rev["source"])))
+    return bool(row or ((criteria or error) and adapter(rev["source"]).declared(rev["source"])))
 
 
 def _seal(data):
@@ -76,11 +81,14 @@ def _approved(state, req, rev):
     if not row or row["status"] != "approved" or not _intact(state, req, rev, row):
         return None
     repos = access.project_repositories(state["projects"][req["project"]])
+    engine = adapter(rev["source"])
     try:
-        cases = examples.validate(rev["source"], list(repos), row["cases"])
+        cases = engine.validate(rev["source"], list(repos), row["cases"])
+        if engine is transaction_cases and _hash(cases) != _hash(row["candidate"]):
+            return None
     except (KeyError, ValueError, TypeError, PlatformError):
         return None
-    return dict(profile=examples.PROFILE, cases=deepcopy(cases), script_sha256=examples.SCRIPT, blocked="",
+    return dict(profile=engine.PROFILE, cases=deepcopy(cases), script_sha256=engine.SCRIPT, blocked="",
                 review_sha256=row["token"], reviewer=row["reviewer"], reviewed_at=row["reviewed_at"])
 
 
@@ -124,6 +132,7 @@ def view(state, actor, req, rev):
         reason = "确认当前需求版本后即可由本机 Qwen 生成用例。"
     mutable = current and actor.role in ("owner", "editor")
     return dict(requirement=req["id"], version=rev["number"], repos=repos, criteria=criteria, status=status,
+                profile=adapter(rev["source"]).PROFILE,
                 can_generate=mutable and status in ("ready", "rejected", "failed"),
                 can_review=mutable and actor.role == "owner" and status == "pending",
                 required=_required(rev, row, criteria, error), reason=reason, model=models.QWEN_ID,
@@ -150,7 +159,7 @@ def _context(platform, db, actor, payload, *, owner=False):
     criteria, error = _inputs(state, req, rev)
     if not criteria:
         raise PlatformError(error or "当前版本缺少可用的验收条款，请核对验收段落。")
-    if business_checks.compile_plan(req, rev, repos):
+    if adapter(rev["source"]) is examples and business_checks.compile_plan(req, rev, repos):
         raise PlatformError("此版本已有固定业务验收方案，不能覆盖。")
     return state, user, req, rev, repos
 
@@ -207,8 +216,9 @@ def generate(platform, actor, payload):
 
     try:
         model = _model(platform, actor.workspace)
-        cases, usage = examples.generate(model, source, repos, authorize)
-        cases = examples.validate(source, repos, cases)
+        engine = adapter(source)
+        cases, usage = engine.generate(model, source, repos, authorize)
+        cases = engine.validate(source, repos, cases)
         with platform.store.transaction() as db:
             state, user, req, rev = verify(db)
             candidate = dict(attempt, status="pending", generated_at=now(), cases=cases, usage=usage)
@@ -244,7 +254,11 @@ def review(platform, actor, payload):
             raise PlatformError(STALE)
         cases = prior["cases"]
         if decision == "approve":
-            cases = examples.validate(rev["source"], repos, payload.get("cases", cases))
+            engine = adapter(rev["source"])
+            submitted = payload.get("cases", cases)
+            if engine is transaction_cases and _hash(submitted) != _hash(cases):
+                raise PlatformError("事务边界须整组复核，修改请退回并重新生成。", 409)
+            cases = engine.validate(rev["source"], repos, submitted)
         reviewed = dict(prior, cases=deepcopy(cases), candidate=prior["cases"], candidate_token=prior["token"],
                         reviewer=user.name, reviewer_id=user.identity, reviewed_at=now(), note=note.strip(),
                         decision=decision, status="approved" if decision == "approve" else "rejected")

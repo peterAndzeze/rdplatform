@@ -1,4 +1,4 @@
-import {caseFacts,reviewAudit} from "./acceptance-review.js";
+import {caseFacts,reviewAudit,boundaries,transactionPlan,completeMatrix} from "./acceptance-review.js";
 
 // A business verdict always belongs to one plan, one script and one commit group.
 // Shared projections keep navigation, the workbench and the release form consistent.
@@ -30,6 +30,24 @@ function boundTo(run,gate,last){
     cases.every((c,i)=>c.id && c.repo && results[i]?.id===c.id && results[i].repo===c.repo &&
       typeof results[i].passed==="boolean" && typeof results[i].detail==="string" && results[i].detail.trim());
 }
+function transactionResults(plan,last){
+  if(!transactionPlan(plan))return true;
+  const groups=[...new Set(plan.cases.map(c=>c.criterion))].map(id=>({id}));
+  const requestByFault=new Map();
+  return completeMatrix(plan.cases,groups) && plan.cases.every((c,i)=>{
+    const e=last.results[i].evidence,timeout=c.fault.startsWith("timeout");
+    const id=e?.operation_id;
+    if(typeof id!=="string" || !/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(id))return false;
+    if(requestByFault.has(c.fault) && requestByFault.get(c.fault)!==id)return false;
+    requestByFault.set(c.fault,id);
+    return e.requests===(timeout?1:2) && e.acknowledged===1 &&
+      e.local_count===1 && e.external_count===1 && e.control_passed===true &&
+      e.local_total===c.expected && e.external_total===c.expected &&
+      e.attempts===(timeout?2:1) && e.timed_out===timeout && e.rolled_back===(c.fault==="rollback") &&
+      e.intermediate_local===(timeout?1:0) && e.intermediate_external===(c.fault==="timeout_after"?1:0);
+  }) && new Set(requestByFault.values()).size===Object.keys(boundaries).length;
+}
+
 function sameTemplate(last){
   const {review,test}=last?.template??{};
   return [review,test].every(r=>r?.group===last.group && r.passed===true && digest(r.script_sha256)) &&
@@ -44,7 +62,7 @@ export function gateState(run){
   const bound=boundTo(run,gate,last);
   let status=Object.hasOwn(labels,gate.status)?gate.status:"blocked";
   if(gate.plan?.blocked)status="blocked";
-  if(status==="passed" && (run.status!=="tracked_verified" || !bound || !last.passed || !last.results.every(r=>r.passed) || !sameTemplate(last)))
+  if(status==="passed" && (run.status!=="tracked_verified" || !bound || !last.passed || !last.results.every(r=>r.passed) || !sameTemplate(last) || !transactionResults(gate.plan,last)))
     status="stale";
   const current=bound && (status==="passed" || ["failed","repairing"].includes(status) && !last.passed)?last:null;
   const failures=list(current?.results).filter(r=>!r.passed).map(r=>r.id);
@@ -72,6 +90,40 @@ export function gateSummary(run,{esc}){
   const progress=state.passed ? "已核对 "+state.current.results.length+" 项" : failed||"查看回执";
   return `<a class="bg-summary" href="${esc(testsLink(run))}" data-bg-status="${state.status}">
     ${statusTag(state)}<span>${progress} →</span></a>`;
+}
+
+function transactionEvidence(item,e,esc){
+  if(!e)return '<p class="bg-empty">收到对应提交组的事务回执后，将在此显示两侧记录。</p>';
+  const n=value=>Number.isSafeInteger(value)?esc(value):"—";
+  const mark=value=>value===true?"通过":value===false?"失败":"待核对";
+  const account=(title,count,total)=>`<div><dt>${title}</dt><dd><b>${n(count)} 笔</b>合计 ${n(total)}</dd></div>`;
+  const middle=item.fault==="rollback"?"回滚后":item.fault==="duplicate"?"":"超时后";
+  const trace=e.operation_id?`<p class="bg-request">请求编号 <code>${esc(e.operation_id)}</code></p>`:"";
+  return `<dl class="bg-accounts">${account("数据库",e.local_count,e.local_total)}
+    ${account("接口沙箱",e.external_count,e.external_total)}</dl>
+    ${middle?`<p>${middle}、重试前　数据库 ${n(e.intermediate_local)} 笔 · 接口沙箱 ${n(e.intermediate_external)} 笔</p>`:""}
+    <p>服务请求 ${n(e.requests)} 次 · 沙箱调用 ${n(e.attempts)} 次 · 已确认 ${n(e.acknowledged)} 笔 · 异键对照${mark(e.control_passed)}</p>${trace}`;
+}
+
+function scenarioGroup(items,rev,receipt,esc,prefix){
+  const first=items[0];
+  const rows=items.map(c=>{
+    const result=receipt?.results.find(r=>r.id===c.id && r.repo===c.repo);
+    const status=result?(result.passed?"passed":"failed"):"pending";
+    const [title,tip]=Object.hasOwn(boundaries,c.fault)?boundaries[c.fault]:["待核对",""];
+    return `<details class="bg-scenario" data-bg-case="${esc(c.id)}" data-result="${status}"
+        data-release-evidence="${esc(prefix+"-"+c.id)}">
+      <summary><span>${title}</span><span class="bg-result">${glyph(status)}${result?result.passed?"通过":"未通过":"待验证"}</span></summary>
+      <div><p><b>${esc(c.id)}</b> · ${tip}</p>
+        ${result?.detail?`<p class="bg-verdict">${esc(result.detail)}</p>`:""}
+        ${transactionEvidence(c,result?.evidence,esc)}</div></details>`;
+  }).join("");
+  const line=rev.source?.split(/\r?\n/)[first.line-1] || first.label;
+  return `<article class="bg-group">
+    <div><b>${esc(first.criterion)} · ${esc(first.effect)}</b><span>预期 1 笔 · 数值 ${esc(first.expected)}</span></div>
+    <p>原文第 ${esc(first.line)} 行 · ${esc(line)}</p>
+    <code>${esc(first.repo)}/Effect.java · ${esc(first.function)}</code>
+    <div class="bg-scenarios">${rows}</div></article>`;
 }
 
 function gateCase(item,revision,receipt,esc,id){
@@ -117,7 +169,13 @@ function historyPanel(gate,run,{esc,time}){
     return `<li><div class="bg-prev"><strong>第 ${gate.history.length-i} 次 · ${title}</strong>
         <span>${esc(r.at?time(r.at):"")}</span></div><p>${template} · ${r===gate.current && r.passed?"业务通过":
           failures.length?"失败 "+esc(failures.map(x=>x.id).join("、")):r.passed?"历史验收记录":"未通过"}</p>
-      ${failures.map(x=>`<p>${esc(x.id)} · ${x.detail?.startsWith(x.repo+"/")?"":esc(x.repo)+" · "}${esc(x.detail)}</p>`).join("")}
+      ${failures.map(x=>{
+        const item=gate.plan?.cases.find(c=>c.id===x.id && c.repo===x.repo);
+        const diff=transactionPlan(gate.plan) && item ? transactionEvidence(item,x.evidence,esc):"";
+        const text=`${esc(x.id)} · ${x.detail?.startsWith(x.repo+"/")?"":esc(x.repo)+" · "}${esc(x.detail)}`;
+        return diff?`<details data-release-evidence="${esc(run.key+"-"+(r.digest||i)+"-"+x.id)}">
+          <summary>${text}</summary>${diff}</details>`:`<p>${text}</p>`;
+      }).join("")}
       <details data-release-evidence="${esc(run.key)}-receipt-${esc(r.digest||i)}"><summary>核对提交与脚本 · ${esc(String(r.group??"").slice(0,14))}</summary>
         <div>提交组 <code>${esc(r.group)}</code></div>${commits}
         ${sameTemplate(r)?`<div>模板脚本 <code>${esc(r.template.test.script_sha256)}</code></div>`:""}
@@ -134,13 +192,13 @@ export function gatePanel({req,rev,run,read=false,role,page},ui){
   const visible=read && run && run.requirement===req.id && run.version===rev.number && run.status!=="scope_limited";
   const gate=visible?gateState(run):null;
   const plan=gate?.plan??rev.business_plan;
-  if(!plan)return "";
+  if(!plan || transactionPlan(plan) && run && !visible)return "";
   const cases=list(plan.cases);
   const status=gate?.status??(plan.blocked?"blocked":"pending");
   const tag=gate??{status,label:plan.blocked?"需补充":run?"计划":"待执行"};
   const reason=plan.blocked;
   const count=list(gate?.current?.results).filter(r=>r.passed).length;
-  const detail=gate?.current?`${count} / ${cases.length} 项通过`:`${cases.length} 项标准`;
+  const detail=gate?.current?`${count} / ${cases.length} 项通过`:`${cases.length} ${transactionPlan(plan)?"条用例":"项标准"}`;
   const old=run?.status==="superseded" || rev.status==="confirmed" && req.active!==rev.number;
   const note=old?"当前为历史版本，仅供追溯。":reason||noteFor(gate,role,run);
   const nav=gate?`<div class="bg-links">
@@ -150,13 +208,18 @@ export function gatePanel({req,rev,run,read=false,role,page},ui){
     </div>`:"";
   const scope=roles[role]??"业务验收";
   const hint=gate?.current && sameTemplate(gate.current)?"模板联调通过":"";
+  const tx=transactionPlan(plan);
+  const body=tx?`<p class="bg-guide">Java 事务验收 · 展开场景，核对数据库与接口沙箱的笔数和合计值。各仓的同类故障共用请求编号，数值单位同原文。</p>`+
+    [...new Set(cases.map(c=>c.criterion))].map(id=>scenarioGroup(cases.filter(c=>c.criterion===id),rev,gate?.current,esc,
+      `ac-${req.id}-${rev.number}`)).join(""):
+    cases.map(c=>gateCase(c,rev,gate?.current,esc,`ac-${req.id}-${rev.number}-${c.id}`)).join("");
   return `<section class="bg-panel" data-bg-status="${status}" aria-label="业务验收门禁">
     <header><div><h3>${scope}${role?" · 业务验收":""}</h3>${statusTag(tag)}</div>${nav}</header>
     <div class="bg-info"><span>需求 v${rev.number}</span>${hint?`<span>${hint}</span>`:""}<b>${detail}</b>
     ${gate?.current?`<code>${esc(gate.current.group.slice(0,14))}</code>`:""}</div>
     <p class="bg-note">${esc(note)}</p>
-    ${cases.length?`<div class="bg-cases">${cases.map(c=>gateCase(c,rev,gate?.current,esc,`ac-${req.id}-${rev.number}-${c.id}`)).join("")}</div>`:""}
-    ${visible && plan.profile==="reviewed-examples/v1"?reviewAudit(rev.acceptance_review,ui):""}
+    ${cases.length?`<div class="bg-cases">${body}</div>`:""}
+    ${visible && (tx || plan.profile==="reviewed-examples/v1")?reviewAudit(rev.acceptance_review,ui):""}
     ${historyPanel(gate,run,ui)}
   </section>`;
 }

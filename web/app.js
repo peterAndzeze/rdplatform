@@ -19,7 +19,7 @@ import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
 import {workspaceShell, icon, contextProject, openNavigator, bindSections} from "./workspace.js";
 import {spacePage, spaceContext, spaceLink, mountSpace, productTrail} from "./product-space.js";
-import {openReview,requiresCases,reviewPanel} from "./acceptance-review.js";
+import {openReview,requiresCases,reviewPanel,transactionPaths,transactionPlan} from "./acceptance-review.js";
 import {businessFailure,gateBadge,gatePanel,gateSummary,holdsCompletion} from "./business-gate.js";
 import {renderJourney, bindJourney} from "./journey.js";
 import {searchable, filterList, deliverySections} from "./navigation.js";
@@ -665,7 +665,14 @@ function modelManifest(run, manifest) {
     <p>${externalModelScope}</p>${repositories.join("")}</div>`;
 }
 
+function localDevelopmentModels(run){
+  const models=eligibleModels("local");
+  return transactionPlan(run.business_gate?.plan)
+    ? models.filter(model=>model.id==="local-qwen" && model.transport==="managed-qwen") : models;
+}
+
 function modelApprovalsCard(run) {
+  if(transactionPlan(run.business_gate?.plan))return "";
   const records = run.model_approvals ?? [];
   const mode = modelDevelopmentAction(run);
   const canDraft = mode && eligibleModels("external").length && repositoryWritePermission(data,
@@ -717,12 +724,13 @@ function workflowCard(run) {
     const employeeSetup = missingGrants ? `<p>此项目还没有 AI 员工的仓库授权。</p>
       ${data.agents.length ? btn("配置项目权限", "ui:manage_project_access", {project: project.id}, "small") :
         link("配置 AI 员工", "employees", "small")}` : "";
-    const defaultModel = eligibleModels("local").find((item) => item.id === data.default_development_model);
+    const tx=transactionPlan(run.business_gate?.plan);
+    const defaultModel = localDevelopmentModels(run).find((item) => item.id === data.default_development_model);
     const readiness = eligible ? `<p class="lead">${defaultModel
       ? `默认开发模型 · ${esc(defaultModel.label)}（本机）。本地模型不可用时暂停开发。`
-      : "本地默认模型尚未配置。"}</p>` : "";
+      : tx?"请先配置受管本机 Qwen，再启动 Java 事务验收。":"本地默认模型尚未配置。"}</p>` : "";
     return card("岗位接力", `<ol class="ws-roles">${["产品","业务系统开发","研发","测试"].map((role,i)=>`<li><b>${i+1}</b>${role}</li>`).join("")}</ol>` + employeeSetup + readiness,
-      `<div class="actions">${btn("启动岗位接力", "start_workflow", {run: run.key, ...templateLaunchPreview(run)}, eligible && defaultModel ? "" : "primary", owner)}
+      `<div class="actions">${btn("启动岗位接力", "start_workflow", {run: run.key, ...templateLaunchPreview(run)}, eligible && defaultModel ? "" : "primary", owner && !tx)}
       ${btn("启动模型开发", "ui:model_development", {run: run.key}, "primary", eligible && !!defaultModel)}</div>`);
   }
   const stages = (steps) => table(["岗位", "接单员工", "状态", "处理记录"], steps.map((step) => [
@@ -746,7 +754,7 @@ function workflowCard(run) {
   const retryDevelopment = failed === "development" && !blockedStep.publication_pending;
   const retryFrozen = retryDevelopment && development?.model.destination === "local";
   const checkpoint = developmentCheckpoint(run);
-  const handoffModels = eligibleModels("local").filter((item) => item.transport === "managed-qwen");
+  const handoffModels = localDevelopmentModels(run).filter((item) => item.transport === "managed-qwen");
   const retryLabel = blockedStep?.publication_pending ? (development?.remote_pr ? "恢复远程交付" : "恢复候选登记") :
     {development: repairing ? "按原范围重试修复" : "重试模型开发", review: "重试研发联调", test: "重试仓库测试"}[failed];
   const retry = workflowHandoverButton(run, blockedStep) +
@@ -756,7 +764,7 @@ function workflowCard(run) {
     btn("从检查点换模型继续", "ui:switch_development_model", {run: run.key}, "primary small",
       mayRetry && !!checkpoint && handoffModels.length > 0) +
     btn(retryFrozen ? "调整本地模型或文件" : "配置本地模型重试", "ui:model_retry", {run: run.key}, "small",
-      mayRetry && retryDevelopment && !repairing && !development?.remote_pr && modelDevelopmentAction(run) && eligibleModels("local").length > 0);
+      mayRetry && retryDevelopment && !repairing && !development?.remote_pr && modelDevelopmentAction(run) && localDevelopmentModels(run).length > 0);
   const model = development ? `<p class="lead body-text">开发模型 ${esc(development.model.label)} · ${esc(development.model.model)}</p>
     ${modelLocation(development.model)}
     ${development.model_approval ? `<p class="micro">外部模型审批 · <code class="mono">${esc(development.model_approval)}</code></p>` : ""}` : "";
@@ -2304,11 +2312,13 @@ function requirementDesignDialog(view, editedItem, message) {
 
 function modelScopeFields(run, frozen) {
   const multi = run.tasks.length > 1;
+  const fixedPaths=transactionPaths(run);
   const paths = multi ? frozen?.repositories?.flatMap((entry) => entry.paths.map((path) => `${entry.repo}:${path}`)) : frozen?.paths;
   const edges = requirementDesignDependencies(frozen?.repositories ?? run.requirement_design?.tasks);
   const hint = multi ? "每行填 仓库:文件路径" : "每行一个现有仓库文件";
   return `<p class="body-text">交付仓库 · ${esc(run.tasks.map((task) => task.repo).join("、"))}</p>
-    <label>授权文件<textarea name="source_paths" maxlength="${multi ? 16000 : 3000}" required placeholder="${hint}">${esc(paths?.join("\n"))}</textarea></label>
+    ${fixedPaths?'<p class="micro">Java 事务验收只授权当前各仓的 Effect.java。测试程序与沙箱配置不可修改。</p>':""}
+    <label>授权文件<textarea name="source_paths" maxlength="${multi ? 16000 : 3000}" required placeholder="${hint}"${fixedPaths?' readonly rows="'+Math.min(run.tasks.length,8)+'"':""}>${esc(fixedPaths??paths?.join("\n"))}</textarea></label>
     ${multi ? `<label>${run.requirement_design ? "冻结仓库依赖" : "仓库依赖"}<textarea name="dependencies" maxlength="4000"
       placeholder="每行填 下游仓库:上游仓库"${run.requirement_design ? " readonly" : ""}>${esc(edges)}</textarea></label>` : ""}`;
 }
@@ -2341,12 +2351,14 @@ function modelDialog(name, payload) {
   if (!actions.includes(name)) return false;
   const run = data.runs[payload.run];
   if (!run) return true;
+  const tx=transactionPlan(run.business_gate?.plan);
+  if(tx && !["ui:model_development","ui:model_retry","ui:switch_development_model"].includes(name))return true;
   const mode = modelDevelopmentAction(run);
   const frozen = run.workflow?.development;
   if (name === "ui:switch_development_model") {
     const checkpoint = developmentCheckpoint(run);
     if (!isOwner() || !checkpoint || run.workflow.stages.some(awaitingWorkflowHandover)) return true;
-    const models = eligibleModels("local").filter((item) => item.transport === "managed-qwen");
+    const models = localDevelopmentModels(run).filter((item) => item.transport === "managed-qwen");
     if (!models.length) return true;
     dialog("从检查点换模型继续", "switch_development_model",
       `<p>从 ${esc(checkpoint.next_repository)} 继续。已检查提交会按原 Git SHA 复核，需求版本和文件授权保持固定。</p>
@@ -2358,7 +2370,7 @@ function modelDialog(name, payload) {
   if (name === "ui:model_development" || name === "ui:model_retry") {
     const retry = name === "ui:model_retry";
     if (!isOwner() || mode !== (retry ? "retry_workflow" : "start_workflow")) return true;
-    const models = eligibleModels("local");
+    const models = localDevelopmentModels(run);
     const defaultModel = models.find((model) => model.id === data.default_development_model);
     const selected = models.find((model) => model.id === frozen?.model.id) ?? defaultModel;
     if (!models.length || (!retry && !defaultModel)) {
@@ -2372,8 +2384,9 @@ function modelDialog(name, payload) {
     dialog(retry ? "重试模型开发" : "启动模型开发", mode,
       `<label>开发模型<select name="development_model" required>${selected ? "" : '<option value="">选择本地模型</option>'}${options}</select></label>
       ${modelScopeFields(run, frozen)}
-      ${reuseOption(run, {esc, prior})}
-      <p>本地模型会收到已确认的需求及所列源码文件。${run.tasks.length > 1 ? "下游仓库还可读取已通过检查且获授权的上游变更。" : ""}本地模型不可用时暂停开发。</p>
+      ${tx?"":reuseOption(run, {esc, prior})}
+      <p>${tx?"本机 Qwen 依据本仓的验收标准和边界用例生成事务策略，失败时按回执返修。":
+        "本地模型会收到已确认的需求及所列源码文件。"+(run.tasks.length > 1 ? "下游仓库还可读取已通过检查且获授权的上游变更。" : "")}本地模型不可用时暂停开发。</p>
       ${launch.fields}`, launch.payload, retry ? "重试" : "启动");
     const form = document.querySelector("#dialog form");
     bindReuseOption(form, prior);

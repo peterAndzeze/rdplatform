@@ -4,12 +4,13 @@ import json
 from copy import deepcopy
 from hashlib import sha256
 
-from . import acceptance_examples, acceptance_reviews, access, business_checks
+from . import acceptance_examples, acceptance_reviews, access, business_checks, java_sandbox, transaction_cases
 from .coordination import commit_group
-from .domain import now
+from .domain import PlatformError, now
 
 POLICY = "business_policy"
 RECEIPTS = "business_receipts"
+REVIEWED = {acceptance_examples.PROFILE: acceptance_examples, java_sandbox.PROFILE: java_sandbox}
 INVALID = "业务验收回执缺失或与当前版本、提交组不一致，请重新验收。"
 FAILED = "业务验收未通过，请修复失败项并重新联调、验收。"
 
@@ -21,13 +22,15 @@ def _digest(data):
 def preview(state, requirement, revision):
     project = state["projects"][requirement["project"]]
     if project.get("mode") == "new" and isinstance(revision.get("source"), str):
-        return (acceptance_reviews.approved_plan(state, requirement, revision)
-                or business_checks.compile_plan(requirement, revision, access.project_repositories(project)))
+        approved = acceptance_reviews.approved_plan(state, requirement, revision)
+        if approved or transaction_cases.declared(revision["source"]):
+            return approved
+        return business_checks.compile_plan(requirement, revision, access.project_repositories(project))
 
 
 def revision_view(state, actor, req, rev):
     plan = preview(state, req, rev)
-    if plan and plan["profile"] != acceptance_examples.PROFILE:
+    if plan and plan["profile"] not in REVIEWED:
         return dict(rev, business_plan=plan)
     review = acceptance_reviews.view(state, actor, req, rev)
     if not review:
@@ -35,12 +38,18 @@ def revision_view(state, actor, req, rev):
     return {**rev, "acceptance_review": review, **({"business_plan": plan} if plan else {})}
 
 
-def require_approval(state, req, repositories):
+def require_approval(state, req, repositories, design=None):
     rev = next(r for r in req["revisions"] if r["number"] == req["active"])
     plan = preview(state, req, rev)
-    if plan and plan["profile"] != acceptance_examples.PROFILE:
+    if plan and plan["profile"] not in REVIEWED:
         return  # Preserve the mandatory built-in checks, including their blocked states.
     acceptance_reviews.require_approval(state, req, rev, repositories)
+    if design and plan and plan["profile"] == java_sandbox.PROFILE:
+        # A review of the example alone cannot authorize a different service to implement it.
+        for case in plan["cases"]:
+            if not any(clause["start_line"] <= case["line"] <= clause["end_line"]
+                       and case["repo"] in clause["repos"] for clause in design["clauses"]):
+                raise PlatformError("事务用例与已批准的仓库分工不一致，请核对原文和需求设计。", 409)
 
 
 def _policy(state, run):
@@ -99,7 +108,7 @@ def evaluate(tracked, workspace, snapshot, is_current):
     with tracked.group_snapshot(workspace, {c["repo"]: c["commit"] for c in binding["commits"]},
                                 group=binding["group"], tasks=snapshot["tasks"]) as root:
         tracked._require_current(is_current)
-        engine = acceptance_examples if policy["plan"]["profile"] == acceptance_examples.PROFILE else business_checks
+        engine = REVIEWED.get(policy["plan"]["profile"], business_checks)
         outcome = engine.execute(tracked, root, policy["plan"])
     tracked._require_current(is_current)
     return dict(binding, results=outcome["results"])
@@ -107,6 +116,23 @@ def evaluate(tracked, workspace, snapshot, is_current):
 
 def _success(row):
     return row["passed"] is True and type(row["returncode"]) is int and row["returncode"] == 0
+
+
+def same_transactions(cases, results):
+    """Each fault must follow one cancellation through every service, independent of the other trials."""
+    by_fault = {}
+    seen = set()
+    if len(cases) != len(results):
+        return False
+    for case, row in zip(cases, results):
+        fault = case["fault"]
+        request = row["evidence"]["operation_id"]
+        if row["repo"] != case["repo"] or by_fault.setdefault(fault, request) != request:
+            return False
+        seen.add((fault, case["repo"]))
+    expected = {(fault, case["repo"]) for case in cases for fault in java_sandbox.FAULTS}
+    return (len(cases) == len(expected) and seen == expected
+            and len(set(by_fault.values())) == len(java_sandbox.FAULTS))
 
 
 def _receipt(run, outcome):
@@ -132,10 +158,17 @@ def _receipt(run, outcome):
     cases = policy["plan"]["cases"]
     if not isinstance(results, list) or len(results) != len(cases):
         return None
+    transactional = policy["plan"]["profile"] == java_sandbox.PROFILE
+    fields = {"id", "repo", "passed", "detail"}
+    if transactional:
+        fields.add("evidence")
     for row, case in zip(results, cases):
-        if (set(row) != {"id", "repo", "passed", "detail"} or any(row[k] != case[k] for k in ("id", "repo"))
-                or type(row["passed"]) is not bool or not isinstance(row["detail"], str) or not row["detail"].strip()):
+        if (not isinstance(row, dict) or set(row) != fields or any(row[k] != case[k] for k in ("id", "repo"))
+                or type(row["passed"]) is not bool or not isinstance(row["detail"], str) or not row["detail"].strip()
+                or (transactional and not java_sandbox.validate_evidence(case, row))):
             return None
+    if transactional and not same_transactions(cases, results):
+        return None
     return dict(binding, stage="test", template=template, results=results, passed=all(r["passed"] for r in results),
                 round=flow["round"], evidence_revision=run["evidence_revision"], code_revision=run["code_revision"])
 
@@ -205,10 +238,12 @@ def failure(run):
     findings = [{"repository": r["repo"], "diagnostic": f"{r['id']} {r['detail']}"}
                 for r in row["results"] if not r["passed"]]
     extra = {}
-    if run[POLICY]["plan"]["profile"] == acceptance_examples.PROFILE:
+    if run[POLICY]["plan"]["profile"] in REVIEWED:
         extra = dict(cases=deepcopy(run[POLICY]["plan"]["cases"]),
                      failed_ids=[r["id"] for r in row["results"] if not r["passed"]])
-        if design := run.get("requirement_design"):
+        if run[POLICY]["plan"]["profile"] == java_sandbox.PROFILE:
+            extra["results"] = deepcopy(row["results"])
+        elif design := run.get("requirement_design"):
             extra["design_rules"] = design_rules(design, extra["cases"])
     return dict(group=row["group"], commits=row["commits"], script_sha256=row["script_sha256"],
                 suite=run[POLICY]["plan"]["profile"], failure_kind="business", passed=False, returncode=1,
@@ -240,4 +275,5 @@ def view(state, run):
     elif run.get("validation_error") == INVALID or flow.get("status") == "completed":
         status, reason = "blocked", INVALID
     return dict(status=status, reason=reason, group=group, plan=policy["plan"], plan_sha256=policy["plan_sha256"],
+                profile=policy["plan"]["profile"],
                 script_sha256=policy["plan"]["script_sha256"], history=history)
