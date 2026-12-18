@@ -10,12 +10,13 @@ from rdplatform.domain import Actor
 from rdplatform.git_workspace import GitWorkspace
 from rdplatform.platform import Platform
 from rdplatform.tracked import RepoBinding
+from tests.workspace_cleanup import cleanup_workspace
 
 
 class DispatchFairnessTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
+        self.addCleanup(cleanup_workspace, temporary)
         root = Path(temporary.name)
         repo = root / "orders"
         repo.mkdir()

@@ -1,3 +1,5 @@
+import {reviewQuestions} from "./assistance.js";
+
 // The workspace supplies the current user's capabilities. A proposal can only
 // be reviewed against the revision and token that the editor was opened with.
 const states={
@@ -149,6 +151,7 @@ export function reviewPanel(req,rev,role,ui){
     <div class="ar-meta"><span>需求 v${rev.number}</span><span>${criteria.length} 项标准</span><span>${cases.length} 条用例</span>
       ${info.generated_at?`<span>本机 Qwen · ${esc(ui.time(info.generated_at))}</span>`:""}</div>
     ${tx?`<div class="ar-scenario"><b>${tx.title}</b>${Object.values(tx.boundaries).map(([title])=>`<span>${title}</span>`).join("")}</div>`:""}
+    ${reviewQuestions(info,esc)}
     ${reviewAudit(info,ui)}
     ${rows?`<div class="ar-list">${rows}</div>`:""}
   </section>`;
@@ -205,6 +208,7 @@ export function reviewBody(rev,info,{esc}){
       <p>需求 v${rev.number} · 本机 Qwen 生成 · ${info.cases.length} 条用例</p></div>
       <button type="button" class="btn light small" data-ar-close>关闭</button></header>
     <div class="ar-body">
+      ${reviewQuestions(info,esc)}
       ${tx?txReview():`<p class="ar-help">请对照原文核对每条用例。输入参数按函数顺序填入数组，文本用英文双引号包围，如 <code>[12, "普通"]</code>。</p>
       ${info.cases.map(item=>`<fieldset class="ar-editor" data-case="${esc(item.id)}">
         <legend>${esc(item.id)} <span>原文 · 第 ${esc(item.line)} 行</span></legend>

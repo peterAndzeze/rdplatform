@@ -1,3 +1,4 @@
+import {canAnswer} from "./assistance.js";
 import {reviewStep} from "./acceptance-review.js";
 import {holdsCompletion} from "./business-gate.js";
 import {searchable} from "./navigation.js";
@@ -97,7 +98,7 @@ function continuations(workspace, observations, items) {
 function workItem(item, projectName, workspace, {esc, time}) {
   const base = actionPath(item.path);
   const category = item.id?.split(":")[0];
-  const section = {completion: "overview", workflow: "workflow", release: "release", "model-approval": "approval",
+  const section = {completion: "overview", assistance:"workflow", workflow: "workflow", release: "release", "model-approval": "approval",
     "test-approval": "release", "preproduction-approval": "release"}[category];
   const path = section && base.startsWith("#delivery/") ? `${base}/section/${section}` : base;
   const [, key, version] = base.split("/");
@@ -105,7 +106,8 @@ function workItem(item, projectName, workspace, {esc, time}) {
   const req = workspace.requirements?.[run?.requirement ?? key];
   const context = [item.title !== projectName ? projectName : "", req?.id, run?.version || version ? `v${run?.version ?? version}` : ""]
     .filter(Boolean).join(" · ");
-  const action = category === "completion" ? "确认上线" : item.kind === "resume" ? item.action :
+  const action = category === "assistance" ? (canAnswer(run,{isOwner:()=>workspace.actor?.role==="owner"})?"答复求助":"查看求助") :
+    category === "completion" ? "确认上线" : item.kind === "resume" ? item.action :
     {execution:"查看进度", attention:"查看阻塞", confirmation:"核对需求", approval:"查看审批"}[item.kind];
   const timestamp = typeof item.at === "string" && Number.isFinite(Date.parse(item.at))
     ? `<time datetime="${esc(item.at)}">${esc(time(item.at))}</time>` : "";

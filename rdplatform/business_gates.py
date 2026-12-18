@@ -4,7 +4,7 @@ import json
 from copy import deepcopy
 from hashlib import sha256
 
-from . import acceptance_examples, acceptance_reviews, access, business_checks, java_sandbox, spring_cases, spring_sandbox, transaction_cases
+from . import acceptance_examples, acceptance_reviews, assistance, access, business_checks, java_sandbox, spring_cases, spring_sandbox, transaction_cases
 from .coordination import commit_group
 from .domain import PlatformError, now
 
@@ -45,6 +45,8 @@ def require_approval(state, req, repositories, design=None):
     rev = next(r for r in req["revisions"] if r["number"] == req["active"])
     plan = preview(state, req, rev)
     if plan and plan["profile"] not in REVIEWED:
+        if acceptance_reviews.assistance_cases.declared(rev.get("source")):
+            raise PlatformError("此版本使用固定业务验收，无法忽略待确认项，请改用可复核用例。")
         return  # Preserve the mandatory built-in checks, including their blocked states.
     acceptance_reviews.require_approval(state, req, rev, repositories)
     if design and plan and plan["profile"] in TRANSACTIONS:
@@ -105,6 +107,8 @@ def evaluate(tracked, workspace, snapshot, is_current):
         return None
     try:
         binding = _binding(snapshot)
+        if policy["plan"].get("clarifications"):
+            binding["assistance_sha256"] = snapshot["assistance_sha256"]
     except (KeyError, TypeError, ValueError):
         return None
     tracked._require_current(is_current)
@@ -144,6 +148,8 @@ def same_transactions(cases, results, faults=java_sandbox.FAULTS):
 
 def _receipt(run, outcome):
     binding = _binding(run)
+    if digest := assistance.proof(run):
+        binding["assistance_sha256"] = digest
     policy = run[POLICY]
     if (any(run[key] != policy[key] for key in ("key", "requirement", "version"))
             or any(outcome[key] != value for key, value in binding.items())):

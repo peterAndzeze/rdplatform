@@ -20,6 +20,7 @@ import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats
 import {workspaceShell, icon, contextProject, openNavigator, bindSections} from "./workspace.js";
 import {spacePage, spaceContext, spaceLink, mountSpace, productTrail} from "./product-space.js";
 import {openReview,requiresCases,reviewPanel,transactionPaths,transactionPlan,transactionSpec,springPlan} from "./acceptance-review.js";
+import {assistanceCard,assistanceLink,needsAssistance,openAnswer} from "./assistance.js";
 import {businessFailure,filterScenarios,gateBadge,gatePanel,gateSummary,holdsCompletion} from "./business-gate.js";
 import {renderJourney, bindJourney} from "./journey.js";
 import {searchable, filterList, deliverySections} from "./navigation.js";
@@ -63,6 +64,8 @@ const labels = {
   scope_limited: ["仅仓库证据可见", ""],
   handoff_pending: ["待接手", "info"], handoff_accepted: ["已接手", "success"], handoff_stale: ["证据已更新", "warning"],
   flow_active: ["进行中", "info"], flow_completed: ["已完成", "success"],
+  flow_waiting_assistance:["等待负责人答复","warning"], flow_revision_required:["需修订需求","warning"],
+  flow_assistance_stale:["求助已失效","danger"],
   flow_blocked: ["已阻塞", "danger"], flow_queued: ["待前序完成", ""],
   flow_waiting_employee: ["等待同岗位员工", "warning"], flow_waiting_evidence: ["已接单 · 等待 Git 提交", "warning"],
   flow_waiting_ci: ["等待远程 CI", "warning"], flow_waiting_executor: ["等待运行锁释放", "warning"],
@@ -365,7 +368,9 @@ function businessPanel(req,rev,run,role){
   if (!req || !rev || data.projects[req.project]?.delivery_repositories_accessible!==true) return "";
   if(!run && rev.acceptance_review)return reviewPanel(req,rev,role,caseUI());
   const read=!!run && runPermission(data,run,"test","read");
-  return gatePanel({req,rev,run,role,read,page:currentPage()},{esc,time});
+  const match=read && run.requirement===req.id && run.version===rev.number;
+  return (match ? assistanceLink(run,role,caseUI()) : "") +
+    gatePanel({req,rev,run,role,read,page:currentPage()},{esc,time});
 }
 
 function requirementVersion(req, number) {
@@ -522,7 +527,7 @@ function trackedLinks() {
   return card("真实工程交付", searchable("runs-query", "搜索交付名称或需求编号", runs.map((run) =>
     `<div data-list-row class="rail-item"><h3>${esc(data.requirements[run.requirement].title)}</h3>
       <p>${esc(run.requirement)} · v${run.version} · ${gateBadge(run) || completionLabel(run) || releaseVerdict(run, badge)}</p>
-      ${btn("查看真实交付", "ui:open_tracked", {key: run.key}, "small")}</div>`).join("")));
+      ${btn(needsAssistance(run)?"查看员工求助":"查看真实交付", "ui:open_tracked", {key: run.key}, "small")}</div>`).join("")));
 }
 
 function templateSnapshot(template) {
@@ -736,7 +741,7 @@ function workflowCard(run) {
   const stages = (steps) => table(["岗位", "接单员工", "状态", "处理记录"], steps.map((step) => [
     esc(step.role), step.assignee ? `${esc(step.assignee.name)}<small>${esc(time(step.accepted_at))}</small>` : "待接单",
     badge("flow_" + step.status), esc(step.detail ?? step.title) + workflowExecutorNote(step.executor) + workflowRecoveryNote(step.recovery),
-  ]));
+  ]),true);
   const history = [...workflow.history].reverse().map((round) => {
     const development = round.stages.find((step) => step.id === "development");
     const receipts = (development?.attempts ?? []).map((attempt) => attempt.receipt);
@@ -1261,12 +1266,14 @@ function trackedDetails(run) {
       ${task.change.diff_truncated ? '<p class="micro">仅展示前 24,000 个字符。</p>' : ""}</details>`).join("");
   const source = data.projects[req.project]?.mode === "new" ? "托管 Git 仓库" : "已登记 Git 仓库";
   const business=readTest ? businessPanel(req,requirementVersion(req,run.version),run) : "";
+  const needsReply=readTest && needsAssistance(run);
   const gateBlocked=business && holdsCompletion(run) && run.business_gate?.status!=="pending";
   const startWithTeam=readTest && run.status!=="superseded" && !run.tasks.some(t=>t.change) &&
     (isOwner() || run.workflow?.status==="active");
+  const primary=needsReply?"workflow":gateBlocked?"tests":startWithTeam?"workflow":"overview";
   return heading("交付中心", req.title+" · "+req.id+" · v"+run.version, validate + link("查看本轮需求", `requirements/${encodeURIComponent(req.id)}/${run.version}`) +
     btn("回到交付列表", "ui:close_tracked")) +
-    journey(req,run.version,run,gateBlocked?"tests":startWithTeam?"workflow":"overview") +
+    journey(req,run.version,run,primary) +
     deliverySections(run.key, [
       ["overview", "提交与需求", `${completionCard(run, caseUI())}
       ${documentOrigin(data, req.id, run.version, run, {esc,time})}
@@ -1276,7 +1283,7 @@ function trackedDetails(run) {
       ${readTest ? frozenRequirementDesign(run, {esc, card, table, time}) : ""}`],
       ["acceptance", "跨仓验收", readTest ? releaseEvidenceCard(run, {...caseUI(), environment:testEnvironment(data,run),
         project:data.projects[req.project], mapLink:value=>serviceMapEntry(data.projects[req.project],value)}) : ""],
-      ["workflow", "执行与联调", readTest ? gateSummary(run,{esc}) +
+      ["workflow", needsReply?"员工求助与执行":"执行与联调", readTest ? assistanceCard(run,caseUI()) + gateSummary(run,{esc}) +
         (business && run.workflow?.repairs?.length ? repairCard(run) + workflowCard(run) : workflowCard(run) + repairCard(run)) + developmentCard(run) +
         integrationCard(run) + remoteDeliveryCard(run) + handoffCard(run) : ""],
       ["subscriptions", "订阅与补收", readTest ? subscriptionMonitorCard(run, {esc,card}) : ""],
@@ -1299,7 +1306,7 @@ function trackedDetails(run) {
       ${templateImprovementCard(run, {esc, btn, card, empty, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}
       ${knowledgeEvolutionCard(run, {esc, btn, card, empty, time, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}`.trim()],
       ["history", "交付列表", trackedLinks()],
-    ], pathParts()[2] === "section" ? pathParts()[3] : null, gateBlocked ? "tests" : startWithTeam ? "workflow" : "overview");
+    ], pathParts()[2] === "section" ? pathParts()[3] : null, primary);
 }
 
 function delivery() {
@@ -1404,6 +1411,8 @@ function employeeDispatch(deliveries) {
       ? ` · 滞留 <strong>${queue.delayed}</strong> 项（至少 ${queue.delay_seconds} 秒）` : ""}</p>` : "";
   const rows = deliveries.flatMap((run) => {
     const step = run.workflow.stages.find((stage) => stage.status !== "completed");
+    if(step && needsAssistance(run) && runPermission(data,run,"test","read"))
+      return [[dispatchRunLink(run),esc(step.role),assistanceLink(run,null,caseUI())]];
     const recoveryBlocked = run.workflow.status === "blocked" && recoveryBlocksOrdinaryRetry(step);
     if (!step || (run.workflow.status !== "active" && !recoveryBlocked)) return [];
     const status = step.status === "queued" ? "等待派发" : badge("flow_" + step.status);
@@ -1414,7 +1423,7 @@ function employeeDispatch(deliveries) {
   });
   return card("岗位派发", `<div class="stack"><p>岗位并发上限 <strong>${workers}</strong> · 本机 Qwen 每实例开发任务上限 <strong>${modelSlots}</strong></p>
     ${clientStatus}${maintenanceStatus}${watchdogStatus}${mode === "process" ? dispatchClientTable(slots, deliveries) : ""}${queueStatus}
-    ${rows.length ? table(["需求版本", "当前岗位", "状态"], rows) : empty("当前可见范围内暂无进行中或需要处理的岗位交付。")}</div>`);
+    ${rows.length ? table(["需求版本", "当前岗位", "状态"], rows, true) : empty("当前可见范围内暂无进行中或需要处理的岗位交付。")}</div>`);
 }
 
 function employees() {
@@ -2507,6 +2516,7 @@ async function action(name, payload, button) {
   if (button) button.disabled = true;
   const generating=name==="generate_acceptance_cases";
   const reviewing=name==="review_acceptance_cases";
+  const answering=name==="answer_assistance";
   const label=button?.textContent;
   if(generating && button){
     button.textContent="本机 Qwen 生成中…";
@@ -2527,15 +2537,19 @@ async function action(name, payload, button) {
       button.textContent = "正在复验…";
     }
     ({result} = await api("/api/actions", {action: name, payload}));
-    if(generating || reviewing){
+    if(generating || reviewing || answering){
       const workspace=await api("/api/workspace");
       if(!data || workspace.workspace!==data.workspace || workspace.actor.id!==data.actor.id)return boot();
       data=workspace;
       render();
       if(location.hash===from){
-        const panel=app.querySelector("[data-acceptance-plan]");
+        const panel=app.querySelector(answering?".ask-card":"[data-acceptance-plan]");
         panel?.focus({preventScroll:true});
         panel?.scrollIntoView({block:"nearest"});
+      }
+      if(answering){
+        notify(result?.duplicate?"已找到原答复，未重复派发。":payload.decision==="revise"?"已记录修订要求，本轮不再续跑。":"答复已保存，请在原交付查看续跑进度。");
+        return;
       }
       const failed=result.status==="failed"||result.status==="blocked";
       notify(failed?result.reason||"请核对验收标准":
@@ -2702,7 +2716,8 @@ async function action(name, payload, button) {
       obsolete ? "提交组已变化，请重新申请测试发布" : success[name] ?? "操作已保存", obsolete);
   } catch (error) {
     if (error.status === 401) return showLogin({expired:true});
-    if (reviewing && ![403,404,409].includes(error.status))throw error;
+    if ((reviewing || answering) && ![403,404,409].includes(error.status))throw error;
+    if(answering)document.getElementById("dialog")?.close();
     if (result?.access_token) {
       showMaintenanceToken(result, {esc, btn});
       notify("令牌已签发，页面暂时无法刷新", true);
@@ -2779,7 +2794,7 @@ async function action(name, payload, button) {
       || Object.hasOwn(managedBaselineActions, name) || githubIssueActions.has(name) || qualityGateSkillActions.has(name)
       || name.endsWith("_delivery_knowledge") || name.endsWith("_delivery_improvement") || name.endsWith("_template_improvement")
       || (name === "start_workflow" && (payload.template_version != null || payload.development_model != null));
-    if (generating || reviewing || retestActions.has(name) || [403, 404].includes(error.status) || refreshOnConflict && error.status === 409) {
+    if (generating || reviewing || answering || retestActions.has(name) || [403, 404].includes(error.status) || refreshOnConflict && error.status === 409) {
       try {
         if (Object.hasOwn(managedBaselineActions, name) || githubIssueActions.has(name) || qualityGateSkillActions.has(name)) {
           document.getElementById("dialog")?.close();
@@ -2898,6 +2913,12 @@ app.addEventListener("click", async (event) => {
     const panel=app.querySelector("[data-acceptance-plan]");
     panel?.focus({preventScroll:true});
     panel?.scrollIntoView({block:"center"});
+    return;
+  }
+  if(name==="ui:answer_assistance" && !busy){
+    const run=data.runs[payload.run];
+    if(run?.assistance && run.assistance.id===payload.assistance && runPermission(data,run,"test","read"))
+      openAnswer(document.getElementById("dialog"),run,caseUI(),values=>action("answer_assistance",values));
     return;
   }
   if(name==="ui:review_acceptance_cases" && !busy){
@@ -3405,7 +3426,7 @@ function visibleWorkflowRuns(workspace) {
     return [notices,workspace.workbench, ...Object.values(workspace.runs).filter((run) => run.kind !== "tracked")];
   }
   const key = pathParts()[1];
-  const summaries = key ? [] : Object.values(workspace.runs).filter(r => r.completion).map(r => [r.key, r.status, r.completion]);
+  const summaries = key ? [] : Object.values(workspace.runs).filter(r => r.completion||r.assistance).map(r => [r.key, r.status, r.completion, r.assistance?.status]);
   const run = key ? workspace.runs[key] : Object.values(workspace.runs)
     .filter((item) => item.kind !== "tracked").sort((a, b) => b.version - a.version)[0];
   if (!run) return summaries;
@@ -3425,7 +3446,7 @@ async function refreshWorkflows() {
   const retesting = !!document.querySelector("dialog[open] [data-cross-retest]");
   if (!data || (busy && !retesting) || refreshingWorkflow || document.hidden) return;
   const restricted = retesting || !!document.querySelector("#ws-switch[open]") || currentPage() === "teams" || currentPage() === "documents" || data.actor.role !== "owner" || !!data.maintenance?.directory
-    || !!document.querySelector("dialog[open] [data-service-map],dialog[open] [data-form=document-check],dialog[open] [data-form=acceptance-review],dialog[open] .tm-library");
+    || !!document.querySelector("dialog[open] [data-service-map],dialog[open] [data-form=document-check],dialog[open] [data-form=acceptance-review],dialog[open] [data-form=assistance],dialog[open] .tm-library");
   if (!restricted && document.querySelector("dialog[open]")) return;
   const original = data;
   const route = location.hash;
@@ -3439,6 +3460,13 @@ async function refreshWorkflows() {
     if (updated.workspace !== original.workspace || updated.actor.id !== original.actor.id) {
       clearWorkspace();
       return boot();
+    }
+    const answering = document.querySelector("dialog[open] [data-form=assistance]")?.dataset.run;
+    if(answering && JSON.stringify(original.runs[answering]?.assistance)!==JSON.stringify(updated.runs[answering]?.assistance)){
+      data=updated;
+      render();
+      notify("求助状态或权限已变化，请查看最新交付记录。",true);
+      return;
     }
     const inDocuments = currentPage() === "documents";
     const scopeChanged = restricted && (JSON.stringify(effectiveScope(original)) !== JSON.stringify(effectiveScope(updated))
@@ -3473,7 +3501,7 @@ async function refreshWorkflows() {
 window.addEventListener("hashchange", event => {
   if (!data) return;
   const from = new URL(event.oldURL).hash.slice(1).split("/");
-  const teamPanel=document.querySelector("dialog[open]:has([data-form=team-output],[data-form=team-rule],[data-form=acceptance-review])");
+  const teamPanel=document.querySelector("dialog[open]:has([data-form=team-output],[data-form=team-rule],[data-form=acceptance-review],[data-form=assistance])");
   if (teamPanel && !teamPanel.dispatchEvent(new Event("cancel",{cancelable:true}))) {
     history.replaceState(null,"",event.oldURL);
     return;

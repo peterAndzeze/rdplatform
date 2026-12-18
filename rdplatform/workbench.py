@@ -126,6 +126,12 @@ def _approval_items(state, actor, workspace, req, run, path):
 
 
 def _workflow_item(req, run, path):
+    help_request = run.get("assistance") or {}
+    if help_request.get("status") in {"waiting", "revision_required", "stale"}:
+        detail = {"waiting": "测试岗发来求助 · 待负责人答复", "revision_required": "负责人要求修订需求",
+                  "stale": "求助已失效 · 请重新核对授权和版本"}[help_request["status"]]
+        return _item(f"assistance:{run['key']}", req, "attention", detail, path,
+                     help_request.get("answered_at"), help_request.get("opened_at"))
     flow = run.get("workflow") or {}
     if flow.get("status") not in {"active", "blocked"}:
         return None

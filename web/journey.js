@@ -1,5 +1,6 @@
 import {repositoryWritePermission,runPermission} from "./access.js";
 import {reviewStep} from "./acceptance-review.js";
+import {needsAssistance,requestState} from "./assistance.js";
 import {gateState} from "./business-gate.js";
 import {teamRoute} from "./teams.js";
 
@@ -151,6 +152,15 @@ function trackedSteps(selected, steps) {
   if (history) {
     online.status = receipts?.length ? "上线记录" : "历史版本";
     return;
+  }
+  if (needsAssistance(run)) {
+    const status=requestState(run);
+    test.status={waiting:"待答复",answered:"待续跑",revision_required:"需修订",stale:"求助已失效"}[status];
+    test.tone=status==="answered"?"now":"attention";
+    test.path=workflow;
+    online.status="未放行";
+    online.tone="idle";
+    return jump(status==="waiting" && run.assistance.can_answer?"答复求助":"查看求助",workflow);
   }
   if (detachedReceipt(run) || evidence?.group && evidence.group!==run.commit_group?.id) {
     test.tone="attention";

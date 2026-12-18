@@ -1,3 +1,4 @@
+import {needsAssistance} from "./assistance.js";
 import {caseFacts,reviewAudit,springPlan,transactionSpec,transactionPlan,completeMatrix} from "./acceptance-review.js";
 
 // A business verdict always belongs to one plan, one script and one commit group.
@@ -79,7 +80,7 @@ export function gateState(run){
 }
 
 export function holdsCompletion(run){
-  return gateState(run)?.passed===false;
+  return needsAssistance(run) || gateState(run)?.passed===false;
 }
 
 export function gateBadge(run){

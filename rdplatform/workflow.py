@@ -12,7 +12,7 @@ from time import time
 from uuid import uuid4
 
 from . import (
-    access, business_gates, delivery_trace, dispatch_maintenance, handoff, improvement_events, managed_development, model_approvals, native_recovery,
+    access, assistance, business_gates, delivery_trace, dispatch_maintenance, handoff, improvement_events, managed_development, model_approvals, native_recovery,
     precheck_diagnostics, precheck_skills, quality_gate_skills, quality_gates, quality_scan,
     iteration, record_fields, recovery_improvements, release_access, release_evidence, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
@@ -273,7 +273,7 @@ def public(workflow):
         return public_stages
 
     result = {key: value for key, value in workflow.items()
-              if key not in {"initiator", "committer", "repair_authority", "remote_authority", "remote_employee", "repairs",
+              if key not in {assistance.RECORDS, "initiator", "committer", "repair_authority", "remote_authority", "remote_employee", "repairs",
                              "quality_authority", "quality_source", "quality_retry"}}
     if "repairs" in workflow:
         result["repairs"] = [{key: value for key, value in row.items() if key != "authorization"}
@@ -549,6 +549,9 @@ class Dispatcher:
 
     def _advance_run(self, db, state, run, busy_runtimes, has_running):
         flow = run["workflow"]
+        parked = assistance.guard(db, state, run)
+        if parked is not None:
+            return parked
         repair = _active_repair(flow)
         if flow["status"] == "active" and not remote_authorized(db, state, run):
             step = next(step for step in flow["stages"] if step["status"] != "completed")
@@ -669,6 +672,8 @@ class Dispatcher:
             self._accept(state, run, index, step, employee)
             reassigned = True
 
+        if step["id"] == "test" and assistance.pause(db, state, run, step, _actor(employee, state["workspace"])):
+            return True, None
         if status == "waiting_evidence":
             completed, job = self._complete_development(state, run, step)
             return completed or reassigned, job
@@ -755,6 +760,8 @@ class Dispatcher:
             snapshot["iteration_plan"] = deepcopy(run["iteration_plan"])
         if business_gates.POLICY in run:
             snapshot[business_gates.POLICY] = deepcopy(run[business_gates.POLICY])
+            if stage == "test" and (digest := assistance.proof(run)):
+                snapshot["assistance_sha256"] = digest
         if "quality_policy" in run:
             snapshot["quality_policy"] = run["quality_policy"]
         if (flow.get("development") or {}).get("remote_pr"):
@@ -834,7 +841,8 @@ class Dispatcher:
 
     def _leased_execution(self, db, state, job, *, allow_expired=False):
         run = self._leased_run(state, job, allow_expired=allow_expired)
-        if run is None or not remote_authorized(db, state, run) or not quality_gates.retry_authorized(db, state, run):
+        if (run is None or not remote_authorized(db, state, run) or not quality_gates.retry_authorized(db, state, run)
+                or not assistance.authorize_job(db, state, run, job)):
             return None
         if (repair := _active_repair(run["workflow"])) and not _repair_authorized(db, state, run, repair):
             return None
@@ -1048,7 +1056,8 @@ class Dispatcher:
         with self.store.transaction() as db:
             state = self.store.load(db, job.workspace)
             run = self._leased_run(state, job)
-            if run is None or not remote_authorized(db, state, run) or not quality_gates.retry_authorized(db, state, run):
+            if (run is None or not remote_authorized(db, state, run) or not quality_gates.retry_authorized(db, state, run)
+                    or not assistance.authorize_job(db, state, run, job)):
                 return False
             workflow = run["workflow"]
             if (repair := _active_repair(workflow)) and not _repair_authorized(db, state, run, repair):
@@ -1075,7 +1084,7 @@ class Dispatcher:
             improvement_events.note_remote_ci(state, run, ci_observations)
             if job.stage == "review":
                 self._finish_review(db, state, run, step, receipts, error, employee)
-            else:
+            elif assistance.finished(state, run, receipts):
                 self._finish_tests(db, state, run, step, receipts, error, employee)
             self.store.save(db, job.workspace, state)
             return True
@@ -1482,6 +1491,14 @@ class Dispatcher:
             snapshot = {**job.snapshot, "commit_group": quality_gates.group(job.workspace, job.snapshot)}
             outcome["quality_gate"] = quality_scan.scan(self.tracked, job.workspace, snapshot, is_current=is_current)
         if business and group and (outcome.get("integration") or {}).get("passed"):
+            if job.snapshot.get("assistance_sha256"):
+                with self.store.transaction() as db:
+                    state = self.store.load(db, job.workspace)
+                    run = self._leased_execution(db, state, job)
+                    if run is None:
+                        raise PlatformError(assistance.STALE)
+                    assistance.mark_started(run)
+                    self.store.save(db, job.workspace, state)
             try:
                 outcome["business_gate"] = business_gates.evaluate(self.tracked, job.workspace, job.snapshot, is_current)
             except business_gates.spring_sandbox.ProbeUnavailable as error:

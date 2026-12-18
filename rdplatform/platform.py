@@ -20,7 +20,7 @@ from .git_workspace import GitWorkspace, segment
 from .managed_development import ManagedDevelopment
 from . import access, deployments, development, dispatch_maintenance, handoff, maintenance, managed_baselines, managed_template, promotions, release_access, release_skills, templates, workflow
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
-from . import acceptance_reviews, business_gates, github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
+from . import acceptance_reviews, assistance, business_gates, github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
 from . import alert_delivery, subscription_monitor, documents, manual_completion, document_review
 from . import product_teams, team_rules, rule_code, rule_conflicts, cross_retest, delivery_metrics, iteration, release_evidence, service_catalog, service_map, service_rollout, workbench
 from .coordination import repository_order
@@ -46,7 +46,7 @@ EDITOR = {
 } | delivery_knowledge.EDITOR_ACTIONS | improvement_events.ACTIONS | recovery_improvements.ACTIONS | template_improvements.EDITOR_ACTIONS | {
     pr_review_automation.RETRY, requirement_design.PREVIEW, requirement_design.REVIEW, requirement_design.SAVE} | set(managed_baselines.OPERATIONS)
 OWNER = {
-    product_teams.REGISTER, product_teams.LINK, team_rules.REVIEW,
+    assistance.ANSWER, product_teams.REGISTER, product_teams.LINK, team_rules.REVIEW,
     service_catalog.REVIEW, service_map.REVIEW,
     "preview_project", "create_project", "sync_git_repository", "promote_skill", "rollback_skill",
     "publish_template", "set_policy", "model_probe", "start_workflow", "retry_workflow", "configure_employees",
@@ -66,6 +66,7 @@ DELIVERY = {
 
 
 ENVIRONMENT_OPERATIONS = {
+    assistance.ANSWER: ("test", "test"),
     alert_delivery.ACK: ("test", "recover"),
     **managed_baselines.OPERATIONS,
     **dict.fromkeys(quality_gates.ACTIONS, ("test", "read")),
@@ -366,6 +367,8 @@ class Platform:
             if run.get("kind") == "tracked" and run.get("handoffs"):
                 run["handoffs"] = handoff.history(state, run)
             if run.get("workflow"):
+                if pending := assistance.view(db, state, stored, actor):
+                    run["assistance"] = pending
                 visible_workflows.append(stored)
                 run["workflow"] = workflow.public(run["workflow"])
             if run.get("kind") == "tracked" and access.allowed(state, actor, project, environment="test"):
@@ -541,6 +544,17 @@ class Platform:
             return cross_retest.apply(self, actor, action, payload)
         if action in rule_code.ACTIONS:
             return rule_code.apply(self, actor, action, payload)
+        if action == assistance.ANSWER:
+            with self.store.transaction() as db:
+                user = maintenance.check_actor(db, actor, owner=True, registered=True)
+                state = self.store.load(db, user.workspace) or seed(user.workspace)
+                authorize_action(state, user, action, payload)
+                result = assistance.answer(db, state, state["runs"][payload["run"]], user, payload)
+                if not result["duplicate"]:
+                    self.store.save(db, user.workspace, state)
+            if not result["duplicate"] and result["decision"] == "confirm":
+                self.dispatch.notify_work()
+            return result
         if action == acceptance_reviews.GENERATE:
             return acceptance_reviews.generate(self, actor, payload)
         if action == acceptance_reviews.REVIEW:

@@ -7,7 +7,7 @@ import json
 from time import time
 from uuid import uuid4
 
-from . import access, acceptance_examples as examples, development, maintenance, models, spring_cases, transaction_cases
+from . import access, assistance_cases, acceptance_examples as examples, development, maintenance, models, spring_cases, transaction_cases
 from .domain import PlatformError, activity, entity, now
 
 GENERATE = "generate_acceptance_cases"
@@ -66,19 +66,24 @@ def _inputs(state, req, rev):
     project = state["projects"][req["project"]]
     if req.get("sample") or not isinstance(rev.get("source"), str):
         return [], ""
+    if assistance_cases.declared(rev["source"]) and not spring_cases.declared(rev["source"]) and project.get("mode") != "new":
+        return [], "执行前澄清需要可复核的业务验收方案。"
     if spring_cases.declared(rev["source"]):
         if project.get("mode") != "existing":
             return [], "Spring Boot 事务验收需要从已有业务接入独立 Git 仓库。"
     elif project.get("mode") != "new":
         return [], ""
     try:
-        return adapter(rev["source"]).criteria(rev["source"]), ""
+        rows = adapter(rev["source"]).criteria(rev["source"])
+        if not rows and assistance_cases.declared(rev["source"]):
+            return [], "执行前澄清须关联可复核的验收标准。"
+        return rows, ""
     except PlatformError as error:
         return [], str(error)
 
 
 def _required(rev, row, criteria, error):
-    return bool(row or ((criteria or error) and adapter(rev["source"]).declared(rev["source"])))
+    return bool(row or assistance_cases.declared(rev.get("source")) or ((criteria or error) and adapter(rev["source"]).declared(rev["source"])))
 
 
 def _seal(data):
@@ -101,11 +106,14 @@ def _approved(state, req, rev):
     engine = adapter(rev["source"])
     try:
         cases = engine.validate(rev["source"], list(repos), row["cases"])
+        questions = assistance_cases.validate(rev["source"], row.get("clarifications", []))
         if engine in (transaction_cases, spring_cases) and _hash(cases) != _hash(row["candidate"]):
             return None
     except (KeyError, ValueError, TypeError, PlatformError):
         return None
     pins = {"service_pins_sha256": _service_pins(state, req, repos)} if engine is spring_cases else {}
+    if questions:
+        pins["clarifications"] = questions
     return dict(profile=engine.PROFILE, cases=deepcopy(cases), script_sha256=engine.SCRIPT, blocked="", **pins,
                 review_sha256=row["token"], reviewer=row["reviewer"], reviewed_at=row["reviewed_at"])
 
@@ -154,6 +162,7 @@ def view(state, actor, req, rev):
                 can_generate=mutable and status in ("ready", "rejected", "failed"),
                 can_review=mutable and actor.role == "owner" and status == "pending",
                 required=_required(rev, row, criteria, error), reason=reason, model=models.QWEN_ID,
+                clarifications=deepcopy(row.get("clarifications", [])) if status != "blocked" else [],
                 cases=deepcopy(row.get("cases", [])) if status != "blocked" else [], usage=row.get("usage", {}),
                 **{k: row.get(k, "") for k in ("token", "note", "reviewer", "reviewed_at", "generated_at")})
 
@@ -237,10 +246,13 @@ def generate(platform, actor, payload):
         engine = adapter(source)
         cases, usage = engine.generate(model, source, repos, authorize)
         cases = engine.validate(source, repos, cases)
+        questions, matching_usage = assistance_cases.generate(model, source, authorize)
         with platform.store.transaction() as db:
             state, user, req, rev = verify(db)
             candidate = dict(attempt, status="pending", generated_at=now(), cases=cases, usage=usage)
             candidate.pop("until")
+            if questions:
+                candidate.update(clarifications=questions, matching_usage=matching_usage)
             activity(state, "业务验收用例待复核", f"v{rev['number']} · {len(cases)} 项", req["id"], actor=user)
             _save(platform, db, state, req, rev, candidate)
             return view(state, user, req, rev)
@@ -273,6 +285,7 @@ def review(platform, actor, payload):
         cases = prior["cases"]
         if decision == "approve":
             engine = adapter(rev["source"])
+            assistance_cases.validate(rev["source"], prior.get("clarifications", []))
             submitted = payload.get("cases", cases)
             if engine in (transaction_cases, spring_cases) and _hash(submitted) != _hash(cases):
                 raise PlatformError("事务边界须整组复核，修改请退回并重新生成。", 409)
@@ -280,6 +293,8 @@ def review(platform, actor, payload):
         reviewed = dict(prior, cases=deepcopy(cases), candidate=prior["cases"], candidate_token=prior["token"],
                         reviewer=user.name, reviewer_id=user.identity, reviewed_at=now(), note=note.strip(),
                         decision=decision, status="approved" if decision == "approve" else "rejected")
+        if decision == "approve" and prior.get("clarifications"):
+            reviewed["review_authority"] = access.subject(db, state, user, req["project"])
         label = "已复核业务验收用例" if decision == "approve" else "业务验收用例已退回"
         activity(state, label, f"v{rev['number']} · {len(cases)} 项", req["id"], actor=user)
         _save(platform, db, state, req, rev, reviewed)
