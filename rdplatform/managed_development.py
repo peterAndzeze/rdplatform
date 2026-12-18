@@ -5,7 +5,7 @@ import re
 from contextlib import nullcontext
 from copy import copy, deepcopy
 
-from . import development, field_examples, model_handoff_context, model_transport, quality_scan, record_fields, repair_skills
+from . import business_repair, development, field_examples, model_handoff_context, model_transport, quality_scan, record_fields, repair_skills
 from .development import Development
 from .domain import PlatformError
 from .models import QWEN_ID, is_local
@@ -147,9 +147,12 @@ class ManagedDevelopment(Development):
     _record_targets = None
     _check_examples = False
     _iteration = None
+    _business_repair = False
 
     def _develop_repository(self, workspace, key, model, requirement, task, paths, dependencies, lock_fds,
                             require_current, candidate_write, authorize_model, approval, *, precheck_skill=None):
+        if self._business_repair and not requirement["repair"]["output"] and not requirement["repair"].get("previous_check"):
+            requirement["repair"]["reuse_reason"] = "no_scoped_finding"
         if self._iteration and task["repo"] in self._iteration["reuse"]:
             if not is_local(model):
                 raise PlatformError("跨版本提交复用仅限已授权本机模型", 403)
@@ -192,6 +195,10 @@ class ManagedDevelopment(Development):
                 "check": {"suite": binding.suite, "returncode": code, "elapsed_ms": elapsed, "output": log}}, files
 
     def _local_repair_proposal(self, model, requirement, base, files, original, require_current, authorize):
+        if self._business_repair:
+            require_current()
+            if result := business_repair.propose(model, requirement, files, original, authorize):
+                return result
         if self._record_targets:
             target = self._record_targets.get(requirement["repository"])
             require_current()
@@ -221,14 +228,16 @@ class ManagedDevelopment(Development):
         scoped = self._scoped(workspace, tasks)
         targets = snapshot.get("record_fields") if self.propose in (development.propose, model_handoff_context.propose) else None
         fixes = snapshot.get("rule_repairs")
-        if fixes:
+        business = ((snapshot.get("repair") or {}).get("failure") or {}).get("failure_kind") == "business"
+        if fixes or business:
             model = self.models.get(snapshot["development"]["model"]["id"])
             if not is_local(model) or model.get("id") != QWEN_ID or model.get("runtime") != "managed-qwen":
                 raise PlatformError("规则修复仅允许使用受管本机 Qwen", 403)
-        if scoped is self and (targets or fixes or snapshot.get("requirement", {}).get("quality_gate_feedback")):
+        if scoped is self and (business or targets or fixes or snapshot.get("requirement", {}).get("quality_gate_feedback")):
             scoped = copy(self)
         if scoped is not self:
-            scoped._record_targets = targets
+            scoped._business_repair = business
+            scoped._record_targets = None if business else targets
             skill = (snapshot.get("repair") or {}).get("skill", {})
             scoped._check_examples = bool(targets and skill.get("strategy") == repair_skills.FIELD)
             if scoped._check_examples and skill.get("protocol_sha256") != field_examples.digest():

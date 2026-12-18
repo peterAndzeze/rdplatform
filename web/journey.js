@@ -1,4 +1,5 @@
 import {repositoryWritePermission,runPermission} from "./access.js";
+import {gateState} from "./business-gate.js";
 import {teamRoute} from "./teams.js";
 
 // Resolve the selection against the current actor's projection on every render.
@@ -122,7 +123,8 @@ function trackedSteps(selected, steps) {
   const stage = flow?.stages.find(s=>s.status !== "completed");
   const blocked = flow?.status === "blocked";
   const evidence = run.release_evidence;
-  const receipt = path+(evidence ? "acceptance" : "tests");
+  const gate=gateState(run);
+  const receipt = path+(evidence && !gate ? "acceptance" : "tests");
   const test = step("test","联调测试","待验证",receipt,done ? "now" : "idle");
   const online = step("online","上线确认","待上线",overview);
   steps.push(test,online);
@@ -133,7 +135,7 @@ function trackedSteps(selected, steps) {
   const canConfirm = confirmation?.run === run.key && confirmation.version === run.version && sameGroup(confirmation.group);
   const checked = run.status === "tracked_verified" && (!evidence ||
     (evidence.passed === true && evidence.group && evidence.group === run.commit_group?.id));
-  if (released) {
+  if (released && (!gate || gate.passed)) {
     online.status = "已上线";
     online.tone = "done";
   }
@@ -150,6 +152,19 @@ function trackedSteps(selected, steps) {
     test.tone = "attention";
     test.status = "门禁未过";
     return jump("查看门禁",path+"approval");
+  }
+  if (gate && !gate.passed) {
+    test.status=gate.label;
+    online.status="未放行";
+    if(gate.status!=="pending"){
+      test.tone="attention";
+      if(gate.status==="repairing"){
+        dev.status="自动返修";
+        dev.tone="now";
+      }
+      return jump(gate.status==="repairing"?"查看返修":"核对业务验收",receipt);
+    }
+    if(checked || canConfirm || released)return jump("核对业务验收",receipt);
   }
   if (cross_retest_blocked || evidence?.passed === false || run.status === "tracked_failed") {
     test.tone = "attention";

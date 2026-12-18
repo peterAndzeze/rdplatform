@@ -4,7 +4,7 @@ from hashlib import sha256
 import json
 import re
 
-from . import access, manual_completion, requirement_intake, requirement_review, rule_conflicts, team_evidence
+from . import access, business_gates, manual_completion, requirement_intake, requirement_review, rule_conflicts, team_evidence
 from .domain import now
 
 
@@ -78,7 +78,14 @@ def _receipts(state, req, number):
     # Do not archive logs, model replies, a bare commit set or a human's claim of a pass.
     result = {}
     for role, stage in (("engineering", "review"), ("qa", "test")):
-        if not (outcome := team_evidence._joint(run, group, stage)):
+        outcome = team_evidence._joint(run, group, stage)
+        if role == "qa" and business_gates.failure(run):
+            # Automatic return clears the live test slot in this same transaction.
+            # Retain only the sealed business result, with the original group's template digest.
+            receipt = run[business_gates.RECEIPTS][-1]
+            if receipt["template"]["test"]["script_sha256"] == script:
+                outcome = "模板联调通过，业务验收失败"
+        if not outcome:
             continue
         fields = {"联调结论": outcome, "提交组": group["id"], "联调脚本": script,
                   "各仓提交": "\n".join(f"{c['repo']} · {c['commit']}" for c in group["commits"])}

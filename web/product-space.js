@@ -1,4 +1,5 @@
 import {environmentPermission} from "./access.js";
+import {gateSummary} from "./business-gate.js";
 import {journeyState} from "./journey.js";
 import {navIcon, searchable} from "./navigation.js";
 import {availableProjects, memoryResults, reviewNotices, teamRoute} from "./teams.js";
@@ -211,7 +212,7 @@ function deliveryList(ctx,ui,brief=false){
     return `<article class="ps-run" data-list-row><div class="ps-row">${rowTitle(row,esc)}
       ${stageBadge(status,esc)}
       <div class="ps-actions">${path?anchor(esc,path,label+arrow):""}</div></div>
-      ${tasks}${details}</article>`;
+      ${tasks}${details}${read?gateSummary(run,ui):""}</article>`;
   }).join("");
   const empty=note("当前范围还没有交付，先从已确认的需求发起。",anchor(esc,href("requirements"),"查看需求"+arrow));
   return panel(title,items?(brief?items:searchable("ps-run-query","搜索需求、仓库或提交",items)):empty,

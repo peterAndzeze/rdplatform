@@ -832,6 +832,7 @@ class TrackedDelivery:
         run["status"] = "tracked_verified" if passed else "tracked_failed"
         for task, result in zip(run["tasks"], results, strict=True):
             task["status"] = "verified" if result["passed"] else "failed"
-        activity(state, "真实工程验收通过" if passed else "真实工程验收失败",
+        success = "仓库与模板联调通过" if "business_policy" in run else "真实工程验收通过"
+        activity(state, success if passed else "真实工程验收失败",
                  f"{sum(result['passed'] for result in results)}/{len(results)} 个仓库测试通过", run["key"], actor=actor)
         return run

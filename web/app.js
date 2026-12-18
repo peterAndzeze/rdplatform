@@ -19,6 +19,7 @@ import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
 import {workspaceShell, icon, contextProject, openNavigator, bindSections} from "./workspace.js";
 import {spacePage, spaceContext, spaceLink, mountSpace, productTrail} from "./product-space.js";
+import {businessFailure,gateBadge,gatePanel,gateSummary,holdsCompletion} from "./business-gate.js";
 import {renderJourney, bindJourney} from "./journey.js";
 import {searchable, filterList, deliverySections} from "./navigation.js";
 import {catalogPanel, mergeDependencies} from "./service-catalog.js";
@@ -359,6 +360,12 @@ function caseUI() {
     documentOrigin: (run, repo, scenario) => documentOrigin(data, run.requirement, run.version, run, {esc, time}, repo, scenario)};
 }
 
+function businessPanel(req,rev,run,role){
+  if (!req || !rev || data.projects[req.project]?.delivery_repositories_accessible!==true) return "";
+  const read=!!run && runPermission(data,run,"test","read");
+  return gatePanel({req,rev,run,role,read,page:currentPage()},{esc,time});
+}
+
 function requirementVersion(req, number) {
   return req?.revisions.find((item) => item.number === Number(number ?? selectedVersion)) ?? req?.revisions.at(-1);
 }
@@ -439,6 +446,7 @@ function requirements() {
           link(doc.title + " · v" + doc.version, "documents/" + encodeURIComponent(doc.id), "small")).join("") + "</div>" : ""}`,
         badge(rev.status), (req.active ? `当前已确认版本 v${req.active}` : "等待产品确认") +
           (rev.work_type ? ` · ${workTypes[rev.work_type]}` : ""))}
+      ${businessPanel(req,rev,run)}
       ${documentOrigin(data, req.id, rev.number, run, {esc,time,showAnalysis:true})}
       ${run?.completion?.confirmation || run?.completion?.current || run?.completion?.history?.length ? completionCard(run, caseUI()) : ""}
       ${githubIssueEvidence(data, req.id, caseUI(), rev.number)}
@@ -511,7 +519,7 @@ function trackedLinks() {
   if (!runs.length) return "";
   return card("真实工程交付", searchable("runs-query", "搜索交付名称或需求编号", runs.map((run) =>
     `<div data-list-row class="rail-item"><h3>${esc(data.requirements[run.requirement].title)}</h3>
-      <p>${esc(run.requirement)} · v${run.version} · ${completionLabel(run) || releaseVerdict(run, badge)}</p>
+      <p>${esc(run.requirement)} · v${run.version} · ${gateBadge(run) || completionLabel(run) || releaseVerdict(run, badge)}</p>
       ${btn("查看真实交付", "ui:open_tracked", {key: run.key}, "small")}</div>`).join("")));
 }
 
@@ -918,10 +926,12 @@ function repairCard(run) {
   const evidence = [...attempts].reverse().map((attempt, index) => {
     const {failure, skill: frozenSkill, prior_group: prior, fixed_group: fixed} = attempt;
     const outcome = attempt.error ?? attempt.detail;
+    const business=failure?.failure_kind==="business";
+    const stage=business?"业务验收":repairStages[attempt.stage] ?? "跨仓联调";
     return `<details class="details"${index === 0 ? " open" : ""}>
       <summary>第 ${esc(attempt.number)} 次修复 · ${badge("repair_" + attempt.status)}</summary>
-      <div class="rail-item"><h3>${esc(repairStages[attempt.stage] ?? "跨仓联调")}失败回执</h3>
-        ${failure ? `<p>${esc(failure.suite)} · 退出码 ${esc(failure.returncode)}
+      <div class="rail-item"><h3>${esc(stage)}失败回执</h3>
+        ${business ? businessFailure(run,failure,{esc}) : failure ? `<p>${esc(failure.suite)} · 退出码 ${esc(failure.returncode)}
           ${failure.at ? ` · ${esc(time(failure.at))}` : ""}</p>
           ${failure.script_sha256 ? `<p class="micro">固定联调脚本 SHA-256 · <span class="mono">${esc(failure.script_sha256)}</span></p>` : ""}
           ${pre(failure.output || "联调检查未产生文本输出。")}` : ""}
@@ -930,8 +940,9 @@ function repairCard(run) {
       ${repairGroup(prior, "失败提交组")}
       ${repairGroup(fixed, "修复提交组")}</details>`;
   }).join("");
-  return card("联调自动修复",
-    (skill ? `<p>需求 v${esc(run.version)} · 修复 Skill <span class="mono">${esc(skill.version)}</span> ·
+  const business=latest?.failure?.failure_kind==="business";
+  return card(business?"业务验收自动修复":"联调自动修复",
+    (skill ? `<p>需求 v${esc(run.version)} · 修复 Skill <span class="mono">${esc(business?latest.skill?.version:skill.version)}</span> ·
       已使用 ${esc(attempts.length)}/${esc(skill.max_attempts)} 次自动修复</p>` : "") +
     (exhausted ? '<p class="lead">已达到自动修复次数上限，请核对最后一次失败回执。</p>' : "") +
     (evidence || empty("联调失败后，平台会在原需求和已授权文件范围内交回本机开发岗。")),
@@ -1039,7 +1050,7 @@ function testDeploymentCard(run) {
   const staged = run.workflow?.staged_services === true || lastAttempt?.rollout;
   const running = staged ? activeRelease(env) : active;
   const eligible = run.test_deployment_eligible ?? (run.status === "tracked_verified" && run.integration_validation?.passed);
-  const ready = eligible && group.commits.length > 1 && !deploying && !currentGroup;
+  const ready = eligible && !holdsCompletion(run) && group.commits.length > 1 && !deploying && !currentGroup;
   const approval = run.test_approval_required ? approvedTestRelease(run) : null;
   const canDeploy = ready && runPermission(data, run, "test", "deploy") &&
     (!run.test_approval_required || !!approval);
@@ -1239,21 +1250,24 @@ function trackedDetails(run) {
       ${pre(task.change.diff)}
       ${task.change.diff_truncated ? '<p class="micro">仅展示前 24,000 个字符。</p>' : ""}</details>`).join("");
   const source = data.projects[req.project]?.mode === "new" ? "托管 Git 仓库" : "已登记 Git 仓库";
+  const business=readTest ? businessPanel(req,requirementVersion(req,run.version),run) : "";
+  const gateBlocked=business && holdsCompletion(run) && run.business_gate?.status!=="pending";
   const startWithTeam=readTest && run.status!=="superseded" && !run.tasks.some(t=>t.change) &&
     (isOwner() || run.workflow?.status==="active");
   return heading("交付中心", req.title+" · "+req.id+" · v"+run.version, validate + link("查看本轮需求", `requirements/${encodeURIComponent(req.id)}/${run.version}`) +
     btn("回到交付列表", "ui:close_tracked")) +
-    journey(req,run.version,run,startWithTeam?"workflow":"overview") +
+    journey(req,run.version,run,gateBlocked?"tests":startWithTeam?"workflow":"overview") +
     deliverySections(run.key, [
       ["overview", "提交与需求", `${completionCard(run, caseUI())}
       ${documentOrigin(data, req.id, run.version, run, {esc,time})}
-      ${card(`${run.id} · 需求 v${run.version}`, `<div class="re-commits">${table(["仓库", "开发基线", "关联提交", "状态", "操作"], rows)}</div>`, badge(run.status),
+      ${card(`${run.id} · 需求 v${run.version}`, `<div class="re-commits">${table(["仓库", "开发基线", "关联提交", "状态", "操作"], rows)}</div>`, gateBadge(run)||badge(run.status),
         `${source} · 测试在固定提交的独立快照上执行`)}
       ${githubIssueEvidence(data, req.id, caseUI(), run.version)}
       ${readTest ? frozenRequirementDesign(run, {esc, card, table, time}) : ""}`],
       ["acceptance", "跨仓验收", readTest ? releaseEvidenceCard(run, {...caseUI(), environment:testEnvironment(data,run),
         project:data.projects[req.project], mapLink:value=>serviceMapEntry(data.projects[req.project],value)}) : ""],
-      ["workflow", "执行与联调", readTest ? workflowCard(run) + repairCard(run) + developmentCard(run) +
+      ["workflow", "执行与联调", readTest ? gateSummary(run,{esc}) +
+        (business && run.workflow?.repairs?.length ? repairCard(run) + workflowCard(run) : workflowCard(run) + repairCard(run)) + developmentCard(run) +
         integrationCard(run) + remoteDeliveryCard(run) + handoffCard(run) : ""],
       ["subscriptions", "订阅与补收", readTest ? subscriptionMonitorCard(run, {esc,card}) : ""],
       ["approval", "门禁与审批", (readTest ? qualityGateCard(run, caseUI()) +
@@ -1261,7 +1275,7 @@ function trackedDetails(run) {
         modelApprovalsCard(run)],
       ["release", "演练与基线", rehearsalPanel(testDeploymentCard(run) + preproductionCard(run), run.key, esc,
         pathParts()[2] === "section" && pathParts()[3] === "release") + (readTest ? managedBaselineCard(run, data, caseUI()) : "")],
-      ["tests", "代码与测试", `<div class="grid-two">${card("实际代码差异", change || empty("登记 Git 提交后可查看实际代码差异。"))}
+      ["tests", business ? "业务验收与测试" : "代码与测试", business + `<div class="grid-two">${card("实际代码差异", change || empty("登记 Git 提交后可查看实际代码差异。"))}
       ${readTest ? `<div id="delivery/${esc(encodeURIComponent(run.key))}/quality-gates/tests" tabindex="-1">
         ${card("本地测试回执", evidence || empty(run.validation_error || "登记提交后可运行仓库预设测试。"))}</div>` : ""}</div>`],
       ["improve", "轨迹与改进", `${deliveryTraceCard(run)}
@@ -1275,7 +1289,7 @@ function trackedDetails(run) {
       ${templateImprovementCard(run, {esc, btn, card, empty, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}
       ${knowledgeEvolutionCard(run, {esc, btn, card, empty, time, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}`.trim()],
       ["history", "交付列表", trackedLinks()],
-    ], pathParts()[2] === "section" ? pathParts()[3] : null, startWithTeam ? "workflow" : "overview");
+    ], pathParts()[2] === "section" ? pathParts()[3] : null, gateBlocked ? "tests" : startWithTeam ? "workflow" : "overview");
 }
 
 function delivery() {
@@ -1407,7 +1421,7 @@ function employees() {
         const active=tasks.filter(({step})=>!["completed","superseded"].includes(step.status));
         const links=tasks.map(({run,step})=>`<li><a href="#delivery/${encodeURIComponent(run.key)}/section/workflow">
           ${esc(data.requirements[run.requirement]?.title || run.requirement)} · v${run.version}</a>
-          ${badge("flow_"+step.status)}</li>`);
+          ${badge("flow_"+step.status)}${runPermission(data,run,"test","read")?gateSummary(run,{esc}):""}</li>`);
         const style=roles.indexOf(person.role);
         return `<section class="card employee-profile" data-list-row="${esc(person.name)}" data-position="${style}">
           <header><span class="employee-icon">${icon(["requirements","delivery","capability","metrics"][style] || "employees")}</span>
@@ -2118,6 +2132,8 @@ function render({followCapabilityLink = false} = {}) {
   }
   const board=app.querySelector("[data-team-board]");
   if (board) void mountTeam(board,ctx,{...caseUI(), notify, evidenceDialog,
+    businessPanel:(req,rev,role)=>businessPanel(req,rev,
+      Object.values(data.runs).find(r=>r.requirement===req.id && r.version===rev.number),role),
     expire:()=>showLogin({expired:true}),
     denied:async()=>{
       clearWorkspace();

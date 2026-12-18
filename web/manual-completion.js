@@ -1,5 +1,8 @@
+import {holdsCompletion} from "./business-gate.js";
+
 // Human confirmation is deliberately separate from repository checks and local release rehearsals.
 export function completionLabel(run) {
+  if (holdsCompletion(run)) return "";
   if (run?.completion?.current) return '<span class="badge success">已上线 · 人工确认</span>';
   if (run?.completion?.confirmation) return '<span class="badge info">待确认上线</span>';
   return "";
@@ -23,7 +26,11 @@ function receipt(record, {esc, time}) {
 export function completionCard(run, ui) {
   if (!run?.completion) return "";
   const {esc, btn} = ui;
-  const {current, history, confirmation, reason} = run.completion;
+  const held=holdsCompletion(run);
+  const {history} = run.completion;
+  const current=held?null:run.completion.current;
+  const confirmation=held?null:run.completion.confirmation;
+  const reason=held?"业务验收尚未放行，请核对当前提交组的业务回执。":run.completion.reason;
   const action = confirmation ? btn("完成", "ui:complete_delivery", {run:run.key}, "primary") : "";
   const title = current ? "已上线" : run.status === "superseded" ? "上线记录" : "上线确认";
   const explanation = current ? "人工确认" : confirmation ?
@@ -39,7 +46,7 @@ export function completionCard(run, ui) {
 
 export function completionDialog(run, title, dialog, esc) {
   const form = run?.completion?.confirmation;
-  if (!form) return;
+  if (!form || holdsCompletion(run)) return;
   return dialog("确认上线", "complete_delivery",
     `<div class="mc-target"><b>${esc(title)} · v${esc(form.version)}</b>
       <p class="micro">${esc(run.requirement)} · ${run.tasks.length} 个仓库</p>

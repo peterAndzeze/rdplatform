@@ -1,3 +1,4 @@
+import {holdsCompletion} from "./business-gate.js";
 import {searchable} from "./navigation.js";
 
 const kinds = {
@@ -177,7 +178,7 @@ function projectTeam(workspace, scope, names, esc, current) {
 
 function recentVersions(workspace, observations, {names, scope, esc, time}) {
   const completions = (workspace.workbench?.recent_completions ?? []).filter(row =>
-    scope(row.project) && workspace.runs?.[row.run]?.completion?.current).slice(0, 4);
+    scope(row.project) && workspace.runs?.[row.run]?.completion?.current && !holdsCompletion(workspace.runs[row.run])).slice(0, 4);
   const online = completions.length ? `<section class="wb-panel recent-versions"><h2>${icon("history")}最近人工确认上线</h2>
     ${completions.map(row => {
       const run = workspace.runs[row.run];
@@ -188,7 +189,7 @@ function recentVersions(workspace, observations, {names, scope, esc, time}) {
     }).join("")}</section>` : "";
   const recent = observations.filter(row => {
     const run = workspace.runs?.[row.run];
-    return row.accepted && run?.key === row.run && run?.kind==="tracked" && row.requirement===run.requirement && row.version===run.version &&
+    return row.accepted && !holdsCompletion(run) && run?.key === row.run && run?.kind==="tracked" && row.requirement===run.requirement && row.version===run.version &&
       workspace.requirements?.[run.requirement]?.project === row.project;
   }).slice(0,4);
   const history = recent.length ? `<section class="wb-panel recent-versions"><h2>${icon("history")}最近通过验收</h2>
@@ -207,7 +208,14 @@ export function renderWorkbench(workspace, {project = "all", kind = "all"}, ui) 
   const currentKind = Object.hasOwn(kinds, kind) ? kind : "all";
   const scope = id => names.has(id) && (currentProject === "all" || id === currentProject);
   const observations = (workspace.delivery_metrics ?? []).filter(row=>scope(row.project));
-  const queue = items.filter(item=>scope(item.project) && Object.hasOwn(kinds,item.kind) && item.kind!=="resume");
+  const queue = items.filter(item=>{
+    if(!scope(item.project) || !Object.hasOwn(kinds,item.kind) || item.kind==="resume")return false;
+    if(item.id?.startsWith("completion:")){
+      const [,key]=actionPath(item.path).split("/");
+      if(holdsCompletion(workspace.runs?.[decodeURIComponent(key)]))return false;
+    }
+    return true;
+  });
   queue.push(...continuations(workspace, observations, queue));
   const team = projectTeam(workspace, scope, names, esc, currentProject);
   const actions = projects.length ? scopePicker(projects, currentProject, esc) +

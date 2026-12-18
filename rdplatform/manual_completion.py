@@ -4,7 +4,7 @@ import json
 from hashlib import sha256
 from urllib.parse import urlsplit
 
-from . import access, delivery_trace, improvement_events, maintenance, quality_gates, release_evidence, remote_pr
+from . import access, business_gates, delivery_trace, improvement_events, maintenance, quality_gates, release_evidence, remote_pr
 from .coordination import commit_group
 from .domain import PlatformError, activity, now
 from .git_workspace import GIT_OBJECT_ID
@@ -45,6 +45,8 @@ def _failed_check(state, run, group):
 
 
 def blocker(db, state, run, actor, group):
+    if not business_gates.passed(run) or not business_gates.valid_policy(state, run):
+        return "当前提交组尚未通过业务验收，请核对失败项并完成复验。"
     # Do not infer a pass from a human review of a failed scan, or from a retry in progress.
     if run.get("quality_policy") and quality_gates.view(db, state, run, actor)["status"] != "passed":
         return "当前提交组还未通过安全与质量门禁，请先核对门禁回执。"
@@ -79,6 +81,9 @@ def _form(db, state, run, actor, project, group):
     subject = access.subject(db, state, actor, project)
     binding = [state["workspace"], project, run["key"], run["version"], group["id"],
                run.get("code_revision", 0), subject]
+    if business_gates.POLICY in run:
+        latest = (run.get(business_gates.RECEIPTS) or [{}])[-1]
+        binding.extend([run[business_gates.POLICY]["plan_sha256"], latest.get("digest")])
     return {"run": run["key"], "version": run["version"], "group": group["id"],
             "snapshot": sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()}
 
@@ -103,7 +108,8 @@ def view(db, state, run, actor):
     if not active:
         reason = "历史交付仅供查阅。"
     elif not group:
-        reason = "登记全部仓库的 Git 提交后，即可确认上线。"
+        reason = ("请先提交各仓代码，通过联调和业务验收。" if business_gates.POLICY in run
+                  else "登记全部仓库的 Git 提交后，即可确认上线。")
     elif not can_confirm:
         if not current:
             reason = "请由空间管理员或有预发布审批权限的项目负责人确认上线。"

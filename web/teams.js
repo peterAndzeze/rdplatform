@@ -64,7 +64,7 @@ const stamp=stage=>`<span class="tm-state tm-${stage.status}">${states[stage.sta
 
 function positions(ctx,esc,view) {
   const {team,roles,role,requirement,revision}=ctx;
-  return `<div class="tm-roles">${roles.map(r=>{
+  return `<div class="tm-roles" role="group" aria-label="选择团队岗位">${roles.map(r=>{
     const stage=view?.stages.find(s=>s.role===r.id);
     const active=stage && role===r;
     const tag=stage?"a":"article";
@@ -492,16 +492,24 @@ function ruleDialog(root,action,row,view,ctx,ui,after,refresh) {
   form.querySelector("input,select,textarea")?.focus({preventScroll:true});
 }
 
-function memories(view,ctx,ui) {
-  if (!view.memory) return "";
-  const {items,reviews}=view.memory;
-  return `<div class="tm-memory-bar">
-    <button data-memory="open" type="button" class="btn small light">
+function roleTools(view,ctx,ui,edit) {
+  const {role}=ctx;
+  const {items,reviews}=view.memory??{};
+  const shared=view.stages.filter(row=>row.status==="shared").length;
+  const memory=items?`<button data-memory="open" type="button" class="btn small light">
       <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
         <path d="M12 6C8 3 5 4 2 4v15c4-.5 7 0 10 2 3-2 6-2.5 10-2V4c-3 0-6-1-10 2v15"/></svg>
-      团队知识库 <span>${items.length}</span></button>
-    <span class="micro">已核对条款、共享产出与交付回执自动归档 · 后续需求按岗位引用</span>
-  </div>${reviewNotices([{...ctx.team,reviews}],ctx.roles,ui.esc)}`;
+      团队知识库 <span>${items.length}</span></button>`:"";
+  const notices=reviews?reviewNotices([{...ctx.team,reviews}],ctx.roles,ui.esc):"";
+  return `<div class="tm-memory-bar tm-tools tm-${role.id}">
+    <div class="tm-current">
+      <strong>${icon(role)}${ui.esc(role.output)}</strong>
+      <span>岗位共享 ${shared} / ${view.stages.length}</span>
+    </div>
+    <div class="actions">${memory}
+      <button type="button" class="btn small" data-team-output>查看内容</button>${edit}
+    </div>
+  </div>${notices}`;
 }
 
 function pinned(row,ui,items=[]) {
@@ -972,11 +980,10 @@ export function teamOutput(view,ctx,ui) {
   const notice=!restricted && (stage.review_reason || stage.status==="stale") ?
     `<p data-team-stale>${esc(stage.review_reason || "上游依据已变更，请对照最新共享内容核对后重新共享。")}</p>` : "";
   const active=`<div class="tm-work">
-    <article class="card tm-document">
+    <article class="card tm-document" tabindex="-1">
       <header><div><h2>${esc(role.output)} ${stamp(stage)}</h2>
         <p class="micro">${current?signature(current,ui):esc(role.duty)}</p></div>
-        <div class="actions"><button class="btn small subtle" type="button" data-team-refresh>刷新</button>
-          ${editable?btn(label,"ui:team_edit",{},"primary"):""}</div></header>
+        <div class="actions"><button class="btn small subtle" type="button" data-team-refresh>刷新</button></div></header>
       ${notice}
       <p class="micro tm-note">草稿对有权成员可见。共享仅供团队引用，正式审批、仓库检查与测试仍须单独完成。</p>
       ${stage.blocked?`<p class="tm-tip">${esc(stage.blocked)}</p>`:""}
@@ -990,7 +997,9 @@ export function teamOutput(view,ctx,ui) {
       ${!restricted && stage.sources.length?`<section><h3>本版依据</h3>${stage.sources.map(s=>`<p>${esc(s)}</p>`).join("")}</section>`:""}
       ${positionSummary(ctx,ui)}</aside>
     </div>`;
-  return memories(view,ctx,ui)+rulePanel(view,ctx,ui)+implementationPanel(view,ui)+positions(ctx,esc,view)+active;
+  const gate=!restricted && ui.businessPanel?.(ctx.requirement,ctx.revision,role.id);
+  const tools=roleTools(view,ctx,ui,editable?btn(label,"ui:team_edit",{},"primary small"):"");
+  return positions(ctx,esc,view)+tools+(gate||"")+active+rulePanel(view,ctx,ui)+implementationPanel(view,ui);
 }
 
 export function teamEditBody(view,ctx,stage,ui) {
@@ -1131,6 +1140,12 @@ export async function mountTeam(root,ctx,ui) {
     const check=event.target.closest("button[data-code]");
     if (view && check && check.dataset.code!=="resolve" && Object.hasOwn(codeActions,check.dataset.code))
       return checkImplementation(check.dataset.code);
+    if (event.target.closest("[data-team-output]")) {
+      const output=root.querySelector(".tm-document");
+      output?.focus({preventScroll:true});
+      output?.scrollIntoView({block:"start"});
+      return;
+    }
     if (event.target.closest("[data-memory=open]")) return read(true);
     const ruleButton=event.target.closest("button[data-rule][data-row]");
     if (ruleButton && view?.governance) {

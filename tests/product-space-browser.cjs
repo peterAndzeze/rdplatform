@@ -283,7 +283,12 @@ async function deliver(req,project,proc,read) {
   assert.equal(run.requirement_design.sha256,proof.design);
   assert.equal(run.document_origin.digest,proof.digest);
   assert.deepEqual(run.tasks.map(t=>t.repo),repos);
-  assert.equal((await workspace()).runs[run.key].completion.confirmation,null);
+  const initial = await workspace();
+  const plan = initial.requirements[req.requirement].revisions[0].business_plan;
+  assert.deepEqual(plan.cases.map(c=>c.id),["AC-01","AC-02","AC-03"]);
+  assert.ok(!plan.blocked,plan.blocked);
+  assert.equal(initial.runs[run.key].business_gate.status,"pending");
+  assert.equal(initial.runs[run.key].completion.confirmation,null);
   await post("start_workflow",{run:run.key,development_model:"fixture",
     dependencies:"stock:orders",source_paths:"orders:service.py\nstock:service.py"});
   proc.stdin.write(run.key+"\n");
@@ -296,6 +301,23 @@ async function deliver(req,project,proc,read) {
   assert.equal(group.id,extra.group);
   assert.deepEqual(extra.scenarios,["AC-01","AC-02","AC-03"]);
   assert.equal(group.commits.length,2);
+  const gate = result.business_gate;
+  assert.equal(gate.status,"passed",gate.reason);
+  assert.equal(gate.group,group.id);
+  assert.equal(gate.history.length,1);
+  const receipt = gate.history[0];
+  assert.equal(receipt.group,group.id);
+  assert.deepEqual(receipt.commits,group.commits);
+  assert.ok(receipt.passed);
+  assert.deepEqual(receipt.results.map(c=>c.id),extra.scenarios);
+  assert.ok(receipt.results.every(c=>c.passed));
+  for (const item of [receipt.template.review,receipt.template.test]) {
+    assert.equal(item.group,group.id);
+    assert.equal(item.script_sha256,result.workflow.development.integration.sha256);
+    assert.ok(item.passed);
+  }
+  assert.equal((await workspace(peer)).runs[run.key]?.business_gate,undefined);
+  proof.businessGate = {group:gate.group,passed:receipt.results.map(c=>c.id)};
   for (const {repo,base,commit} of group.commits) {
     assert.equal(base,project.onboarding.repos.find(r=>r.name===repo).baseline);
     assert.match(commit,/^[0-9a-f]{40}$/);
@@ -323,6 +345,8 @@ async function deliver(req,project,proc,read) {
   assert.ok(memory.some(i=>i.kind==="decision"));
   const receipts = memory.filter(i=>i.kind==="receipt");
   assert.deepEqual(receipts.map(r=>r.role).sort(),["engineering","qa"]);
+  const verified = receipts.find(r=>r.role==="qa").fields["验证明细"];
+  for (const c of receipt.results) assert.ok(verified.includes(c.id+" · "+c.repo+" 业务验收通过"));
   for (const entry of receipts) {
     assert.equal(entry.fields["提交组"],group.id);
     for (const row of group.commits) assert.ok(entry.fields["各仓提交"].includes(row.commit));
@@ -354,6 +378,8 @@ async function deliver(req,project,proc,read) {
   const done = (await workspace()).runs[run.key];
   assert.deepEqual(done.completion.current.group,group);
   assert.deepEqual(done.integration_validation,result.integration_validation);
+  assert.equal(done.business_gate.status,"passed");
+  assert.equal(done.business_gate.group,group.id);
   assert.equal(done.completion.confirmation,null);
   assert.equal(done.completion.current.actor.id,"owner");
 }
@@ -390,6 +416,7 @@ async function inspectProduct() {
         const run = space.locator(".ps-run");
         assert.ok((await run.innerText()).includes(tab==="tests"?"测试通过":"已上线"));
         assert.equal(await run.locator('code[title="'+group+'"]').count(),1);
+        assert.equal(await run.locator('.bg-summary[data-bg-status="passed"]').count(),1);
       }
       await owner.evaluate(async()=>{
         await document.fonts.ready;
@@ -410,6 +437,9 @@ async function inspectProduct() {
   assert.equal(new URL(owner.url()).hash,pinned("overview"));
   await owner.locator('[data-ps-role="qa"]').click();
   await owner.locator('[data-team-role="qa"][aria-current]').waitFor();
+  const qaGate = owner.locator('.bg-panel[data-bg-status="passed"]');
+  await qaGate.waitFor();
+  assert.equal(await qaGate.locator('[data-bg-case][data-result="passed"]').count(),3);
   await owner.locator('.ps-trail a').filter({hasText:"关联文档"}).click();
   await owner.locator('.ps-doc a[href="#documents/'+proof.document+'"]').waitFor();
   assert.equal(new URL(owner.url()).hash,pinned("documents"));

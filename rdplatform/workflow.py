@@ -12,7 +12,7 @@ from time import time
 from uuid import uuid4
 
 from . import (
-    access, delivery_trace, dispatch_maintenance, handoff, improvement_events, managed_development, model_approvals, native_recovery,
+    access, business_gates, delivery_trace, dispatch_maintenance, handoff, improvement_events, managed_development, model_approvals, native_recovery,
     precheck_diagnostics, precheck_skills, quality_gate_skills, quality_gates, quality_scan,
     iteration, record_fields, recovery_improvements, release_access, release_evidence, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
@@ -21,7 +21,7 @@ from .deployments import managed_bindings
 from .development import model_descriptor
 from .dispatch_clients import ClientCancelled, ClientInterrupted, ClientStalled, report_progress
 from .domain import Actor, DEFAULT_EMPLOYEES, PlatformError, activity, now
-from .models import is_local
+from .models import QWEN_ID, is_local
 
 LOGGER = logging.getLogger(__name__)
 LEASE_SECONDS = 15
@@ -93,6 +93,7 @@ def start(run, state, actor, development=None, *, test_deploy=False, template=No
                 "started_by": actor.identity, "started_at": now()}
     if repair_authority:
         workflow["initiator"] = repair_authority
+    business_gates.freeze(state, run)
     quality_gates.freeze(state, run)
     if "quality_policy" in run:
         workflow["quality_authority"] = repair_authority
@@ -752,6 +753,8 @@ class Dispatcher:
                             release_stage=step["id"])
         if (run.get("iteration_plan") or {}).get("reuse"):
             snapshot["iteration_plan"] = deepcopy(run["iteration_plan"])
+        if business_gates.POLICY in run:
+            snapshot[business_gates.POLICY] = deepcopy(run[business_gates.POLICY])
         if "quality_policy" in run:
             snapshot["quality_policy"] = run["quality_policy"]
         if (flow.get("development") or {}).get("remote_pr"):
@@ -782,13 +785,15 @@ class Dispatcher:
                 if skill := retry.get("skill"):
                     snapshot["precheck_skill"] = deepcopy(skill)
             if repair := _active_repair(run["workflow"]):
-                if (run.get("quality_policy") and not flow.get("quality_retry") and not flow.get("remote_authority")
+                if (repair["failure"].get("failure_kind") != "business" and run.get("quality_policy")
+                        and not flow.get("quality_retry") and not flow.get("remote_authority")
                         and (flow.get("repair_skill") or {}).get("strategy") in {repair_skills.BASELINE, repair_skills.FIELD}
                         and run.get("requirement_design") and not run.get("knowledge_snapshot")):
                     snapshot["record_fields"] = record_fields.targets(run["requirement_design"])
                 repair["status"] = "developing"
                 if not step.get("publication"):
-                    step["detail"] = f"本机 Qwen 正在执行第 {repair['number']} 次联调修复"
+                    kind = "业务验收" if repair["failure"].get("failure_kind") == "business" else "联调"
+                    step["detail"] = f"本机 Qwen 正在执行第 {repair['number']} 次{kind}修复"
                 snapshot["repair"] = deepcopy({key: value for key, value in repair.items() if key != "authorization"})
             if step.get("publication"):
                 snapshot["publication"] = deepcopy({key: value for key, value in step["publication"].items()
@@ -815,10 +820,12 @@ class Dispatcher:
         if (workflow["status"] != "active" or workflow["round"] != job.round
                 or run.get("evidence_revision", 0) != job.evidence_revision
                 or managed_bindings(run.get("tasks", ())) != managed_bindings(job.snapshot.get("tasks", ()))
+                or run.get(business_gates.POLICY) != job.snapshot.get(business_gates.POLICY)
+                or not business_gates.valid_policy(state, run)
                 or run.get("quality_policy") != job.snapshot.get("quality_policy")
                 or run.get("release_policy") != job.snapshot.get("release_policy")
                 or (job.snapshot.get("iteration_plan") and job.snapshot["iteration_plan"] != run.get("iteration_plan"))
-                or (run.get("quality_policy") and job.stage == "test"
+                or ((run.get("quality_policy") or business_gates.POLICY in run) and job.stage == "test"
                     and run.get("commit_group") != job.snapshot.get("commit_group"))
                 or not lease or lease["token"] != job.lease or (not allow_expired and lease["until"] <= time())
                 or not _assignment_authorized(state, run, stage, lease)):
@@ -1184,7 +1191,10 @@ class Dispatcher:
         if receipts:
             self.tracked.finish(state, run, receipts, actor=employee, integration=integration)
             release_evidence.record(run, integration)
-        observed = passed if receipts and (not repo_passed or integration is not None or not run.get("commit_group")) else None
+        business = passed and business_gates.POLICY in run
+        receipt = business_gates.record(state, run, outcome.get("business_gate")) if business and isinstance(outcome, dict) else None
+        business_failed = business and not (receipt and receipt["passed"])
+        observed = (passed and not business_failed) if receipts and (not repo_passed or integration is not None or not run.get("commit_group")) else None
         trace = delivery_trace.check(state, run, employee, "test", observed,
                                      integration=integration, repositories=receipts or ())
         template_improvements.observe_check(state, run, trace, integration=integration, repositories=receipts or ())
@@ -1194,15 +1204,25 @@ class Dispatcher:
                 reason = quality_gates.FAILED if gate else quality_gates.INVALID
                 run.update(status="tracked_failed", validation_error=reason)
                 if repair := _active_repair(run["workflow"]):
-                    repair.update(status="passed", completed_at=now())
-                    improvement_events.finish_contract_repair(state, run, trace)
+                    repair.update(status="failed" if business_failed else "passed", completed_at=now())
+                    if repair["failure"].get("failure_kind") != "business":
+                        improvement_events.finish_contract_repair(state, run, trace)
                 self._block(state, run, step, reason, employee)
                 template_improvements.reconcile(state, access.project_for_run(state, run))
                 return
+        if business_failed:
+            reason = business_gates.FAILED if receipt else business_gates.INVALID
+            run.update(status="tracked_failed", validation_error=reason)
+            self._block(state, run, step, reason, employee)
+            self._queue_repair(db, state, run, step, business_gates.failure(run) if receipt else None, employee)
+            template_improvements.reconcile(state, access.project_for_run(state, run))
+            return
         if passed:
             detail = "各仓预设测试及跨仓联调通过" if integration else "固定提交的仓库预设测试通过"
             if run.get("quality_policy"):
                 detail += "，安全与质量门禁通过"
+            if business:
+                detail += "，业务验收通过"
             self._complete(state, run, step, detail)
             run["workflow"]["status"] = "completed"
             recovery_improvements.observe_verification(state, run)
@@ -1211,8 +1231,9 @@ class Dispatcher:
                 improvement_events.finish_model_precheck(state, run, trace, receipts, recovery)
             if repair := _active_repair(run["workflow"]):
                 repair.update(status="passed", completed_at=now())
-                improvement_events.finish_contract_repair(state, run, trace)
-                repair_skills.observe(state, run)
+                if repair["failure"].get("failure_kind") != "business":
+                    improvement_events.finish_contract_repair(state, run, trace)
+                    repair_skills.observe(state, run)
             if run["workflow"].get("deploy_to_test"):
                 try:
                     self.test_deployments.queue(state, run, employee, db=db, kind="employee")
@@ -1244,10 +1265,12 @@ class Dispatcher:
                             and failure.get("passed") is False and failure.get("group") == group["id"]
                             and failure.get("commits") == group["commits"]
                             and failure.get("script_sha256") == configuration.get("integration", {}).get("sha256"))
+        business = business_gates.matches_failure(run, failure)
+        repairable = contract_failure or business
         if active := _active_repair(flow):
-            active.update(status="failed", error=step["detail"], retryable=not contract_failure, completed_at=now())
+            active.update(status="failed", error=step["detail"], retryable=not repairable, completed_at=now())
         if (not skill or configuration.get("model", {}).get("transport") != "managed-qwen"
-                or not contract_failure or len(flow["repairs"]) >= skill["max_attempts"]):
+                or not repairable or len(flow["repairs"]) >= skill["max_attempts"]):
             return
         developer = _eligible(state, run, flow["stages"][1])
         if developer is None:
@@ -1255,10 +1278,16 @@ class Dispatcher:
         project = access.project_for_run(state, run)
         authority = access.subject(db, state, _actor(developer, state["workspace"]), project, kind="employee")
         authority["role"] = developer["role"]
+        if business:
+            if (configuration["model"]["id"] != QWEN_ID or not business_gates.valid_policy(state, run)
+                    or any((flow.get("committer") or {}).get(k) != authority[k] for k in ("id", "generation"))):
+                return
+            skill = dict(version="business-acceptance/v1", strategy=repair_skills.BASELINE,
+                         guidance=[], max_attempts=skill["max_attempts"])
         evidence = {"number": len(flow["repairs"]) + 1, "status": "queued", "stage": source_stage or step["id"],
                     "prior_group": deepcopy(group), "failure": deepcopy(failure), "skill": deepcopy(skill),
                     "authorization": authority, "created_at": now()}
-        if diagnosis := diagnosis or (trace and improvement_events.contract_diagnosis(state, run, trace, failure)):
+        if not business and (diagnosis := diagnosis or (trace and improvement_events.contract_diagnosis(state, run, trace, failure))):
             evidence["diagnosis_event"] = diagnosis
         if check:
             evidence["previous_check"] = deepcopy(check)
@@ -1269,8 +1298,10 @@ class Dispatcher:
         flow["code_revision"] = run["code_revision"]
         _reset_validation(run)
         run.pop("integration_review", None)
-        activity(state, "联调失败已交回本机开发岗", f"{group['id']} · 第 {evidence['number']} 次修复", run["key"], actor=employee)
-        repair_exploration.discover(db, state, run)
+        title = "业务验收失败已交回本机开发岗" if business else "联调失败已交回本机开发岗"
+        activity(state, title, f"{group['id']} · 第 {evidence['number']} 次修复", run["key"], actor=employee)
+        if not business:
+            repair_exploration.discover(db, state, run)
 
     @staticmethod
     def _block(state, run, step, reason, employee):
@@ -1432,7 +1463,8 @@ class Dispatcher:
         remote_ci = self._verify_remote_ci(job, ci_observations) if job.snapshot.get("remote_pr") and all(row["passed"] for row in results) else None
         group = job.snapshot.get("commit_group")
         policy = job.snapshot.get("quality_policy")
-        if not group and not policy:
+        business = business_gates.POLICY in job.snapshot
+        if not group and not policy and not business:
             return {"repositories": results, "remote_ci": remote_ci} if remote_ci else results
         outcome = {"repositories": results}
         if remote_ci:
@@ -1447,6 +1479,12 @@ class Dispatcher:
                 and (not group or (outcome.get("integration") or {}).get("passed"))):
             snapshot = {**job.snapshot, "commit_group": quality_gates.group(job.workspace, job.snapshot)}
             outcome["quality_gate"] = quality_scan.scan(self.tracked, job.workspace, snapshot, is_current=is_current)
+        if business and group and (outcome.get("integration") or {}).get("passed"):
+            try:
+                outcome["business_gate"] = business_gates.evaluate(self.tracked, job.workspace, job.snapshot, is_current)
+            except PlatformError:
+                # Preserve the template receipts, but never infer business success or a repair from runner errors.
+                outcome["business_gate"] = None
         return outcome
 
     def tick(self, *, client=None):

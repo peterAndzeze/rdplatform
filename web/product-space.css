@@ -213,3 +213,75 @@ a.ps-person:hover {background:#f6f7ff;border-color:#c6cafa}
   .ps-header .ps-tools {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr) auto}
   .ps-trail a:first-child {gap:4px}
 }
+
+/* Work on one requirement revision while switching roles. Keep primary actions before the receipts. */
+.ps-outputs [data-team-board] {container:roleboard / inline-size}
+.ps-outputs .tm-role {border-radius:13px;min-width:0}
+.ps-outputs .tm-role[aria-current] {
+  border-color:color-mix(in srgb,var(--tone) 50%,white);
+  background:color-mix(in srgb,var(--tone) 5%,white);
+  box-shadow:0 2px 5px #1b316707,inset 0 -3px 0 var(--tone);
+}
+.ps-outputs .tm-role:hover {border-color:var(--tone)}
+.ps-outputs .tm-role>div>span:first-child {flex-basis:auto}
+.ps-outputs .tm-role svg {flex:none}
+.ps-outputs .tm-role strong {color:var(--ink)}
+.ps-outputs .tm-tools {
+  display:flex;justify-content:space-between;align-items:center;gap:10px 14px;
+  padding:10px 14px;background:#fff;border:1px solid var(--edge);border-radius:14px;margin:12px 0;
+}
+.tm-tools .tm-current,.tm-tools strong {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.tm-tools .tm-current {gap:12px}
+.tm-tools .tm-current>span {font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.tm-tools strong {font-size:15px;color:var(--tone)}
+.tm-tools .actions {margin:0;gap:8px}
+.tm-tools .btn {min-height:36px}
+.tm-tools .btn.primary {color:#fff}
+.tm-tools .btn[data-team-output] {color:var(--slate)}
+.ps-outputs .tm-document {scroll-margin-top:84px}
+.ps-outputs .tm-document:focus-visible {outline:3px solid #918ef3;outline-offset:1px}
+.ps-outputs .tm-document>header {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}
+.ps-outputs .tm-document>header .actions {margin:0}
+.ps-outputs .tm-document>header p {line-height:1.6}
+.ps-outputs .tm-document .tm-values {display:grid;gap:5px 0;margin:16px 0 0}
+.ps-outputs .tm-document .tm-values dd {line-height:1.75;margin:0}
+.ps-outputs .tm-document .tm-values dt {font-size:14px;color:#243458}
+.ps-outputs .tm-document .tm-values dd+dt {border-top:1px solid var(--edge);padding-top:13px;margin-top:8px}
+.ps-outputs .tm-context summary {display:list-item;line-height:1.6}
+.ps-outputs .tm-work {gap:16px;margin-bottom:16px}
+.ps-outputs .tm-work :is(summary,.btn):focus-visible,
+.ps-outputs .tm-role:focus-visible {outline:3px solid #8784eb;outline-offset:2px}
+.employee-work li:has(.bg-summary) {flex-wrap:wrap}
+.employee-work li:has(.bg-summary)>a:first-child {flex:1;min-width:0}
+.employee-work a.bg-summary {flex:1 0 100%;margin:0}
+@container roleboard (max-width:700px) {
+  .ps-outputs .tm-work {grid-template-columns:minmax(0,1fr);gap:10px}
+  .ps-outputs .tm-roles {grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:10px}
+  .ps-outputs .tm-tools {padding:10px 11px;margin-top:10px}
+  .tm-tools .tm-current {width:100%;justify-content:space-between;gap:6px}
+  .tm-tools .actions {display:flex;flex:1 1 100%;gap:5px}
+  .tm-tools .actions .btn {flex:auto;min-height:40px;padding-inline:7px;font-size:13px}
+  .ps-outputs .tm-document>header .btn {min-height:40px}
+  .ps-outputs .tm-context summary {padding:5px 0}
+}
+@container roleboard (max-width:335px) {
+  .ps-outputs .tm-role {padding:10px}
+  .ps-outputs .tm-role>div {gap:4px}
+  .ps-outputs .tm-role .tm-state {padding:2px 4px;font-size:11px}
+  .ps-outputs .tm-role svg,.tm-tools .actions svg {display:none}
+  .tm-tools .actions .btn {padding:5px;font-size:12px}
+}
+@media(max-width:580px) {
+  .main .ps-outputs>.heading {align-items:center;gap:6px;margin-bottom:11px}
+  .ps-outputs>.heading>div:first-child {flex:1 1 150px}
+  .ps-outputs .tm-filter {margin:0 0 8px;grid-template-columns:minmax(0,1fr) auto}
+  .ps-outputs .tm-filter label {display:flex;gap:8px;align-items:center;white-space:nowrap}
+  .ps-outputs .tm-filter .btn.small,.ps-outputs .tm-filter select {min-height:40px}
+  .ps-outputs .tm-filter select {flex:1 1 auto;width:0}
+  .ps-outputs .tm-filter label:nth-child(2) {grid-column:1}
+  .ps-outputs .tm-filter .actions {grid-column:2}
+}
+@media(max-width:360px) {
+  .ps-outputs .tm-filter .actions,.ps-outputs .tm-filter label:nth-child(2) {grid-column:1/-1}
+  .ps-outputs .tm-filter .actions .btn {flex:auto}
+}

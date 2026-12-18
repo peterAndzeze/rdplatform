@@ -6,7 +6,7 @@ from collections import defaultdict
 from copy import deepcopy
 from hashlib import sha256
 
-from . import api_compatibility, canary, remote_pr, service_catalog, service_rollout
+from . import api_compatibility, business_gates, canary, remote_pr, service_catalog, service_rollout
 from .coordination import commit_group
 from .domain import PlatformError
 
@@ -200,6 +200,8 @@ def gate(run):
 
 
 def eligible(run):
+    if not business_gates.passed(run):
+        return False
     if "release_policy" in run:
         return gate(run) is not None
     return not any("policy_sha256" in (run.get(key) or {}) for key in ("integration_review", "integration_validation"))

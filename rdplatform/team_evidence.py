@@ -5,7 +5,7 @@ import json
 import re
 from hashlib import sha256
 
-from . import manual_completion, quality_gates, release_evidence, requirement_impact, requirement_review
+from . import business_gates, manual_completion, quality_gates, release_evidence, requirement_impact, requirement_review
 from .git_workspace import GIT_OBJECT_ID
 
 
@@ -132,8 +132,15 @@ def _results(state, run):
             risks.append(test + "，需修复后复测")
         elif gate := release_evidence.gate(run):
             checks.extend(f"{s['id']} 同组场景通过" for s in gate["scenarios"])
+    elif business_gates.failure(run):
+        checks.append("模板联调通过，业务验收失败")
+        for row in run[business_gates.RECEIPTS][-1]["results"]:
+            if not row["passed"]:
+                risks.append(f"{row['id']} · {row['repo']} 业务验收失败，需修复后复测")
     elif len(group["commits"]) > 1:
         risks.append("缺少与当前提交组及固定脚本匹配的测试联调回执")
+    if business_gates.POLICY in run and business_gates.passed(run):
+        checks.extend(f"{r['id']} · {r['repo']} 业务验收通过" for r in run[business_gates.RECEIPTS][-1]["results"])
     expected = {c["repo"]: c["commit"] for c in group["commits"]}
     validation = run.get("validation") or []
     if (len(validation) == len(expected)

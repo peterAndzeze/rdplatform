@@ -367,13 +367,25 @@ async function journey(base) {
   const peerBefore=await post(peer,"preview_team_outputs",base);
   const pending=payload(base,stage(peerBefore,"product"),outputs.product);
   const revokedForm=await editor(peer);
-  await post(owner,"revoke_access_grant",{project:proof.project,kind:"member",subject:"peer"});
-  const scoped=await workspace(peer);
-  assert.ok(!scoped.product_teams.some(p=>p.id===proof.product));
-  assert.ok(!scoped.requirements[proof.requirement]);
-  await post(peer,"preview_team_outputs",base,404);
-  await post(peer,"save_team_output",pending,404);
-  await click(peer,"save_team_output",revokedForm.locator("[data-team-share]"),404);
+  // Keep the stale editor open until the server receives the share. A background
+  // workspace refresh can otherwise discard it before the negative check runs.
+  // APIRequestContext still reads the real, already revoked scope throughout.
+  let resume;
+  const held = new Promise(resolve=>{ resume=resolve; });
+  const waitForShare = async route=>{ await held; await route.continue(); };
+  await peer.route(origin+"/api/workspace",waitForShare);
+  try {
+    await post(owner,"revoke_access_grant",{project:proof.project,kind:"member",subject:"peer"});
+    const scoped=await workspace(peer);
+    assert.ok(!scoped.product_teams.some(p=>p.id===proof.product));
+    assert.ok(!scoped.requirements[proof.requirement]);
+    await post(peer,"preview_team_outputs",base,404);
+    await post(peer,"save_team_output",pending,404);
+    await click(peer,"save_team_output",revokedForm.locator("[data-team-share]"),404);
+  } finally {
+    resume();
+    await peer.unroute(origin+"/api/workspace",waitForShare);
+  }
   await dialog(peer).waitFor({state:"hidden"});
   await peer.locator(".content").getByText(/超出当前授权/).waitFor();
   assert.equal((await peer.locator(".content").innerText()).includes(purpose),false);
