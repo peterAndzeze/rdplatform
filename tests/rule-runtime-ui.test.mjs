@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {teamOutput, implementationPayload} from "../web/teams.js";
-import {fixture,messageFixture} from "./rule-runtime-browser.cjs";
+import {fixture,messageFixture,streamFixture} from "./rule-runtime-browser.cjs";
 
 const ui={esc:value=>String(value ?? "").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll('"',"&quot;"),
   time:v=>v,btn:label=>label,isOwner:()=>true,canEdit:()=>true};
@@ -144,4 +144,97 @@ test("消息通道与标识只渲染为文本",()=>{
   const html=show(data.disputed);
   assert.match(html,/&lt;b>topic/);
   assert.doesNotMatch(html,/<img|<b>topic/);
+});
+
+test("单组共享消费记录，复验与基线可展开查看六次尝试和实际业务计数",()=>{
+  const d=streamFixture(), html=show(d.verified);
+  assert.equal((html.match(/class="tm-stream"/g)||[]).length,1);
+  assert.equal((html.match(/class="tm-attempts"/g)||[]).length,2);
+  for (const label of ["Redis Streams","复验通过","提交前中断","提交后中断","重启接管","并发去重",
+    "同业务去重","旧消息拦截","退款授权","库存释放","返券判定","实际返券","累计释放","10 件","5 件","1 张","0 张"])
+    assert.ok(html.includes(label),label);
+  for (const row of [d.verified.corrections[0],d.disputed.locations[0]]) {
+    const b=row.message.broker;
+    for (const s of [b.ledger,b.operation,b.group,...b.attempts.flatMap(a=>[a.id,a.boot,a.node,a.entry])])
+      assert.ok(html.includes(s),s);
+    assert.ok(!html.includes(b.scope));
+  }
+  assert.match(show(d.ready),/消费组/);
+  assert.doesNotMatch(show(d.ready,{editable:false}),/order-workers|消费组/);
+  assert.doesNotMatch(show(messageFixture().verified),/Redis Streams/);
+});
+
+test("缺少消费证据、跨组拼接、跨轮重放和重复副作用均不显示通过",()=>{
+  for (const change of [
+    b=>b.pending=1,b=>b.restart=false,b=>b.overlap=false,b=>b.totals.vouchers=2,b=>b.totals.units=10,
+    b=>b.channel="different",b=>b.group="other",b=>b.traces.stock="other",b=>b.attempts.pop(),
+    b=>b.attempts[2].effects=1,b=>b.attempts[1].ack=true,b=>b.attempts[0].node="other",
+    b=>b.attempts[3].boot=b.attempts[0].boot,b=>b.attempts[3].entry=b.attempts[2].entry,
+    (b,a)=>b.scope=a.scope,(b,a)=>b.operation=a.operation,(b,a)=>b.ledger=a.ledger,
+    (b,a)=>b.attempts[4].id=a.attempts[4].id
+  ]) {
+    const impl=streamFixture().verified;
+    for (const row of impl.corrections) change(row.message.broker,impl.locations[0].message.broker);
+    noSuccess(show(impl));
+  }
+  for (const change of [
+    i=>i.corrections[1].message.broker.ledger="a".repeat(64),
+    i=>i.locations[0].message.broker.group="foreign",
+    i=>delete i.corrections[2].message.broker,
+    i=>[...i.locations,...i.corrections].forEach(r=>delete r.message.broker)
+  ]) {
+    const impl=streamFixture().verified;
+    change(impl);
+    const html=show(impl);
+    noSuccess(html);
+    assert.doesNotMatch(html,/class="tm-stream"|foreign/);
+  }
+});
+
+test("消费证据不符时隐藏裁决入口和原始内容",()=>{
+  const d=streamFixture();
+  for (const row of d.disputed.locations) row.message.broker.group="<img onerror=bad()>";
+  const html=show(d.disputed);
+  assert.doesNotMatch(html,/data-code="resolve"|<img |order-workers|tm-stream/);
+});
+
+test("单规则采集只核对本次提供的探针，不能丢失当前政策的证据",()=>{
+  const impl=streamFixture().verified;
+  delete impl.policies.stock;
+  delete impl.policies.refund;
+  impl.runtime.differences=["coupon"];
+  for (const list of [impl.locations,impl.runtime.static,impl.corrections,impl.runtime.candidate_static])
+    list.splice(0,2);
+  for (const list of [impl.locations,impl.corrections])
+    list[0].message.broker.traces={coupon:list[0].trace};
+  assert.match(show(impl),/复验通过/);
+  impl.corrections[0].message.broker.totals.vouchers=0;
+  noSuccess(show(impl));
+});
+
+test("重复退款授权和库存释放、基线账本与实测值不符时都不显示成功",()=>{
+  for (const change of [b=>b.totals.refunds=b.totals.releases=4,b=>b.totals.vouchers=1,b=>b.totals.units=5]) {
+    const impl=streamFixture().verified;
+    for (const row of impl.locations) change(row.message.broker);
+    noSuccess(show(impl));
+  }
+});
+
+test("业务序号可变，跨轮可复用进程，复验必须沿用相同的六步场景",()=>{
+  const impl=streamFixture().verified;
+  const attempts=impl.locations[0].message.broker.attempts;
+  for (const row of [...impl.locations,...impl.corrections]) {
+    row.message.broker.attempts.forEach((a,i)=>{
+      a.seq=i===5?3:13;
+      a.boot=attempts[i].boot;
+    });
+  }
+  assert.match(show(impl),/复验通过/);
+  for (const row of impl.corrections) row.message.broker.attempts[5].seq=4;
+  noSuccess(show(impl));
+  for (const row of [...impl.locations,...impl.corrections]) {
+    const steps=row.message.broker.attempts;
+    steps.push({...steps[4],entry:steps[4].entry.replace("-3","-5")});
+  }
+  noSuccess(show(impl));
 });

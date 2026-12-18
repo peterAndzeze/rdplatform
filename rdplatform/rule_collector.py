@@ -83,7 +83,7 @@ def _deliveries(challenge, traces, events):
         item["message"] = dict(channel=channels.pop(),deliveries=rows)
 
 
-def collect(challenge, spans, *, events=None):
+def collect(challenge, spans, *, events=None, broker=None):
     """Follow parent links, never arrival order. Reject ambiguous forks and partial exports."""
     _require(isinstance(challenge,dict) and isinstance(challenge.get("nonce"),str)
              and isinstance(challenge.get("policies"),list) and isinstance(spans,list) and 0<len(spans)<=192)
@@ -124,4 +124,9 @@ def collect(challenge, spans, *, events=None):
     if events is not None:
         _require(isinstance(challenge.get("channels"),dict))
         _deliveries(challenge,result,events)
+    if broker is not None:
+        _require(challenge.get("stream") and isinstance(broker,dict))
+        for row in result.values():
+            _require(isinstance(row.get("message"),dict) and "broker" not in row["message"])
+            row["message"] = dict(row["message"],broker=broker)
     return result

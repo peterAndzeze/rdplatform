@@ -61,4 +61,6 @@ python3 -m rdplatform.rule_runtime collect --data "$DATA" < export.json
 
 v8 使用两个受限 JVM、回环 TCP、内存延时队列和独立消费线程。业务数据、身份和审批为模拟。未接入企业消息总线，未验证服务重启后的幂等持久化、多个消费节点竞态或任意分支汇聚。实际项目仍需接入自己的采集程序和持续集成。
 
+后续 [v9 消息中断与恢复](stream-recovery.md) 在这套探针外接入本机 Redis Streams 和持久化账本，可核对消费进程中断、重启认领、并发竞争、重复投递以及业务结果。
+
 [Java 核对用例](../tests/test_rule_async_java.py) · [采集与隔离](../tests/test_rule_collector.py) · [交互回归](../tests/rule-runtime-browser.cjs)

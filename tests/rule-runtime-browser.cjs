@@ -78,7 +78,48 @@ function messageFixture() {
 }
 exports.messageFixture=messageFixture;
 
-async function exercise(browser,width,asyncMode=false) {
+function streamFixture() {
+  const data=messageFixture();
+  const {view,ctx,ready,repair,disputed,verified}=data;
+  view.version=ctx.revision.number=9;
+  const stream={channel:"order.cancelled",group:"order-workers",nodes:["worker-a","worker-b","worker-c"]};
+  for (const item of [ready,repair,disputed,verified]) {
+    item.runtime.stream=stream;
+    item.run="req-v9";
+    if (item.runtime.challenge) Object.assign(item.runtime.challenge,{run:item.run,stream});
+  }
+  verified.group=repair.runtime.challenge.group="CG-9";
+  for (const [i,rows] of [disputed.locations,verified.corrections].entries()) {
+    const statics=i?verified.runtime.candidate_static:verified.runtime.static;
+    for (const [n,kind] of ["refund","coupon"].entries()) {
+      const row=structuredClone(rows[0]);
+      row.kind=kind;
+      row.trace=String(3+2*i+n).repeat(32);
+      row.actual=kind==="refund"?(i?"7":"14"):(i?"acceptedAt":"paidAt");
+      row.probe=kind==="refund"?{result:Number(row.actual)}:{result:i,acceptedAt:99,paidAt:101,expiresAt:100};
+      const proposed=kind==="refund"?"14":"paidAt",value=kind==="refund"?"7":"acceptedAt";
+      ready.policies[kind]={subject:"BR-0"+(n+1),lines:[1],evidence:["规则原文"],proposed,value};
+      const method="demo.Effective."+kind;
+      row.method=row.chain.at(-1).method=method;
+      statics.push({...statics[0],kind,actual:value});
+      rows.push(row);
+    }
+    const hex=(n,len=32)=>(i*100+n).toString(16).padStart(len,"0");
+    const broker={engine:"redis-streams",channel:stream.channel,group:stream.group,scope:hex(11,64),
+      operation:hex(12),ledger:hex(13,64),traces:Object.fromEntries(rows.map(r=>[r.kind,r.trace])),
+      totals:{refunds:2,releases:2,decisions:1,vouchers:i,units:i?5:10},pending:0,restart:true,overlap:true};
+    broker.attempts=["interrupted","applied","duplicate","recovered","duplicate","stale"].map((status,j)=>({
+      status,entry:String(1797497896608+i)+"-"+[1,1,2,1,3,4][j],
+      id:hex([1,1,1,1,2,3][j]),seq:j===5?1:2,node:stream.nodes[[0,1,2,0,0,0][j]],
+      boot:hex(20+Math.min(j,3)),ack:j>=2,effects:Number(j===1)
+    }));
+    for (const row of rows) row.message.broker=structuredClone(broker);
+  }
+  return data;
+}
+exports.streamFixture=streamFixture;
+
+async function exercise(browser,width,asyncMode=false,streamMode=false) {
   const page=await browser.newPage({locale:"zh-CN",viewport:{width,height:900},reducedMotion:"reduce"});
   page.setDefaultTimeout(5000);
   const errors=[];
@@ -94,7 +135,7 @@ async function exercise(browser,width,asyncMode=false) {
   await page.goto(origin);
   for (const css of ["styles.css","teams.css"])
     await page.addStyleTag({path:path.join(__dirname,"../web",css)});
-  const data=asyncMode?messageFixture():fixture();
+  const data=streamMode?streamFixture():asyncMode?messageFixture():fixture();
   await page.evaluate(async({ctx,view,ready,disputed,repair,verified})=>{
     const {mountTeam}=await import("/teams.js");
     Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>{window.copied=text;}}});
@@ -118,6 +159,10 @@ async function exercise(browser,width,asyncMode=false) {
           state=repair;
         }
         if (window.restore) state=repair;
+        if (window.badStream && action==="retest_rule_code") {
+          state=structuredClone(verified);
+          for(const row of state.corrections) row.message.broker.pending=1;
+        }
         if (window.mixed) {
           state=structuredClone(verified);
           state.corrections[0].chain[0].commit="9".repeat(40);
@@ -137,7 +182,7 @@ async function exercise(browser,width,asyncMode=false) {
     assert.deepEqual(bad,[],[width,phase,JSON.stringify(bad)].join(" "));
     if (process.env.RD_QA_DIR) {
       fs.mkdirSync(process.env.RD_QA_DIR,{recursive:true});
-      await panel.screenshot({path:path.join(process.env.RD_QA_DIR,(asyncMode?"messages-":"runtime-")+phase+"-"+width+".png")});
+      await panel.screenshot({path:path.join(process.env.RD_QA_DIR,(streamMode?"streams-":asyncMode?"messages-":"runtime-")+phase+"-"+width+".png")});
     }
   }
   async function collect(action,challenge) {
@@ -154,7 +199,7 @@ async function exercise(browser,width,asyncMode=false) {
     await button.click();
   }
   await collect("scan",data.ready.runtime.challenge);
-  const trace=panel.locator(".tm-trace");
+  const trace=panel.locator('.tm-trace[data-policy="stock"]');
   await trace.locator(":scope > summary").click();
   await trace.locator(".tm-previous > summary").click();
   const actual=trace.locator(".tm-trace-body > .tm-chain > li");
@@ -182,6 +227,28 @@ async function exercise(browser,width,asyncMode=false) {
     }
     await layout("timeline");
   }
+  async function inspectStream(rows,stage) {
+    const broker=rows[0].message.broker;
+    const block=panel.locator(".tm-stream");
+    assert.equal(await block.count(),1);
+    const history=block.locator(".tm-attempts").first();
+    if(!await history.evaluate(n=>n.open)) await history.locator(":scope > summary").press("Enter");
+    const items=history.locator("li");
+    assert.equal(await items.count(),6);
+    for (const [n,a] of broker.attempts.entries()) {
+      const li=items.nth(n);
+      await li.locator("summary").click();
+      const txt=await li.innerText();
+      for (const fragment of [a.node,a.entry,a.boot,a.id]) assert.ok(txt.includes(fragment),fragment);
+      await li.locator("summary").click();
+    }
+    const txt=await block.innerText();
+    for (const label of ["提交前中断","提交后中断","重启接管","并发去重","同业务去重","旧消息拦截",broker.group])
+      assert.ok(txt.includes(label),label);
+    assert.ok(!(await block.innerHTML()).includes(broker.scope));
+    await layout(stage);
+  }
+  if (streamMode) await inspectStream(data.disputed.locations,"interrupted");
   const reason=panel.locator("textarea[name=reason]");
   const resolve=panel.locator("[data-code=resolve]");
   await reason.fill("   ");
@@ -209,6 +276,13 @@ async function exercise(browser,width,asyncMode=false) {
         assert.ok(text.includes(label),label);
     }
   }
+  if (streamMode) {
+    await inspectStream(data.verified.corrections,"recovery");
+    const history=panel.locator(".tm-attempts");
+    assert.equal(await history.count(),2);
+    await history.last().locator(":scope > summary").click();
+    assert.ok((await history.last().innerText()).includes("基线"));
+  }
   const verified=await panel.innerText();
   for (const value of [data.reason,"复验通过","符合规则","整单 5 件","返回值 5 件","返回值 2 件",
       data.verified.corrections[0].trace,data.disputed.locations[0].trace])
@@ -225,17 +299,30 @@ async function exercise(browser,width,asyncMode=false) {
   assert.doesNotMatch(await panel.innerText(),/复验通过/);
   await layout("mixed");
   if (asyncMode) {
+    if(streamMode) {
+      await page.evaluate(()=>{window.restore=true;window.mixed=false;});
+      await panel.locator("[data-team-refresh]").click();
+      await page.evaluate(()=>{window.badStream=true;window.notices=[];});
+      await panel.locator("[data-code=retest]").click();
+      await panel.getByText(/与本组提交不符/).waitFor();
+      assert.equal(await panel.locator(".tm-stream").count(),0);
+      assert.doesNotMatch(await page.evaluate(()=>window.notices.join("")),/已完成同组复验/);
+    }
     await page.evaluate(()=>{window.restore=true;window.mixed=false;});
     await panel.locator("[data-team-refresh]").click();
     await trace.locator(":scope > summary").click();
     await trace.locator(".tm-messages > summary").click();
     await panel.locator(".tm-collector > summary").click();
     assert.ok((await panel.innerText()).includes("order.cancelled"));
+    if(streamMode) {
+      await inspectStream(data.disputed.locations,"prior");
+      assert.ok((await panel.innerText()).includes("order-workers"));
+    }
     await page.evaluate(()=>{window.revoked=true;});
     await panel.locator("[data-code=retest]").click();
     await page.waitForFunction(()=>window.denied);
     assert.equal(await panel.count(),0);
-    assert.doesNotMatch(await page.locator("main").innerHTML(),/order.cancelled|demo.Router/);
+    assert.doesNotMatch(await page.locator("main").innerHTML(),/order.cancelled|demo.Router|order-workers|worker-a/);
   }
   assert.deepEqual(errors,[]);
   await page.close();
@@ -249,7 +336,8 @@ async function main() {
     for (const width of widths) await exercise(browser,width);
     const asyncWidths=[320,...widths];
     for (const width of asyncWidths) await exercise(browser,width,true);
-    console.log(JSON.stringify({fixture:true,widths,retries:2,confirmed:true,mixedBlocked:true,passed:true,
+    for (const width of asyncWidths) await exercise(browser,width,true,true);
+    console.log(JSON.stringify({fixture:true,streamWidths:asyncWidths,recovered:true,streamRevoked:true,widths,retries:2,confirmed:true,mixedBlocked:true,passed:true,
       asyncWidths,timeline:true,multiDynamic:true,revoked:true}));
   } finally {
     await browser.close();

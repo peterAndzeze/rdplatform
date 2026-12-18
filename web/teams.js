@@ -612,6 +612,91 @@ function runtimeVerified(impl) {
   });
 }
 
+// All policies share one business ledger. A missing, foreign or reused recovery
+// receipt must never be rendered as a passing recheck or a resolvable decision.
+const streamKey=(value,n=32)=>typeof value==="string" && value.length===n && /^[0-9a-f]+$/.test(value) && !/^0+$/.test(value);
+
+function streamHistory(steps,nodes) {
+  if (!Array.isArray(steps) || steps.length!==6) return false;
+  const [first,commit,race,resume,retry,late]=steps;
+  const entries=new Set(),messages=new Map();
+  for (const [i,a] of steps.entries()) {
+    if (!a || !nodes.includes(a.node) || !streamKey(a.boot) || !streamKey(a.id) ||
+        typeof a.entry!=="string" || !/^[1-9]\d*-\d+$/.test(a.entry) || !Number.isSafeInteger(a.seq) || a.seq<1 ||
+        a.ack!==(i>=2) || a.effects!==Number(i===1) || (messages.has(a.id) && messages.get(a.id)!==a.seq)) return false;
+    messages.set(a.id,a.seq);
+    entries.add(a.entry);
+  }
+  if (first.status!=="interrupted" || commit.status!=="applied" || race.status!=="duplicate" ||
+      resume.status!=="recovered" || [commit,race,resume].some(a=>a.id!==first.id) ||
+      first.entry!==commit.entry || first.entry!==resume.entry || entries.size!==steps.length-2 ||
+      new Set([first.node,commit.node,race.node]).size!==3 || resume.node!==first.node ||
+      new Set([first.boot,commit.boot,race.boot,resume.boot]).size!==4) return false;
+  return retry.status==="duplicate" && retry.seq===first.seq && late.status==="stale" && late.seq<first.seq &&
+    [retry,late].every(a=>a.node===resume.node && a.boot===resume.boot && a.id!==first.id);
+}
+
+function streamRecord(rows,config) {
+  const b=rows?.[0]?.message?.broker;
+  if (!b || b.engine!=="redis-streams" || !config?.group || b.group!==config.group || b.channel!==config.channel ||
+      !Array.isArray(config.nodes) || !b.totals || !b.traces || !streamKey(b.scope,64) ||
+      !streamKey(b.operation) || !streamKey(b.ledger,64) || b.pending!==0 || b.restart!==true || b.overlap!==true ||
+      !streamHistory(b.attempts,config.nodes)) return null;
+  const serialized=JSON.stringify(b);
+  if (rows.length!==Object.keys(b.traces).length || new Set(rows.map(r=>r.trace)).size!==rows.length ||
+      rows.some(r=>!streamKey(r.trace) || r.trace!==b.traces[r.kind] || b.channel!==r.message?.channel ||
+        serialized!==JSON.stringify(r.message.broker))) return null;
+  const t=b.totals, stock=rows.find(r=>r.kind==="stock"), coupon=rows.find(r=>r.kind==="coupon");
+  if (t.refunds!==2 || t.releases!==2 || t.decisions!==1 || !Number.isSafeInteger(t.units) || t.units<0 ||
+      ![0,1].includes(t.vouchers) || (coupon && t.vouchers!==coupon.probe?.result) ||
+      (stock && t.units!==stock.probe?.orderQty*(stock.actual==="orderQty"?t.releases:1))) return null;
+  return b;
+}
+
+function streamEvidence(impl) {
+  const config=impl.runtime?.stream;
+  if (!config && ![...(impl.locations||[]),...(impl.corrections||[])].some(r=>r.message?.broker)) return;
+  if (!impl.locations?.length && ["ready","stale","unknown"].includes(impl.status)) return;
+  const base=streamRecord(impl.locations,config);
+  if (!base) return false;
+  if (impl.status!=="verified") return {base};
+  const current=streamRecord(impl.corrections,config);
+  if (!current || ["scope","operation","ledger"].some(field=>current[field]===base[field]) ||
+      current.attempts.some((a,i)=>a.seq!==base.attempts[i].seq || base.attempts.some(prev=>prev.id===a.id))) return false;
+  return {base,current};
+}
+
+function streamPanel({base,current},esc) {
+  const stats=[
+    ["refunds","退款授权","次"],["releases","库存释放","次"],["units","累计释放","件"],
+    ["decisions","返券判定","次"],["vouchers","实际返券","张"]
+  ];
+  const stepName=(a,i)=>["提交前中断","提交后中断","并发去重","重启接管"][i] || (a.status==="stale"?"旧消息拦截":"同业务去重");
+  const attempts=(b,label)=>`<details class="tm-attempts">
+    <summary><strong>${label} · 消费与恢复</strong> <span>${b.attempts.length} 次处理 · 1 次入账</span></summary>
+    <p>业务操作 <code>${esc(b.operation)}</code></p>
+    <p>账本摘要 <code>${esc(b.ledger)}</code></p>
+    <ol aria-label="${label}消费记录">${b.attempts.map((a,i)=>`<li>
+      <details>
+        <summary><span class="tm-stream-step"><b>${i+1}</b>
+          <strong>${stepName(a,i)}</strong><code>${esc(a.node)}</code>
+          <span class="tm-state tm-${a.ack?"draft":"stale"}">${a.ack?"已确认":"当时未确认"}</span>
+          <span>${a.effects?"入账 1 次":"无新增"}</span></span></summary>
+        <dl><dt>流条目</dt><dd>${esc(a.entry)}</dd><dt>消息 ID</dt><dd>${esc(a.id)}</dd>
+          <dt>业务序号</dt><dd>${a.seq}</dd><dt>启动标识</dt><dd>${esc(a.boot)}</dd></dl>
+      </details></li>`).join("")}</ol>
+  </details>`;
+  return `<section class="tm-stream" aria-label="消费与恢复">
+    <div class="tm-stream-top"><strong>Redis Streams · ${current?"复验":"基线"}</strong>
+      <span>3 节点竞争</span><span>重启后接管</span><span>最终待确认 0 条</span></div>
+    <p>消费组 <code>${esc(base.group)}</code>　通道 <code>${esc(base.channel)}</code></p>
+    <dl class="tm-stream-counts">${stats.map(([key,title,unit])=>`<div><dt>${title}</dt>
+      <dd>${current && current.totals[key]!==base.totals[key]?`<span>基线 ${base.totals[key]} ${unit} → </span>`:""}
+        <b>${(current||base).totals[key]} ${unit}</b></dd></div>`).join("")}</dl>
+    ${current?attempts(current,"复验"):""}${attempts(base,"基线")}
+  </section>`;
+}
+
 function javaChain(row,esc,live=false) {
   const transport={entry:"入口",rpc:"RPC",consume:"消息消费",dynamic:"动态调用",local:"本地调用"};
   return `<ol class="tm-chain" aria-label="${live?"实际执行路径":"Java 调用链"}">${row.chain.map((step,i)=>`<li>
@@ -692,6 +777,7 @@ function runtimeControls(view,{esc,time}) {
     <summary>本机采集单 · ${challenge.phase==="candidate"?"复验提交":"基线提交"}</summary>
     <p class="micro">将采集单交给本机采集器。收到同组回执后，再核对实现或复验修复。</p>
     ${challenge.channels?`<p class="micro">消息通道 · ${Object.keys(challenge.channels).map(name=>esc(name)).join("、")}。请一并采集延迟、重复及乱序投递。</p>`:""}
+    ${challenge.stream?`<p class="micro">Redis Streams 消费组 · ${esc(challenge.stream.group)}。请保留重启接管、并发消费和业务账本记录。</p>`:""}
     <textarea aria-label="采集单 JSON" readonly rows="5" spellcheck="false">${esc(JSON.stringify(challenge,null,2))}</textarea>
     <button type="button" class="btn small" data-runtime="copy">复制采集单</button>
     <span role="status"></span>
@@ -749,7 +835,12 @@ function implementationPanel(view,ui) {
   const {esc}=ui;
   let impl=view.implementation;
   if (!impl) return "";
-  if (impl.runtime && impl.status==="verified" && !runtimeVerified(impl)) {
+  let stream=streamEvidence(impl);
+  if (stream===false || (impl.runtime && impl.status==="verified" && !runtimeVerified(impl))) {
+    if (stream!==undefined) {
+      impl={...impl,can_scan:false,can_retest:false,can_resolve:false,locations:[],findings:[],runtime:null};
+      stream=undefined;
+    }
     impl={...impl,status:"unknown",limited:true,group:"",tasks:[],corrections:[],
       reason:"静态或运行回执与本组提交不符，请刷新核对结果。"};
   }
@@ -779,6 +870,7 @@ function implementationPanel(view,ui) {
     </header>
     ${traces?`<p class="micro">展开规则，查看原文、${impl.locations.some(r=>r.message)?"消息时间线、":""}执行依据和每一跳的提交。</p>`:`<p>本版规则 · ${esc(impl.rule)}</p>`}
     ${impl.reason?`<p class="tm-tip">${esc(impl.reason)}</p>`:""}
+    ${stream?streamPanel(stream,esc):""}
     ${findings}
     ${runtimeControls({...view,implementation:impl},ui)}
     ${tasks?`<div class="tm-code-tasks">${tasks}</div>`:""}
@@ -916,7 +1008,7 @@ export async function mountTeam(root,ctx,ui) {
       root.innerHTML=teamOutput(view,ctx,ui);
       root.querySelector("[data-code=panel]")?.scrollIntoView({block:"nearest"});
       const impl=view.implementation;
-      const verified=impl?.status==="verified" && (!impl.runtime || runtimeVerified(impl));
+      const verified=impl?.status==="verified" && streamEvidence(impl)!==false && (!impl.runtime || runtimeVerified(impl));
       ui.notify(verified?"已完成同组复验。":action==="resolve"?"已记录确认理由，请在交付页查看修复进度。":"代码核对结果已更新。");
     } catch (e) {
       if (!root.isConnected || request!==pending) return;

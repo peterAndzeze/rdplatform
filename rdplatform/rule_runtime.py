@@ -13,7 +13,7 @@ import secrets
 import sqlite3
 import time
 
-from . import access, rule_collector, team_evidence
+from . import access, rule_collector, stream_proof, team_evidence
 from .domain import PlatformError
 
 
@@ -49,7 +49,7 @@ def _local(data_dir):
         yield db
 
 
-def configure(data_dir, workspace, project, services, *, channels=None):
+def configure(data_dir, workspace, project, services, *, channels=None, stream=None):
     """Bind/rotate a project-specific trusted local source, outside the web process."""
     with _local(data_dir) as db:
         raw = db.execute("SELECT state FROM workspace WHERE id=?", (workspace,)).fetchone()
@@ -68,6 +68,8 @@ def configure(data_dir, workspace, project, services, *, channels=None):
                        and not team_evidence._SENSITIVE.search(channel))
                 _check(isinstance(pair,list) and len(pair)==2 and pair[0]!=pair[1]
                        and all(isinstance(s,str) and s in services for s in pair))
+        if stream is not None:
+            stream_proof.check_binding(stream,channels)
         db.execute("""CREATE TABLE IF NOT EXISTS runtime_sources(
             workspace TEXT, project TEXT, source TEXT, services TEXT, secret BLOB,
             PRIMARY KEY(workspace,project))""")
@@ -76,10 +78,12 @@ def configure(data_dir, workspace, project, services, *, channels=None):
         db.execute("CREATE TABLE IF NOT EXISTS runtime_consumed (fingerprint TEXT PRIMARY KEY)")
         if "channels" not in {r[1] for r in db.execute("PRAGMA table_info(runtime_sources)")}:
             db.execute("ALTER TABLE runtime_sources ADD COLUMN channels TEXT")
+        if "stream" not in {r[1] for r in db.execute("PRAGMA table_info(runtime_sources)")}:
+            db.execute("ALTER TABLE runtime_sources ADD COLUMN stream TEXT")
         db.execute("""INSERT OR REPLACE INTO runtime_sources
-                      (workspace,project,source,services,secret,channels) VALUES (?,?,?,?,?,?)""",
+                      (workspace,project,source,services,secret,channels,stream) VALUES (?,?,?,?,?,?,?)""",
                    (workspace,project,secrets.token_hex(16),_json(services),secrets.token_bytes(32),
-                    _json(channels) if channels else None))
+                    _json(channels) if channels else None, _json(stream) if stream else None))
 
 
 def source(db, workspace, project):
@@ -90,7 +94,7 @@ def source(db, workspace, project):
     if row:
         values = dict(zip((col[0] for col in cursor.description),row))
         return dict(id=values["source"], services=json.loads(values["services"]), key=values["secret"],
-                    channels=json.loads(values.get("channels") or "{}"))
+                    channels=json.loads(values.get("channels") or "{}"), stream=json.loads(values.get("stream") or "null"))
 
 
 def challenge(binding, workspace, project, run, facts, token, receipt):
@@ -103,6 +107,8 @@ def challenge(binding, workspace, project, run, facts, token, receipt):
                   group=receipt["group"] if receipt else "", scope=hashlib.sha256(token.encode()).hexdigest())
     if binding.get("channels"):
         ticket["channels"] = binding["channels"]
+    if binding.get("stream"):
+        ticket["stream"] = binding["stream"]
     return dict(ticket, nonce=_mac(binding["key"], "task:"+_json(ticket)))
 
 
@@ -113,6 +119,10 @@ def inputs(rows):
         if "message" in row:
             msg = row["message"]
             fields["channel"] = msg["channel"]
+            if "broker" in msg:
+                broker = msg["broker"]
+                fields["group"] = broker["group"]
+                fields["attempts"] = [(r["node"],r["seq"],r["status"]) for r in broker["attempts"]]
             fields["scenario"] = [(d["seq"],d["status"],d["effects"]) for d in msg["deliveries"]]
         values[row["kind"]] = fields
     return values
@@ -140,7 +150,7 @@ def observed(kind, probe):
 
 def _message(message, channels, route, identifiers):
     """One controlled operation, redelivery and an older version arriving after it."""
-    _check(isinstance(message,dict) and set(message)=={"channel","deliveries"})
+    _check(isinstance(message,dict) and set(message)-{"broker"}=={"channel","deliveries"})
     channel, deliveries = message["channel"], message["deliveries"]
     _check(isinstance(channel,str) and channels.get(channel)==route, "消息通道与登记的生产和消费服务不符")
     _check(isinstance(deliveries,list) and 3<=len(deliveries)<=32)
@@ -223,6 +233,8 @@ def _validate(binding, ticket, traces):
             _message(item["message"],channels,route,identifiers)
         else:
             _check("rpc" in modes)
+    if channels:
+        stream_proof.verify(binding.get("stream"),ticket,traces)
 
 
 def publish(data_dir, ticket, traces):
@@ -242,6 +254,9 @@ def publish(data_dir, ticket, traces):
 
 
 def _fingerprints(ticket, traces):
+    for kind,identifier in stream_proof.identities(traces):
+        value = _json([ticket["workspace"],ticket["project"],kind,identifier])
+        yield (hashlib.sha256(value.encode()).hexdigest(),)
     for entry in traces.values():
         value = _json([ticket["workspace"], ticket["project"], entry["trace"]])
         yield (hashlib.sha256(value.encode()).hexdigest(),)
@@ -286,11 +301,13 @@ def main():
         form = json.loads(raw)
         _check(isinstance(form,dict))
         if args.action=="configure":
-            _check(set(form)<={"workspace","project","services","channels"})
-            configure(args.data,form["workspace"],form["project"],form["services"],channels=form.get("channels"))
+            _check(set(form)<={"workspace","project","services","channels","stream"})
+            configure(args.data,form["workspace"],form["project"],form["services"],
+                      channels=form.get("channels"),stream=form.get("stream"))
         elif args.action=="collect":
-            _check(set(form) in ({"challenge","spans"},{"challenge","spans","events"}))
-            traces = rule_collector.collect(form["challenge"],form["spans"],events=form.get("events"))
+            _check({"challenge","spans"} <= set(form) <= {"challenge","spans","events","broker"})
+            traces = rule_collector.collect(form["challenge"],form["spans"],events=form.get("events"),
+                                            broker=form.get("broker"))
             publish(args.data,form["challenge"],traces)
         else:
             _check(set(form)=={"challenge","traces"})

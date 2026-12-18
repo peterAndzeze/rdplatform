@@ -218,6 +218,8 @@ def view(db, state, actor, req, version, conflicts):
         runtime = dict(challenge=ticket, static=shown.get("static", []), decision=shown.get("decision"),
                        differences=shown.get("differences", []),
                        candidate_static=shown.get("candidate_static", []) if verified else [])
+        if collector.get("stream"):
+            runtime["stream"] = collector["stream"]
     return dict(token=token, run=run["key"], status=status, rule=_summary(facts), can_scan=can_scan,
                 runtime=runtime, can_resolve=can_resolve,
                 policies=facts, reason=shown.get("reason", ""), locations=shown.get("rows", []) if shown.get("java") else [],
