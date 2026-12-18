@@ -1,6 +1,6 @@
 import {prepareShell,saveDraft,recoverDraft,dropDraft,draftList,availableDrafts,selectDevice,localProject,draftRoute,routeId,newDraftKey,flushDrafts,matchesGrant} from "./doc-offline.js";
 import {watchDocument, streamBadge} from "./doc-stream.js";
-import {createLibrary} from "./doc-library.js";
+import {createLibrary,projectLibraryRoute,projectLibraryPage,productDocumentLink} from "./doc-library.js";
 import {bindMentions,mentionPayload} from "./doc-mentions.js";
 import {continueWriting,createCarets,liveCursor,shiftSelection} from "./doc-live.js";
 import {ancestors} from "./doc-pages.js";
@@ -247,7 +247,23 @@ function download(doc) {
 }
 
 export function mountDocuments(root, {api, data, esc, time, notify, expire, openRequirement, getWorkspace, refreshWorkspace=()=>{}, offline=null}) {
-  let allowed = data.document_projects || [];
+  const route=projectLibraryRoute(data,location.hash);
+  if (route?.blocked) {
+    resetDocuments();
+    root.innerHTML=`<div class="docs-blank" role="alert"><h2>无法打开项目文档</h2>
+      <p>项目不存在或文档权限已变更。请从业务线工作空间重新选择项目。</p>
+      <div class="docs-row"><a href="#teams" class="btn primary">产品团队</a><a href="#documents" class="btn">全部项目文档</a></div></div>`;
+    return;
+  }
+  const scope=route?.id;
+  const projectPath=scope && "project/"+encodeURIComponent(scope);
+  const newPath=scope ? projectPath+"/new" : "new";
+  if (scope) {
+    const canonical="#documents/"+(route.create ? newPath : projectPath);
+    if (canonical!==location.hash) history.replaceState(null,"",canonical);
+  }
+  const writable=workspace=>(workspace.document_projects || []).filter(p=>!scope || scope===p);
+  let allowed = writable(data);
   const projectName = id => data.projects[id]?.name || id;
   const identity = JSON.stringify([data.workspace, data.actor.id]);
   const previous = active?.draft;
@@ -261,7 +277,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   const canCreate = allowed.length > 0;
   if (canCreate && !data.offline) prepareShell();
   const ownerOptions = () => allowed.map(id => option(id, projectName(id), esc)).join("");
-  const projectOptions = () => '<option value="">所有项目</option>' +
+  const projectOptions = () => scope ? option(scope,projectName(scope),esc) : '<option value="">所有项目</option>' +
     Object.keys(data.projects).map(id => option(id, projectName(id), esc)).join("");
   window.addEventListener("beforeunload", warnBeforeUnload);
   root.innerHTML = `<div class="docs">
@@ -277,7 +293,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       ${canCreate ? `<div class="docs-shortcuts">
         <button type="button" data-doc="new-board">${icon("drawing")}画板</button>
         <button type="button" data-doc="pick-template">${icon("template")}模板</button></div>` : ""}
-      <select aria-label="筛选项目" class="docs-project">
+      <select aria-label="筛选项目" class="docs-project" ${scope?"disabled":""}>
         ${projectOptions()}
       </select>
       <input class="docs-search" type="search" aria-label="搜索文档" placeholder="搜索标题、需求编号…">
@@ -319,7 +335,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   const shelf=createLibrary({root,api,esc,time,notify,expire,icon,projectName,folded,current,open,lock,
     busy:()=>state.busy || !!state.flight,getData:()=>data,getDoc:()=>doc,refresh:library,
     canTrash:()=>!state.dirty && !state.noteDirty && !state.drawing && !state.flight,
-    removed:()=>{setRoute("");blank();}});
+    removed:()=>{setRoute(projectPath || "");blank();}});
   const mentions=bindMentions({root,api,esc,time,notify,current,expire,getDoc:()=>doc,getNotes:()=>notes,
     busy:()=>state.busy,showPanel:choosePanel,open:async(id,thread)=>{
       if(id!==doc?.id || historical) await open(id);
@@ -360,7 +376,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       dialog.close();
       dialog.replaceChildren();
     }
-    allowed = updated.document_projects;
+    allowed = writable(updated);
     if (doc) {
       delete doc.catalog_history;
       doc.catalog = updated.documents.find(row=>row.id===doc.id)?.catalog;
@@ -399,8 +415,15 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       if (label) label.innerHTML = filingMarkup();
     }
     shelf.render();
+    if (scope && !doc && state.route==="#documents/"+projectPath) {
+      const html=projectLibraryPage(data,scope,{esc,time});
+      if (state.home!==html || !find(".docs-project-home")) {
+        work.innerHTML=state.home=html;
+      }
+      return;
+    }
     const empty = find("[data-empty-library]");
-    if (empty && data.documents.length) {
+    if (empty && data.documents.some(d=>!scope || d.project===scope)) {
       empty.querySelector("h2").textContent = "团队文档已更新";
       empty.querySelector("p").textContent = "请选择一篇文档，或搜索标题、正文和需求编号。";
     }
@@ -417,7 +440,9 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     const item = doc.catalog;
     const links = Object.values(data.document_links || {}).filter(link =>
       link.document === doc.id && link.version === doc.version && link.catalog);
+    const back=productDocumentLink(data,doc.project,esc);
     return `<div>
+      ${back ? back+`<a href="#documents/project/${encodeURIComponent(doc.project)}">项目文档</a>` : ""}
       ${previous ? `<button type="button" data-open="${esc(previous.id)}" class="doc-parent" title="返回上级文档">↑ ${esc(previous.title)}</button>` : ""}
       ${item ? `<span>${filingPath(item)}</span>` : ""}
       ${item?.related_names?.length ? `<span>关联 · ${item.related_names.map(esc).join("、")}</span>` : ""}
@@ -434,7 +459,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       if (initialData !== data) return;
       const draftProject = draftFixed ? doc.project : [filter.value,doc?.project,allowed[0]].find(id=>allowed.includes(id));
       openCatalog(directory,view,{esc,time,notify,expire,open,document:target,
-        draftMode,draftFixed,draftProject,initialFiling:draftFixed ? doc.catalog : null,
+        draftMode,draftFixed:draftFixed || !!scope,draftProject,initialFiling:draftFixed ? doc.catalog : null,
         plain:draftFixed ? null : project=>start(project,"blank"),
         draft:({project,...filing},directoryView)=>{
           if (!current() || initialData!==data || (!draftFixed && !start(project,"blank"))) return;
@@ -507,8 +532,10 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   }
 
   function setRoute(path) {
+    const leavingHome=scope && state.route==="#documents/"+projectPath;
     state.route = "#documents/" + path;
-    history.replaceState(null, "", state.route);
+    if (leavingHome && path!==projectPath) history.pushState(null,"",state.route);
+    else history.replaceState(null, "", state.route);
   }
 
   function quickStart(board = false,template = "blank") {
@@ -541,7 +568,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     const inherited = link && ("inherited_catalog" in link ? link.inherited_catalog : link.catalog);
     if (inherited && !inherited.restricted) draft.catalog=inherited;
     dialog.close();
-    setRoute(draft.source ? `${req.id}/${version}` : "new");
+    setRoute(draft.source ? `${req.id}/${version}` : newPath);
     if (narrow()) find(".docs").classList.remove("is-toggled");
     shelf.reset();
     filter.value = draft.project;
@@ -584,7 +611,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       local.classList.toggle("failed",state.stored===false);
     }
     const badge=find(".local-count");
-    if (badge) badge.textContent=draftList(data).length || "›";
+    if (badge) badge.textContent=draftList(data).filter(d=>!scope || d.project===scope).length || "›";
   }
 
   function cache() {
@@ -1155,6 +1182,12 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   }
 
   function open(id, version, blockId) {
+    // Notifications and the cross-project domain catalogue may explicitly
+    // select another project. Remount it instead of reusing this draft scope.
+    if (scope && !data.documents.some(d=>d.id===id && d.project===scope)) {
+      location.hash="documents/"+encodeURIComponent(id)+(version ? "/v/"+version : "");
+      return;
+    }
     if (!discard()) return;
     return request("get_document", {document:id,version,visit:!version}, async result => {
       const restored=!version && result.can_edit && await recoverDraft(data,id,result.edit_token);
@@ -1185,7 +1218,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     if (!background) {
       shelf.reset();
       setRoute(encodeURIComponent(id));
-      filter.value = "";
+      filter.value = scope || "";
       search.value = "";
     }
     const field = document.activeElement;
@@ -1873,6 +1906,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       } else if (node.value !== doc.project) {
         if (state.pendingWrite) {node.value=doc.project; return notify("首次保存尚未确认，暂时不能切换项目。",true);}
         doc.project = filter.value = node.value;
+        find(".doc-filing").innerHTML=filingMarkup();
         images.reset();
         if (state.dirty) void cache();
         // Undo must not restore uploads staged in a different project.
@@ -1910,7 +1944,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   async function drafts() {
     if (!await flushDrafts()) return notify("本机存储空间不足，请先下载备份。",true);
     if (!current()) return;
-    const rows=await availableDrafts(data);
+    const rows=(await availableDrafts(data)).filter(d=>!scope || d.project===scope);
     if (!current()) return;
     const active=doc?.id || doc?.local_id;
     modal("本机草稿",`<p class="local-tip">同一浏览器可续写，退出账号会清除本机副本。请仅在个人设备上使用。</p>
@@ -1925,7 +1959,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       if (!item.dataset.device && item.dataset.resume===active) dialog.close();
       else void changeDraft(draftRoute(item.dataset.resume),item.dataset.device);
     };
-    dialog.querySelector("[data-start-local]").onclick=()=>void changeDraft("#documents/new");
+    dialog.querySelector("[data-start-local]").onclick=()=>void changeDraft("#documents/"+newPath);
   }
 
   const events = new AbortController();
@@ -1943,8 +1977,12 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       else if (data.offline) document.querySelector('[data-local="retry"]')?.click();
       else state.stream?.connect();
     },
-    new:() => state.dirty && disconnected() ? changeDraft("#documents/new") : quickStart(), "new-board":() => quickStart(true),
+    new:() => state.dirty && disconnected() ? changeDraft("#documents/"+newPath) : quickStart(), "new-board":() => quickStart(true),
     templates:create, "pick-template":create, close:() => dialog.close(),
+    "project-search":()=>{
+      if (!find(".docs-library").getClientRects().length) commands.sidebar();
+      search.focus();
+    },
     sidebar:() => {
       const layout = find(".docs");
       const library = find(".docs-library");
@@ -2363,9 +2401,15 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   document.addEventListener("visibilitychange",()=>{
     if (!document.hidden && state.streamId) { void sync(); void refreshWorkspace(); }
   },{signal:events.signal});
+  if (scope && !route.create) {
+    switchNav(false);
+    library();
+    return;
+  }
   library();
   if (offline) return restore(offline,null);
   if (keep) return show(previous, true);
+  if (route?.create) return quickStart();
   try {
     const [, ref, version, snapshot] = location.hash.split("/");
     const id = decodeURIComponent(ref || "");

@@ -18,6 +18,7 @@ import {mountTeam, productField, reviewNotices, teamContext, teamDialog, teamPag
 import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
 import {workspaceShell, icon, contextProject, openNavigator, bindSections} from "./workspace.js";
+import {spacePage, spaceContext, spaceLink, mountSpace, productTrail} from "./product-space.js";
 import {renderJourney, bindJourney} from "./journey.js";
 import {searchable, filterList, deliverySections} from "./navigation.js";
 import {catalogPanel, mergeDependencies} from "./service-catalog.js";
@@ -321,7 +322,7 @@ function caseDashboard() {
     ["业务验收",`${run?.tests.filter(x=>x.passed).length??0}/6`,"metrics",runPath],
     ["能力候选",data.evolution?1:0,"capability","capability"]
   ];
-  return heading("交付工作台","门店订单演练 · 使用隔离数据和模拟模型",link("真实工作台","home/project/all/all")+link("打开交付中心",runPath))+
+  return heading("交付工作台","门店订单演练 · 使用隔离数据和模拟模型",link("产品工作空间","teams","primary")+link("真实工作台","home/project/all/all")+link("打开交付中心",runPath))+
     `<div class="ws-sample stack">
       ${req?`<section class="ws-sample-feature">
         <div class="ws-sample-lead"><div><div class="actions">${badge("REQ-042")}${badge("需求 v"+req.revisions.at(-1).number)}</div>
@@ -341,7 +342,7 @@ function caseDashboard() {
 function journey(req,version,run,initialSection) {
   const page=currentPage();
   const parts=pathParts();
-  return renderJourney(data,{page,requirement:req.id,version,run:run?.key,
+  return productTrail(data,req,version,esc)+renderJourney(data,{page,requirement:req.id,version,run:run?.key,
     section:parts[2]==="section"?parts[3]:initialSection,
     hash:initialSection && !parts[2]?location.hash+"/section/"+initialSection:location.hash,
     scenario:page==="requirements"?parts[4]:page==="task"?parts[3]:parts[2]}, {esc});
@@ -2084,15 +2085,17 @@ function render({followCapabilityLink = false} = {}) {
   const focusedEvidence = !followCapabilityLink && activeElement?.matches("[data-release-evidence] > summary")
     ? activeElement.parentElement.dataset.releaseEvidence : null;
   const page = currentPage();
-  const ctx=page==="teams" ? teamContext(data,pathParts()) : null;
+  const parts=pathParts();
+  const isSpace=page==="teams" && (parts.length<=2 || parts[2]==="space");
+  const space=isSpace?spaceContext(data,parts):null;
+  const ctx=page==="teams" && !space?.team ? teamContext(data,parts) : null;
   const reviewCount=data.product_teams?.reduce((count,t)=>count+(t.reviews?.length||0),0);
   const teamBadge=reviewCount?`<span class="tm-count" aria-hidden="true" title="${reviewCount} 项岗位待复核">${reviewCount}</span>`:"";
-  const view = {home: dashboard, teams:()=>teamPage(data,ctx,{...caseUI(),journey}), requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings,
+  const view = {home: dashboard, teams:()=>space?.team||space?.invalid ? spacePage(data,space,caseUI()) : teamPage(data,ctx,{...caseUI(),journey}), requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings,
     documents: () => '<div id="documents"></div>',
     metrics: () => renderMetrics(data, readSelection(pathParts()), {esc, heading})}[page];
   const section = parentViews[page] ?? page;
-  const parts=pathParts();
-  const project=contextProject(data,parts) ?? (page==="teams" ? ctx?.project?.id :
+  const project=isSpace ? space.project?.id : contextProject(data,parts) ?? (page==="teams" ? ctx?.project?.id :
     page==="requirements" && !parts[1] ? requirement()?.project : undefined);
   const focusKey=page==="delivery" && data.runs[parts[1]]?.kind==="tracked" ? parts[1] : null;
   if(focusKey!==focusedDelivery || parts[2]==="quality-gates") focusedDelivery=null;
@@ -2101,6 +2104,9 @@ function render({followCapabilityLink = false} = {}) {
   },{esc,btn,canEdit});
   bindSections(app,!!focusedDelivery,focus=>{ focusedDelivery=focus?focusKey:null; });
   bindJourney(app);
+  const hub=app.querySelector(".ps-space");
+  if(hub)void mountSpace(hub,space,{...caseUI(),expire:()=>showLogin({expired:true})},
+    async payload=>(await api("/api/actions",{action:"read_product_library",payload})).result);
   if(page==="projects" && parts[1]==="project"){
     const target=project && document.getElementById("project-"+project)?.closest("tr");
     if(target){
@@ -2545,8 +2551,9 @@ async function action(name, payload, button) {
       return;
     }
     let destination;
-    if (["register_product","link_product_project"].includes(name)) destination=teamRoute(result.id);
-    if (name==="create_project" && currentPage()==="teams" && payload.product) destination=teamRoute(payload.product);
+    if (name==="register_product") destination=teamRoute(result.id);
+    if (name==="link_product_project") destination=spaceLink(result.id,payload.project);
+    if (name==="create_project" && currentPage()==="teams" && payload.product) destination=spaceLink(payload.product,result.id);
     if (name === "create_requirement") {
       selectedRequirement = result.id;
       selectedVersion = null;
@@ -3280,7 +3287,14 @@ function visibleWorkflowRuns(workspace) {
   const page = currentPage();
   const issues = workspace.github_issues;
   if (page==="teams") {
-    const ctx=teamContext(workspace,pathParts());
+    const path=pathParts();
+    if(path.length<=2 || path[2]==="space"){
+      const scope=spaceContext(workspace,path);
+      return [workspace.product_teams,scope.project,scope.docs?.map(({doc})=>doc),scope.list,
+        scope.rows?.map(r=>r.run),workspace.document_projects,
+        scope.rows?.map(r=>workspace.document_links?.[r.req.id+"/"+r.rev.number])];
+    }
+    const ctx=teamContext(workspace,path);
     const run=Object.values(workspace.runs).find(r=>r.requirement===ctx.requirement?.id && r.version===ctx.revision?.number);
     return [run,workspace.product_teams, Object.values(workspace.requirements)
     .map(r=>[r.id,r.revisions.length,r.revisions.at(-1)?.status])];
@@ -3381,7 +3395,7 @@ window.addEventListener("hashchange", event => {
     return;
   }
   const to = pathParts();
-  if (from[0] !== to[0] || (["requirements", "delivery"].includes(to[0]) && from[1] !== to[1])) {
+  if (from[0] !== to[0] || (to[0]==="teams" && (to[2]==="space"||from[2]==="space"||from[1]!==to[1])) || (["requirements", "delivery"].includes(to[0]) && from[1] !== to[1])) {
     window.scrollTo(0, 0);
   }
   if (currentPage() === "knowledge") void loadKnowledge();

@@ -162,12 +162,12 @@ function inbox(items, project, kind, ui) {
     <h2>${icon("inbox")}事项收件箱</h2>${visible.length?icon("search"):""}${search}</section>`;
 }
 
-function projectTeam(workspace, scope, names, esc) {
+function projectTeam(workspace, scope, names, esc, current) {
   const teams = (workspace.product_teams ?? []).filter(team=>team.projects.some(scope));
   if (!teams.length) return "";
   return `<section class="wb-panel wb-teams">
     <div class="wb-side-heading"><h2>${icon("teams")}产品团队</h2><a href="#projects">查看项目 →</a></div>
-    ${teams.slice(0,4).map(team => `<a class="wb-team" href="#teams/${encodeURIComponent(team.id)}">
+    ${teams.slice(0,4).map(team => `<a class="wb-team" href="#teams/${encodeURIComponent(team.id)}${team.projects.length>1 && team.projects.includes(current)?"/space/"+encodeURIComponent(current):""}">
       <span class="wb-monogram" aria-hidden="true">${esc(team.name.slice(0,1))}</span>
       <span><b>${esc(team.name)}</b><small>${team.projects.filter(scope).map(id=>esc(names.get(id))).join(" · ")}</small></span>
       <span aria-hidden="true">→</span></a>`).join("")}
@@ -209,12 +209,12 @@ export function renderWorkbench(workspace, {project = "all", kind = "all"}, ui) 
   const observations = (workspace.delivery_metrics ?? []).filter(row=>scope(row.project));
   const queue = items.filter(item=>scope(item.project) && Object.hasOwn(kinds,item.kind) && item.kind!=="resume");
   queue.push(...continuations(workspace, observations, queue));
-  const team = projectTeam(workspace, scope, names, esc);
+  const team = projectTeam(workspace, scope, names, esc, currentProject);
   const actions = projects.length ? scopePicker(projects, currentProject, esc) +
     `<a class="btn wb-metrics" href="#metrics/${encodeURIComponent(currentProject)}/all/30/all">${icon("metrics")}查看交付效能</a>` : "";
   const noProjects = `<section class="wb-panel wb-empty"><h2>开始使用工作台</h2>
     <p>当前空间没有你可访问的业务项目。可在项目页登记项目，或由空间管理员授权。</p>
-    <a class="btn primary" href="#projects">查看项目</a></section>`;
+    <a class="btn primary" href="#teams">产品工作空间</a> <a class="btn" href="#projects">查看项目</a></section>`;
   const sample = sampleAvailable ? '<a href="#home/case">查看门店订单部分取消案例 →</a>' : "";
   const summary = [workspace.maintenance?.name ?? workspace.workspace, workspace.actor?.name,
     currentProject==="all" ? `${projects.length} 个项目` : names.get(currentProject)].filter(Boolean).join(" · ");

@@ -40,7 +40,7 @@ export function contextProject(data,[page,key,v,version]){
     if(page==="requirements")project=visibleRevision(data,key,v)?.project;
     if(page==="teams"){
       const team=data.product_teams.find(t=>t.id===key);
-      const candidate=visibleRevision(data,v,version)?.project;
+      const candidate=v==="space" ? decodeURIComponent(version) : visibleRevision(data,v,version)?.project;
       if(team?.projects.includes(candidate))project=candidate;
     }
     if(["task","delivery","release"].includes(page)){
@@ -49,7 +49,7 @@ export function contextProject(data,[page,key,v,version]){
     }
     if(page==="documents"){
       const doc=data.documents?.find(d=>d.id===key && documentVisible(data,d));
-      project=doc?.project??visibleRevision(data,key,v)?.project;
+      project=key==="project" ? decodeURIComponent(v) : doc?.project??visibleRevision(data,key,v)?.project;
     }
   }catch{return undefined;}
   return project && Object.hasOwn(data.projects,project)?project:undefined;
@@ -83,7 +83,7 @@ export function collectDestinations(data,views){
   }
   for(const t of data.product_teams??[]){
     const projects=t.projects.filter(id=>Object.hasOwn(data.projects,id));
-    if(projects.length)add("团队",t.name,projects.map(name).join(" · "),"teams/"+encode(t.id),"teams");
+    if(projects.length || !t.projects.length && data.actor?.role==="owner")add("团队",t.name,projects.map(name).join(" · "),"teams/"+encode(t.id),"teams");
   }
   for(const p of Object.values(data.projects)){
     add("项目",p.name,p.id,"projects/project/"+encode(p.id),"projects");
@@ -103,7 +103,15 @@ export function matchDestinations(rows,query){
 export function workspaceShell(data,views,{page,section,content,project,collapsed,teamBadge},{esc,btn,canEdit}){
   const space=data.maintenance?.name??data.workspace;
   const member=data.actor;
-  const navLink=id=>`<a href="#${id}" data-view="${id}" title="${views[id][0]}" aria-label="${views[id][0]}"
+  const team=project && data.product_teams?.find(t=>t.projects.includes(project));
+  const portal=team?"teams/"+encodeURIComponent(team.id)+"/space/"+encodeURIComponent(project):"";
+  function target(id){
+    if(!portal)return id;
+    if(id==="teams")return portal;
+    if(page==="teams" && ["requirements","delivery","documents","knowledge"].includes(id))return portal+"/"+id;
+    return id;
+  }
+  const navLink=id=>`<a href="#${target(id)}" data-view="${id}" title="${views[id][0]}" aria-label="${views[id][0]}"
       ${section===id?'class="active" aria-current="page"':""}>${navIcon(id)}<span>${views[id][0]}</span>${id==="teams"?teamBadge:""}</a>`;
   const secondary=!["home","requirements","delivery","documents"].includes(section);
   const find=`<button type="button" class="ws-find" data-find aria-label="快速查找" aria-haspopup="dialog" title="快速查找 (Ctrl / ⌘ K)">
@@ -134,7 +142,7 @@ export function workspaceShell(data,views,{page,section,content,project,collapse
           ${project?`<span class="ws-context">${icon("next")}<span>${esc(data.projects[project].name)}</span></span>`:""}
         </div>
         <div class="actions">${page!=="documents"?find:""}
-          ${canEdit() && Object.keys(data.projects).length?`<button type="button" class="btn primary ws-new" data-action="ui:create" data-payload="${esc(JSON.stringify({project}))}">${icon("plus")}新建需求</button>`:""}
+          ${canEdit() && Object.keys(data.projects).length && (page!=="teams"||project)?`<button type="button" class="btn primary ws-new" data-action="ui:create" data-payload="${esc(JSON.stringify({project}))}">${icon("plus")}新建需求</button>`:""}
         </div>
       </header>
       <div class="content">${content}</div>

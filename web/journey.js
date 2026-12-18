@@ -91,6 +91,21 @@ const progress = {
   integrating:"联调中", testing:"测试中", waiting_retry:"等待重试",
 };
 
+// A matching group label alone does not bind a receipt to the current inputs.
+function detachedReceipt(run) {
+  const group=run.commit_group;
+  if(!group)return false;
+  const script=(run.workflow?.development?.integration ?? run.integration)?.sha256;
+  return [run.integration_review,run.integration_validation].some(receipt=>{
+    if(!receipt)return false;
+    const expected=group.commits, actual=receipt.commits;
+    return !script || receipt.script_sha256!==script || receipt.group!==group.id ||
+      !Array.isArray(expected) || !expected.length || !Array.isArray(actual) || actual.length!==expected.length ||
+      expected.some((r,i)=>!r.repo || !r.commit || !r.base ||
+        ["repo","base","commit"].some(k=>r[k]!==actual[i]?.[k]));
+  });
+}
+
 function trackedSteps(selected, steps) {
   const {run,read,history} = selected;
   const path = "#delivery/"+encode(run.key)+"/section/";
@@ -125,6 +140,11 @@ function trackedSteps(selected, steps) {
   if (history) {
     online.status = receipts?.length ? "上线记录" : "历史版本";
     return;
+  }
+  if (detachedReceipt(run) || evidence?.group && evidence.group!==run.commit_group?.id) {
+    test.tone="attention";
+    test.status="回执待核对";
+    return jump("核对回执",receipt);
   }
   if (["failed","reviewed"].includes(run.quality_gate?.status)) {
     test.tone = "attention";
@@ -177,9 +197,9 @@ const icons = {
 const icon = name=>`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
     stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icons[name]}"/></svg>`;
 
-export function renderJourney(data, context, {esc}) {
+export function journeyState(data, context) {
   const selected = selection(data,context);
-  if (!selected) return "";
+  if (!selected) return;
   const {req,rev,run,team,review,history} = selected;
   const draft = rev.status === "draft";
   const scenario = req.sample && rev.number === 2 && context.scenario &&
@@ -199,6 +219,13 @@ export function renderJourney(data, context, {esc}) {
       step("online",req.sample ? "发布演练" : "上线确认","待交付"));
     next = beforeRun(data,context,selected,steps);
   }
+  return {req, rev, steps, next, history, read:selected.read};
+}
+
+export function renderJourney(data, context, {esc}) {
+  const state=journeyState(data,context);
+  if (!state) return "";
+  const {req,rev,steps,next}=state;
   const active = selectedStep(context,steps);
   const button = next && (!next.path || next.path !== context.hash) ?
     `<${next.path ? 'a href="'+esc(next.path)+'"' : 'button type="button" data-journey-go="'+next.control+'"'} class="jr-next">${next.title}${icon("arrow")}</${next.path ? "a" : "button"}>` : "";
@@ -217,7 +244,7 @@ export function bindJourney(root) {
   if (!nav) return;
   // Reuse only links produced by the authorized revision. An unrelated page
   // gets a new shell with ordinary section links, with no retained identifiers.
-  for (const id of ["requirements","teams","delivery"]) {
+  for (const id of ["requirements","delivery"]) {
     const side=root.querySelector('.sidebar a[data-view="'+id+'"]:not(.active)');
     const target=nav.querySelector('a.jr-stage[href^="#'+id+'/"]');
     if(side && target) side.hash=target.hash.split("/section/")[0];

@@ -11,6 +11,70 @@ const symbol = path => `<svg aria-hidden="true" width="17" height="17" viewBox="
 const star = symbol(tabs[1][3]);
 const empty = {favorites:"点击文档旁的星标加入收藏", recent:"打开过的文档会显示在这里", trash:"回收站为空", search:"没有匹配的文档"};
 
+// document_projects grants creation. For a viewer, the team and document
+// projections contain only projects with full repository read access.
+function readableProject(data,id) {
+  if (!id || !Object.hasOwn(data.projects,id)) return false;
+  return data.actor.role==="viewer" ?
+    data.product_teams?.some(t=>t.projects.includes(id)) || data.documents.some(d=>d.project===id)
+    : data.document_projects?.includes(id);
+}
+
+export function projectLibraryRoute(data,hash) {
+  const [page,kind,key,mode,...rest]=hash.split("/");
+  if (page!=="#documents" || kind!=="project") return null;
+  let id;
+  try { id=decodeURIComponent(key || ""); } catch { return {blocked:true}; }
+  const create=mode==="new";
+  if (rest.length || (mode!==undefined && !create) || !readableProject(data,id) ||
+      (create && !data.document_projects?.includes(id))) return {blocked:true};
+  return {id,create};
+}
+
+export function productDocumentLink(data,project,esc) {
+  if (!readableProject(data,project)) return "";
+  const team=data.product_teams?.find(t=>t.projects.includes(project));
+  if (!team) return "";
+  const url="#teams/"+encodeURIComponent(team.id)+"/space/"+encodeURIComponent(project);
+  return `<a class="doc-product-back" href="${esc(url)}" title="返回业务线 · ${esc(team.name)}">
+    ${symbol("M19 12H5m6-6-6 6 6 6")}<span>${esc(team.name)}</span></a>`;
+}
+
+export function projectLibraryPage(data,id,{esc,time}) {
+  if (!readableProject(data,id)) return "";
+  const docs=libraryRows(data.documents,"tree",id);
+  const writable=data.document_projects.includes(id);
+  const links=new Map();
+  for (const l of Object.values(data.document_links || {})) {
+    const req=data.requirements?.[l.requirement];
+    if (req?.project===id && req.revisions.some(r=>r.number===l.number))
+      links.set(l.document+"/"+l.version,l);
+  }
+  const rows=docs.slice(0,12).map(d=>{
+    const link=links.get(d.id+"/"+d.version);
+    return `<li><button type="button" class="dp-open" data-open="${esc(d.id)}">
+        ${symbol("M6 3h8l4 4v14H6z M13 3v5h5 M9 12h6 M9 16h5")}
+        <span><strong>${esc(d.title)}</strong>
+          <small>v${esc(d.version)} · ${esc(d.updated_by)} · ${esc(time(d.updated_at))}</small></span>
+      </button>
+      ${link ? `<a href="#requirements/${esc(encodeURIComponent(link.requirement))}/${esc(link.number)}">${esc(link.requirement)} v${esc(link.number)} ↗</a>` : ""}
+    </li>`;
+  }).join("");
+  return `<div class="docs-project-home">
+    <nav aria-label="文档归属">${productDocumentLink(data,id,esc)}<a href="#documents">全部项目文档 ↗</a></nav>
+    <header><h2>${esc(data.projects[id].name)}</h2>${writable ?
+      '<button type="button" class="btn primary" data-doc="new">＋ 新建文档</button>' : '<small>只读</small>'}</header>
+    ${writable ? `<div class="dp-tools">
+      <button type="button" data-doc="new-requirement">${symbol("M6 3h12v18H6z M9 8h6 M9 12h6 M9 16h3")}需求文档</button>
+      <button type="button" data-doc="new-board">${symbol("M4 4h6v6H4z M14 14h6v6h-6z M10 7h7v7")}画板</button>
+      <button type="button" data-doc="pick-template">${symbol("M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z")}模板</button>
+    </div>` : ""}
+    <div class="dp-heading"><h3>最近更新 <small>${docs.length>12?"12 / ":""}${docs.length}</small></h3>
+      <button type="button" data-doc="project-search">${symbol("M3 5h18v14H3z M9 5v14")}目录与搜索</button></div>
+    ${rows ? `<ul>${rows}</ul>` : `<p>${writable ? "从需求文档或画板开始，保存后在这里继续协作。" : "当前项目还没有可读文档。"}</p>`}
+  </div>`;
+}
+
 export function libraryRows(docs,view,project) {
   const rows = docs.filter(d=>!project || project===d.project);
   if (view==="favorites") return rows.filter(d=>d.favorite);

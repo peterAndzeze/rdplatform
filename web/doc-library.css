@@ -72,3 +72,74 @@
   .library-dialog select { font-size:16px }
   .doc-tree-row :is([data-manage-page],[data-restore-page]) { width:36px; min-height:38px }
 }
+
+/* Project landing and the breadcrumb in the live editor use the same return path. */
+#documents .doc-product-back {
+  display:inline-flex;align-items:center;gap:5px;max-width:100%;min-width:0;min-height:30px;
+  color:var(--blue);font-weight:550;text-decoration:none;
+}
+.doc-product-back svg,.docs-project-home svg {flex:none}
+.doc-product-back span,.docs-project-home .dp-open :is(strong,small) {
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.docs-project-home {
+  margin:auto;max-width:1000px;padding:32px clamp(24px,5vw,76px) 96px;overflow-wrap:anywhere;
+}
+.docs-project-home :is(header,nav,li,.dp-heading,.dp-tools) {
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+}
+.docs-project-home :is(nav,small,a,.dp-heading button) {font-size:13px;color:var(--soft-ink);font-weight:450}
+.docs-project-home a {display:inline-flex;align-items:center;min-height:34px}
+#documents :is(.doc-product-back,.docs-project-home a):hover {color:var(--blue);text-decoration:underline}
+.docs-project-home header {margin:18px 0}
+.docs-project-home h2 {font-size:clamp(23px,2.4vw,32px);letter-spacing:-.02em;line-height:1.4}
+.docs-project-home .dp-tools {justify-content:flex-start;gap:8px}
+.docs-project-home :where(.dp-open,.dp-tools button,.dp-heading button) {
+  border:0;background:none;display:inline-flex;align-items:center;gap:7px;min-height:40px;padding:0;
+}
+.docs-project-home .dp-tools button {
+  background:var(--quiet-bg);color:#344369;font-size:14px;border-radius:9px;padding:8px 16px;
+}
+.docs-project-home .dp-tools button:first-child svg {color:var(--blue)}
+.docs-project-home .dp-tools button:nth-child(2) svg {color:#00856d}
+.docs-project-home .dp-tools button:last-child svg {color:#7551c9}
+.docs-project-home .dp-tools button:hover {background:var(--blue-pale);color:var(--blue)}
+.docs-project-home .dp-heading {margin:32px 0 6px;border-bottom:1px solid var(--doc-line);padding-bottom:9px}
+.docs-project-home h3 {font-size:17px}
+.docs-project-home p {color:var(--muted);font-size:14px;padding:24px 0}
+.docs-project-home ul {list-style:none;margin:0;padding:0}
+.docs-project-home li {padding:3px 0;border-bottom:1px solid #eff1f6;gap:4px 12px}
+.docs-project-home li a {color:var(--blue)}
+.docs-project-home .dp-open {
+  min-width:0;text-align:left;flex:1 1 245px;gap:13px;padding:13px 0;color:var(--ink);
+}
+.docs-project-home .dp-open span {display:grid;gap:4px;min-width:0}
+.docs-project-home .dp-open strong {font-size:15px;font-weight:550}
+.docs-project-home .dp-open svg {width:35px;height:38px;padding:7px;color:var(--blue);background:var(--blue-pale);border-radius:9px}
+.docs-project-home .dp-open:hover,.docs-project-home .dp-heading button:hover {color:var(--blue)}
+@media(max-width:600px) {
+  .docs-project-home {padding:14px 16px 92px}
+  .docs-project-home header {margin:12px 0 18px}
+  .docs-project-home header .btn {padding:8px 10px;min-height:42px}
+  .docs-project-home .dp-heading {margin-top:18px}
+  .docs-project-home .dp-tools {gap:6px}
+  .docs-project-home .dp-tools button {font-size:13px;padding:9px 8px;min-height:42px;gap:4px;flex:auto;justify-content:center}
+  .docs-project-home .dp-open {padding:10px 0;gap:10px}
+  .docs-project-home .dp-open small {font-size:12px}
+  .docs-project-home .dp-open:has(+a) {padding-bottom:0}
+  .docs-project-home li a {margin:0 0 4px 45px}
+}
+
+/* Keep the writing surface clear of the software keyboard. */
+@media(max-width:760px) {
+  .shell:has(#documents) .sidebar .nav {
+    display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;
+  }
+  .shell:has(#documents) .sidebar .nav a[data-view] {display:none}
+  .shell:has(#documents) .sidebar .nav :is(a[data-view=home],a[data-view=documents],a[data-view=requirements],a[data-view=delivery],button.ws-more) {
+    display:flex;align-items:center;justify-content:center;font-size:12px;line-height:18px;padding:0;
+    min-width:0;min-height:40px;margin:0;gap:4px;
+  }
+  .shell:has(#documents) .sidebar .nav .ws-more {background:none;color:var(--muted)}
+  .shell:has(#documents) .sidebar .nav .ws-more svg {width:15px;height:15px}
+}

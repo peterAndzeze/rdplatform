@@ -460,14 +460,15 @@ export async function mountOfflineDocument(app,{mountDocuments,resetDocuments,es
   if (location.hash && !/^#documents(?:\/|$)/.test(location.hash)) return false;
   const route=location.hash;
   const id=routeId(route);
+  const projectDraft=/^#documents\/project\/[^/]+\/new$/.test(route);
   const session=await enqueue(async()=>{
     await init();
     if (!tab || !tab.until || tab.until<=Date.now() || localStorage.getItem(name+"-locked")) return null;
-    const blank=route==="#documents/new" || route==="#documents/board";
+    const blank=route==="#documents/new" || route==="#documents/board" || projectDraft;
     const target=id || (!blank && Object.keys(tab.records).sort((a,b)=>tab.records[b].updated-tab.records[a].updated)[0]);
     const draft=target && await read(target,null,true);
     if (!draft && (id || !Object.keys(tab.projects || {}).length)) return null;
-    if (route && !id && !["#documents","#documents/","#documents/new","#documents/board"].includes(route)) return null;
+    if (route && !id && !blank && route!=="#documents" && route!=="#documents/") return null;
     const documents=Object.entries(tab.records).filter(([key])=>!local(key)).map(([id,item])=>
       ({id,project:item.project,title:item.title,can_edit:true}));
     const projects=Object.fromEntries(Object.entries(tab.projects).map(([id,item])=>[id,{name:item.name}]));
@@ -477,7 +478,7 @@ export async function mountOfflineDocument(app,{mountDocuments,resetDocuments,es
   });
   if (route!==location.hash) return false;
   const offline=session?.draft;
-  if (session && !id && route!=="#documents/board")
+  if (session && !id && !projectDraft && route!=="#documents/board")
     history.replaceState(null,"",offline ? draftRoute(offline.doc.id || offline.doc.local_id) : "#documents/new");
   const events=new AbortController();
   const {signal}=events;

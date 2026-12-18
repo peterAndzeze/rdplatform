@@ -1,5 +1,6 @@
 """One product spans projects. Its team shares versioned work, never implicit grants."""
 
+from collections import Counter
 from copy import deepcopy
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from .domain import PlatformError, activity, entity, now, text
 REGISTER = "register_product"
 LINK = "link_product_project"
 PREVIEW = "preview_team_outputs"
+LIBRARY = "read_product_library"
 SAVE = "save_team_output"
 DRAFT = "draft_team_output"
 ENVIRONMENT_ROLES = team_memory.PROTECTED
@@ -36,15 +38,36 @@ def _full(state, actor, project):
     return access.allowed(state, actor, project, repos=access.project_repositories(state["projects"][project]))
 
 
-def _ready(state, staff, project, role):
+def _employee(state, project, role, *, execute=False):
+    """Use the same employee grants for the workspace and the actual drafting request."""
     repos = access.project_repositories(state["projects"][project])
-    options = {"repos": repos}
-    if role == "业务系统开发":
-        options.update(write_repos=repos)
-    if role == "测试":
-        options.update(environment="test", permission="test")
-    return any(person["role"] == role and access.employee_allowed(state, person, project, **options)
-               for person in staff)
+    try:
+        return access.require_employee_role(
+            state, role, project, repos=repos,
+            write_repos=repos if execute and role == "业务系统开发" else (),
+            environment="test" if role == "测试" else None,
+            permission="test" if execute and role == "测试" else "read")
+    except PlatformError:
+        return None
+
+
+def _project_position(state, actor, project, template, staff):
+    """Report grant readiness only. A version's draft and execution gates are still authoritative."""
+    if template["id"] in ENVIRONMENT_ROLES and not access.allowed(state, actor, project, environment="test"):
+        return dict(employees=[], draft_ready=False, execution_ready=False, blocked="需测试环境读取权限")
+    visible = [p for p in staff if actor.role == "owner" or access.employee_allowed(state, p, project)]
+    for role in template["roles"]:
+        if not _employee(state, project, role):
+            candidates = [p for p in visible if p["role"] == role]
+            reason = f"{role}岗需全仓读取权限" if role != "测试" else "测试岗需全仓和测试环境读取权限"
+            if candidates and not any(p["available"] for p in candidates):
+                reason = f"{role}员工已停用"
+            return dict(employees=visible, draft_ready=False, execution_ready=False, blocked=reason)
+    for role in template["roles"]:
+        if role in {"业务系统开发", "测试"} and not _employee(state, project, role, execute=True):
+            reason = "开发岗需全仓写入权限" if role == "业务系统开发" else "测试岗需测试执行权限"
+            return dict(employees=visible, draft_ready=True, execution_ready=False, blocked=reason)
+    return dict(employees=visible, draft_ready=True, execution_ready=True, blocked="")
 
 
 def _team(state, actor, product):
@@ -54,11 +77,15 @@ def _team(state, actor, product):
         return None
     positions = []
     for template in team_evidence.ROLES:
-        staff = [{"id": access.employee_id(row), "name": row["name"], "role": row["role"]}
-                 for row in state["agents"] if row["role"] in template["roles"] and
-                 (owner or any(access.employee_allowed(state, row, pid) for pid in projects))]
-        ready = [pid for pid in projects if all(_ready(state, staff, pid, role) for role in template["roles"])]
-        positions.append(dict(template, employees=staff, ready=ready))
+        staff = [dict(id=access.employee_id(row), name=row["name"], role=row["role"],
+                      available=bool(row.get("available", True)))
+                 for row in state["agents"] if row["role"] in template["roles"]]
+        assigned = {pid: _project_position(state, actor, pid, template, staff) for pid in projects}
+        if not owner:
+            visible = {p["id"] for row in assigned.values() for p in row["employees"]}
+            staff = [p for p in staff if p["id"] in visible]
+        ready = [pid for pid, row in assigned.items() if row["execution_ready"]]
+        positions.append(dict(template, employees=staff, ready=ready, projects=assigned))
     return {**product, "projects": projects, "positions": positions}
 
 
@@ -77,12 +104,26 @@ def workspace(db, state, actor):
         if team := _team(state, actor, product):
             memory = _library(db, state, actor, team)
             team["reviews"] = memory.reviews
+            counts = Counter(item["project"] for item in memory.items)
+            team["memory_counts"] = {pid: counts[pid] for pid in team["projects"]}
             visible = [r for r in state.get("team_promotions", {}).values()
                        if r["source"] in team["projects"] and r["target"] in team["projects"]]
             team["memory_revision"] = team_memory.digest([[(r["digest"], r["current"]) for r in memory.items],
                                                           [(r["id"], memory.publication_status.get(r["id"])) for r in visible]])
             teams.append(team)
     return {"product_teams": teams, "team_roles": deepcopy(team_evidence.ROLES)}
+
+
+def read_library(db, state, actor, payload):
+    """Read a single authorized project, including only the target projection of a promoted rule."""
+    if payload.keys() != {"product", "project"} or not all(isinstance(v, str) and v for v in payload.values()):
+        raise PlatformError("请指定业务线产品和项目", 400)
+    pid = payload["project"]
+    product = state.get("product_teams", {}).get(payload["product"])
+    if not product or pid not in product["projects"] or not _full(state, actor, pid):
+        raise PlatformError("产品或项目不存在，或超出当前授权范围", 404)
+    memory = _library(db, state, actor, {"id": product["id"], "projects": [pid]})
+    return dict(product=product["id"], project=pid, items=[item for item in memory.items if item["project"] == pid])
 
 
 def _register(state, actor, name, purpose, projects):
@@ -162,13 +203,10 @@ def _context(state, actor, payload):
 
 
 def _drafters(state, project, template):
-    repos = access.project_repositories(state["projects"][project])
     assigned = []
     for role in template["roles"]:
-        try:
-            person = access.require_employee_role(state, role, project, repos=repos,
-                                                   environment="test" if role == "测试" else None)
-        except PlatformError:
+        person = _employee(state, project, role)
+        if not person:
             return []
         assigned.append([person["id"], access.grant_generation(state, project, "employee", person["id"])])
     return assigned

@@ -96,18 +96,9 @@ export function teamPage(data,ctx,ui) {
     <div class="tm-welcome"><h2>${isOwner()?"从第一条业务线开始":"暂无可见的业务线产品"}</h2>
     <p>${isOwner()?"登记产品后，自动建立下方四个岗位与标准模板。项目和仓库可稍后关联，执行权限另行配置。":"请联系空间管理员核对项目授权。"}</p></div>
     ${positions({roles:data.team_roles},esc)}</div>`;
-  const add=`${btn("关联已有项目","ui:team_link",{product:team.id},"small",isOwner() && !!availableProjects(data).length)}
-    ${btn("从模板创建","ui:project",{product:team.id,mode:"new"},"small",isOwner())}
-    ${btn("接入已有业务","ui:project",{product:team.id,mode:"existing"},"small",isOwner())}`;
-  const selector=`<label class="tm-select">业务线产品<select id="team-product">
-    ${teamSelect(data.product_teams,team.id,esc)}</select></label>`;
-  return `<div class="tm">
-    ${heading("产品团队","四岗按标准模板共享版本化交付物。执行权限按项目单独授予。",selector+register)}
-    <section class="tm-profile">
-      <div class="tm-intro"><div><h2>${esc(team.name)}</h2><span>负责人 · ${esc(team.owner?.name || "暂未指定")}</span></div>
-        <p>${esc(team.purpose || "随项目登记的产品团队")}</p></div>
-      <div class="actions">${add}</div>
-    </section>
+  // Team setup is available in the product overview. Keep role work focused on one revision.
+  return `<div class="tm ps-outputs">
+    ${heading("岗位产出",team.name+" · "+(project?.name||""),link("产品工作空间",teamRoute(team.id,"space",project?.id)))}
     ${req?`<div class="tm-filter">
       <label>需求<select id="team-requirement">${requirements.map(r=>option(r.id,`${data.projects[r.project].name} · ${r.title}（${r.id}）`,req.id,esc)).join("")}</select></label>
       <label>版本<select id="team-version">${req.revisions.map(row=>option(row.number,`v${row.number} · ${row.status==="confirmed"?"已确认":"草稿"}`,v.number,esc)).join("")}</select></label>
@@ -158,11 +149,12 @@ function inputs(view,{role,roles},stage,ui) {
 function positionSummary(ctx,{esc,btn,isOwner}) {
   const {role,team,project}=ctx;
   const position=team.positions.find(r=>r.id===role.id);
-  const ready=position?.ready.includes(project.id);
-  const employees=position?.employees.map(e=>e.name).join("、");
+  const roster=position?.projects?.[project.id];
+  const ready=roster?.execution_ready ?? position?.ready.includes(project.id);
+  const employees=(roster?.employees ?? position?.employees ?? []).map(e=>e.name).join("、");
   return `<section><h3>${esc(role.name)} · ${esc(project.name)}</h3><p>${esc(role.duty)}</p>
     <p class="tm-owner">AI 员工 · ${esc(employees || role.roles.join("、"))}</p>
-    <p class="micro">${ready?"本项目执行授权已就绪":"执行授权待核对"}</p>
+    <p class="micro">${ready?"本项目执行授权已就绪":esc(roster?.blocked || "执行授权待核对")}</p>
     ${btn("核对岗位授权","ui:manage_project_access",{project:project.id},"small subtle",isOwner())}</section>`;
 }
 

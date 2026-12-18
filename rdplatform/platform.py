@@ -31,7 +31,8 @@ from .tracked import RepoBinding, TrackedDelivery, configured_integrations, defa
 
 
 EDITOR = {
-    *rule_code.ACTIONS, product_teams.PREVIEW, product_teams.SAVE, product_teams.DRAFT, team_rules.RESOLVE, team_rules.PROPOSE,
+    *rule_code.ACTIONS, product_teams.PREVIEW, product_teams.LIBRARY, product_teams.SAVE, product_teams.DRAFT,
+    team_rules.RESOLVE, team_rules.PROPOSE,
     manual_completion.COMPLETE,
     alert_delivery.ACK,
     service_catalog.PREVIEW, service_map.PREVIEW, *cross_retest.ACTIONS,
@@ -534,10 +535,12 @@ class Platform:
         if action == product_teams.DRAFT:
             from . import team_drafting
             return team_drafting.generate(self, actor, payload)
-        if action == product_teams.PREVIEW:
+        if action in {product_teams.PREVIEW, product_teams.LIBRARY}:
             with self.store.transaction(write=False) as db:
                 actor = maintenance.refresh_actor(db, actor)
                 state = self.store.load(db, actor.workspace) or seed(actor.workspace)
+                if action == product_teams.LIBRARY:
+                    return product_teams.read_library(db, state, actor, payload)
                 return product_teams.preview(db, state, actor, payload)
         if action == service_map.PREVIEW:
             with self.store.transaction(write=False) as db:

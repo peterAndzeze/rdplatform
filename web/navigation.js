@@ -1,4 +1,6 @@
 const symbols = {
+  code: "m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16",
+  test: "M12 3 4 6v6c0 4 4 8 8 9 4-1 8-5 8-9V6zM8 12l3 3 5-6",
   home: "M3 3h7v9H3zM14 3h7v5h-7zM3 16h7v5H3zM14 12h7v9h-7z",
   documents: "M5 3h14v18H5zM9 8h6M9 12h6M9 16h4",
   teams: "M12 4h7v5h-7zM3 15h7v5H3zM14 15h7v5h-7zM15.5 9v3h-9v3m9-3h2v3",
