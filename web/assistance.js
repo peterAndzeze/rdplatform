@@ -76,11 +76,19 @@ function evidence(item,esc){
   return `<div class="ask-basis">${quote}${rows?`<ul>${rows}</ul>`:""}</div>`;
 }
 
+const citesReply=item=>item.status==="resolved" && Array.isArray(item.evidence) &&
+  item.evidence.some(ref=>ref?.kind==="memory");
+function expirationNotice(item){
+  const n=item.expired_count;
+  return Number.isSafeInteger(n) && n>0?`<span class="ask-excluded">已排除 ${n} 条过期答复</span>`:"";
+}
+
 function finding(item,esc,key,route,archive){
   const resolved=item.status==="resolved";
   return `<details class="ask-finding" data-finding="${item.status}" data-release-evidence="${esc(key)}">
     <summary><span class="ask-caption"><b>${findings[item.status]}</b>${esc(item.criterion)} · ${esc(item.topic)}
-      ${!resolved?`<span>${pauseTitle(route??item)}</span>`:""}</span>
+      ${!resolved?`<span>${pauseTitle(route??item)}</span>`:citesReply(item)?`<span class="ask-cited">引用历史答复</span>`:""}</span>
+      ${expirationNotice(item)}
       ${!resolved && item.question?`<strong>${esc(item.question)}</strong>`:""}
       ${!archive && item.reason?`<span class="ask-why">${esc(item.reason)}</span>`:""}
     </summary>
@@ -95,12 +103,15 @@ export function discoveryPanel(plan,esc,archive=false){
   const resolved=rows.filter(r=>r.status==="resolved");
   const body=[...pending,...resolved].map((item,i)=>finding(item,esc,
     `scan-${plan.requirement}-${plan.version}-${i}`,plan.clarifications?.find(r=>inferred(r,item)),archive)).join("");
-  const counts=[pending.length && `${pending.length} 项求助`,resolved.length && `${resolved.length} 项已明确`]
+  const reused=resolved.filter(citesReply).length;
+  const counts=[pending.length && `${pending.length} 项求助`,
+    resolved.length && `${resolved.length} 项已明确${reused?`（${reused} 项引用答复）`:""}`]
     .filter(Boolean).join(" · ");
   if(archive)return `<details class="ask-discovery ask-archive" data-release-evidence="scan-${esc(plan.requirement)}-${esc(plan.version)}">
     <summary>复核时的歧义检查 · ${counts}</summary>${body}</details>`;
   const delivery=pending.length?"批准后，员工会在对应步骤求助。":"已有依据的条目不发起求助。";
-  const help=plan.status==="pending" ? `<p>${delivery}${plan.can_review?"若判断有误，请填写原因并退回。":""}</p>`:"";
+  const scope=reused?"请核对引用答复的场景和有效期。":"";
+  const help=plan.status==="pending" ? `<p>${scope}${delivery}${plan.can_review?"若判断有误，请填写原因并退回。":""}</p>`:"";
   return `<aside class="ask-discovery"><div class="ask-strip"><strong>本机 Qwen · 歧义检查</strong><span>${counts}</span></div>${body}${help}</aside>`;
 }
 
@@ -121,14 +132,30 @@ function explanation(row,esc){
   if(!known(item))return "";
   return `<div class="ask-reason" data-finding="${item.status}">
     <span class="ask-caption"><b>${item.status==="conflict"?"依据冲突":"主动识别"}</b>${esc(item.topic)}</span>
-    ${item.reason?`<p>${esc(item.reason)}</p>`:""}
+    ${expirationNotice(item)}${item.reason?`<p>${esc(item.reason)}</p>`:""}
     <details data-release-evidence="basis-${esc(row.id)}"><summary>查看原文与依据</summary>${evidence(item,esc)}</details>
   </div>`;
 }
 
-function memoryNote(row){
+// Counts are checkpoint/repair receipts, never inferred from clicks, drafts or case failures.
+export function learningMetrics(run){
+  if(!run || run.status==="scope_limited")return "";
+  const {answers,revisions,repairs,reused}=run.learning??{};
+  if(![answers,revisions,repairs,reused].every(n=>Number.isSafeInteger(n) && n>=0) || revisions>answers)return "";
+  return `<div class="ask-metrics" role="group" aria-label="本次交付统计">
+    <b>本次交付</b><span>复用 ${reused} 项</span>
+    <span>答复 ${answers} 次${revisions?`（含要求修订 ${revisions} 次）`:""}</span><span title="只统计已有新提交组的返工">代码返工 ${repairs} 轮</span></div>`;
+}
+
+function memoryNote(row,esc){
   if(row.decision!=="confirm")return "";
-  if(row.memory==="recorded")return `<small class="ask-saved">已记录到项目记忆 · 后续引用仍需核对依据并复核</small>`;
+  if(row.memory==="recorded"){
+    const scope=row.share_decision===true?"本项目同场景":"本项目同名需求、同验收条款";
+    const end=row.valid_until?` · 有效至 ${esc(row.valid_until)}（北京时间，含当日）`:"";
+    return `<small class="ask-saved">已记录 · 范围为${scope}${end}。引用前仍需核对权限与依据。</small>`;
+  }
+  if(row.memory==="expired")return `<small class="ask-private">答复已过期${row.valid_until?`（${esc(row.valid_until)}）`:""}，后续需求不再引用</small>`;
+  if(row.memory==="review")return `<small class="ask-private">适用依据仍需核对，未纳入项目记忆</small>`;
   if(row.memory==="private")return `<small class="ask-private">包含敏感信息，未共享到项目记忆</small>`;
   return "";
 }
@@ -154,7 +181,7 @@ function answerRecord(row,ui){
   const title=row.decision==="confirm"?"确认已有规则":"要求修订";
   return `<div class="ask-record">
     <div class="ask-line"><b>${esc(who(row.answered_by)||"负责人")} · ${title}</b>${stamp(row.answered_at,ui)}</div>
-    <p>${esc(row.answer)}</p>${memoryNote(row)}${row.resumed_at?`<small>续跑时间　${stamp(row.resumed_at,ui)}</small>`:""}</div>`;
+    <p>${esc(row.answer)}</p>${memoryNote(row,esc)}${row.resumed_at?`<small>续跑时间　${stamp(row.resumed_at,ui)}</small>`:""}</div>`;
 }
 const context=(item,esc)=>`<h3>${esc(item.question)}</h3>
   <p class="ask-rule"><b>${esc(item.criterion)} · 已审规则</b><span>${esc(item.rule)}</span></p>${explanation(item,esc)}`;
@@ -181,7 +208,7 @@ export function assistanceCard(run,ui){
     ${context(item,esc)}
     ${progressAtPause(item,esc)}
     ${item.group?`<small class="ask-origin">${esc(item.role||"测试")}检查点 · ${item.round?`第 ${esc(item.round)} 轮 · `:""}提交组 <code title="${esc(item.group)}">${esc(item.group.slice(0,14))}</code></small>`:""}
-    ${answerRecord(item,ui)}
+    ${answerRecord(item,ui)}${learningMetrics(run)}
     <footer><p>${esc(item.reason||detail[status])}${status==="waiting" && !controls?" 当前仅可查看。":""}</p>${controls}</footer>
     ${history.length?`<details data-release-evidence="ask-${esc(run.key)}"><summary>此前的求助与答复 · ${history.length} 项</summary>
       <ol class="ask-history">${history.map(row=>`<li><b>${pauseTitle(row)} · ${esc(row.criterion)}</b>
@@ -189,15 +216,43 @@ export function assistanceCard(run,ui){
   </section>`;
 }
 
+// Same inclusive civil day as the server, including browsers in a different time zone.
+const chinaDay=()=>new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+function validDay(day){
+  if(typeof day!=="string" || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day<chinaDay())return false;
+  const time=Date.parse(day);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0,10)===day;
+}
+
+const answerHints={
+  shipping:"写明配送方式和门槛，如「普通快递实付满 N 元包邮」。",
+  overtime:"写明日期类型和时限，如「工作日加班结束后 N 小时内申报」。",
+  support:"写明对象、起算点与时限，如「普通工单在进入队列后 N 分钟内首次响应」。"
+};
+
+function shareControls(){
+  return `<div class="ask-sharing" hidden>
+    <label><input type="checkbox" name="share_decision" disabled>
+      <span>允许本项目同场景的其他需求引用
+        <small>默认仅限同名需求和同一条款，引用仍需复核。</small></span></label>
+    <label hidden><span>有效至 <small>选填 · 北京时间，含当日</small></span>
+      <input type="date" name="valid_until" disabled min="${chinaDay()}" max="9999-12-31"></label>
+  </div>`;
+}
 export function replyDialog(run,ui){
   if(!canAnswer(run,ui))return "";
   const {esc}=ui;
+  const topic=run.assistance.discovery?.key;
+  const conflict=run.assistance.discovery?.status==="conflict";
+  const hint=(run.assistance.can_share===true || conflict) && Object.hasOwn(answerHints,topic)?answerHints[topic]:"";
+  const warning=hint?"依据冲突时，请优先修订需求。仅可确认本版原文中已明确的数值，不能沿用冲突的旧答复。":
+    "请核实冲突依据。只有已审规则确实适用时才能续跑，否则请选择修订。";
   return `<form class="ask-form" data-form="assistance" data-run="${esc(run.key)}">
     <header><div><h2 id="dialog-title">答复数字员工</h2><small>${esc(run.requirement)} · v${esc(run.version)} · ${pauseTitle(run.assistance)}</small></div>
       <button type="button" class="btn light" data-ask-close>取消</button></header>
     <div class="ask-scroll">${context(run.assistance,esc)}
       ${progressAtPause(run.assistance,esc)}
-      ${run.assistance.discovery?.status==="conflict"?`<p class="ask-conflict">请核实冲突依据。只有已审规则确实适用时才能续跑，否则请选择修订。</p>`:""}
+      ${conflict?`<p class="ask-conflict">${warning}</p>`:""}
       <fieldset><legend>处理方式</legend>
         <label><input type="radio" name="decision" value="confirm" required>
           <span><b>按已审规则续跑</b><small>${run.assistance.timing==="during"?"重新核对权限与回执，只继续未执行的用例。":"保留原任务和已完成步骤，重新校验权限后继续。"}</small></span></label>
@@ -205,7 +260,9 @@ export function replyDialog(run,ui){
           <span><b>要求修订需求</b><small>停止本轮，另建需求版本并重新复核。</small></span></label>
       </fieldset>
       <label class="ask-note">答复依据或修订说明
+        ${hint?`<small>${hint}</small>`:""}
         <textarea name="answer" required maxlength="500" rows="3" placeholder="请写清适用条件和判断依据。需要改动规则时，请说明修订范围。"></textarea></label>
+      ${run.assistance.can_share===true?shareControls():""}
       <p class="ask-hint">答复不改变已审规则、执行权限或上线状态。</p>
     </div>
     <footer><p role="alert" hidden></p><button type="submit" class="btn primary">提交答复</button></footer>
@@ -216,13 +273,19 @@ export function replyDialog(run,ui){
 export function replyBuilder(run){
   const key=run.key,assistance=run.assistance.id;
   let prior;
-  return (decision,value)=>{
+  return (decision,value,share=false,until="")=>{
     if(!["confirm","revise"].includes(decision))throw new Error("请选择处理方式。");
     const answer=value.trim();
     if(!answer || answer.length>500)throw new Error("请填写 1 至 500 字答复。");
-    if(!prior || prior.decision!==decision || prior.answer!==answer){
+    if(typeof share!=="boolean" || (share && (decision!=="confirm" || run.assistance.can_share!==true)) ||
+        (!share && until!==""))throw new Error("请重新核对答复的复用范围。");
+    if(until!=="" && !validDay(until))throw new Error("请选择今天或更晚的日期，以北京时间为准。");
+    if(!prior || prior.decision!==decision || prior.answer!==answer ||
+        !!prior.share_decision!==share || (prior.valid_until??"")!==until){
       const message=Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,"0")).join("");
       prior={run:key,assistance,message,decision,answer};
+      if(share)prior.share_decision=true;
+      if(until)prior.valid_until=until;
     }
     return {...prior};
   };
@@ -244,13 +307,22 @@ export function openAnswer(panel,run,ui,onSubmit){
   form.querySelector("[data-ask-close]").onclick=()=>{
     if(panel.dispatchEvent(new Event("cancel",{cancelable:true})))panel.close();
   };
-  form.oninput=()=>{alert.hidden=true};
+  const {decision,answer,share_decision:share,valid_until:until}=form.elements;
+  form.oninput=event=>{
+    alert.hidden=true;
+    if(!share)return;
+    share.closest(".ask-sharing").hidden=share.disabled=decision.value!=="confirm";
+    if(share.disabled)share.checked=false;
+    until.closest("label").hidden=until.disabled=!share.checked;
+    if(until.disabled)until.value="";
+    else if(event.target===share)share.closest(".ask-sharing").scrollIntoView({block:"nearest"});
+  };
   form.onsubmit=async event=>{
     event.preventDefault();
     event.stopPropagation();
     if(form.inert)return;
     try{
-      const values=build(form.elements.decision.value,form.elements.answer.value);
+      const values=build(decision.value,answer.value,share?.checked,until?.value);
       alert.hidden=true;
       form.inert=true;
       await onSubmit(values);

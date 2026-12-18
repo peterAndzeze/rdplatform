@@ -5,7 +5,7 @@ import re
 from contextlib import nullcontext
 from copy import copy, deepcopy
 
-from . import (business_repair, development, field_examples, java_sandbox, model_handoff_context,
+from . import (acceptance_examples, business_repair, development, field_examples, java_sandbox, model_handoff_context,
                model_transport, quality_scan, record_fields, repair_skills, spring_cases, spring_sandbox,
                spring_service, transaction_cases)
 from .development import Development
@@ -223,6 +223,8 @@ class ManagedDevelopment(Development):
             if self._business_repair.get("suite") == transaction_cases.PROFILE:
                 return transaction_cases.propose(model, requirement, files, original, authorize,
                                                  failure=self._business_repair)
+            if decisions := getattr(self, "_verified_decisions", None):
+                requirement = dict(requirement, verified_decisions=decisions)
             if result := business_repair.propose(model, requirement, files, original, authorize,
                                                  failure=self._business_repair):
                 return result
@@ -267,11 +269,12 @@ class ManagedDevelopment(Development):
         transaction = _transaction_plan(snapshot)
         if transaction:
             _require_java_scope(transaction, snapshot["development"])
-        if fixes or business:
+        decisions = snapshot.get("verified_decisions", [])
+        if fixes or business or decisions:
             model = self.models.get(snapshot["development"]["model"]["id"])
             if not is_local(model) or model.get("id") != QWEN_ID or model.get("runtime") != "managed-qwen":
                 raise PlatformError("规则修复仅允许使用受管本机 Qwen", 403)
-        if scoped is self and (transaction or business or targets or fixes or snapshot.get("requirement", {}).get("quality_gate_feedback")):
+        if scoped is self and (decisions or transaction or business or targets or fixes or snapshot.get("requirement", {}).get("quality_gate_feedback")):
             scoped = copy(self)
         if scoped is not self:
             if transaction and transaction["profile"] == spring_cases.PROFILE:
@@ -280,6 +283,7 @@ class ManagedDevelopment(Development):
                                            for t in tasks}
                 if spring_service.trust_digest(scoped._spring_versions) != transaction["service_pins_sha256"]:
                     raise PlatformError("Spring 服务登记已变化，需重新复核。", 409)
+            scoped._verified_decisions = decisions
             scoped._business_repair = snapshot["repair"]["failure"] if business else None
             scoped._record_targets = None if business else targets
             skill = (snapshot.get("repair") or {}).get("skill", {})
@@ -290,6 +294,18 @@ class ManagedDevelopment(Development):
             proposal = scoped.propose
 
             def propose(model, requirement, base, files, **options):
+                if (decisions and not snapshot.get("repair") and not snapshot.get("precheck_feedback")
+                        and not fixes and not requirement.get("quality_gate_feedback")
+                        and proposal in (development.propose, model_handoff_context.propose)
+                        and set(files) == {"service.py"}):
+                    plan = snapshot["business_policy"]["plan"]
+                    if (plan.get("profile") == acceptance_examples.PROFILE
+                            and any(c["repo"] == requirement.get("repository") for c in plan["cases"])):
+                        generated = business_repair.initial(model, requirement, files["service.py"], plan,
+                                                            decisions, candidate_write)
+                        if generated:
+                            return generated
+                        options["authorize"] = candidate_write
                 if transaction and not snapshot.get("repair"):
                     repo = requirement["repository"]
                     cases = [c for c in transaction["cases"] if c["repo"] == repo]

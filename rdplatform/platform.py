@@ -369,6 +369,9 @@ class Platform:
             if run.get("workflow"):
                 if pending := assistance.view(db, state, stored, actor):
                     run["assistance"] = pending
+                if (access.allowed(state, actor, project, repos=access.repositories(stored), environment="test")
+                        and (learning := assistance_memory.metrics(state, stored))):
+                    run["learning"] = learning
                 visible_workflows.append(stored)
                 run["workflow"] = workflow.public(run["workflow"])
             if run.get("kind") == "tracked" and access.allowed(state, actor, project, environment="test"):

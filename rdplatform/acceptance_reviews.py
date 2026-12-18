@@ -195,7 +195,8 @@ def view(state, actor, req, rev, *, db=None):
                                          or (expired_basis and row.get("status") == "pending" and _intact(state, req, rev, row))),
                 can_review=mutable and actor.role == "owner" and status == "pending",
                 required=_required(rev, row, criteria, error), reason=reason, model=models.QWEN_ID,
-                discovery=deepcopy(row.get("scan", {}).get("items", [])) if status != "blocked" else [],
+                discovery=assistance_memory.discovery(db, state, actor, req, rev, row.get("scan", {}))
+                if status != "blocked" else [],
                 clarifications=deepcopy(row.get("clarifications", [])) if status != "blocked" else [],
                 cases=deepcopy(row.get("cases", [])) if status != "blocked" else [], usage=row.get("usage", {}),
                 **{k: row.get(k, "") for k in ("token", "note", "reviewer", "reviewed_at", "generated_at")})
@@ -259,7 +260,8 @@ def generate(platform, actor, payload):
             context = ambiguity_context.collect(platform, db, state, user, req, rev, repos)
             context.extend(ambiguity.checked_times(rev["source"], link))
             context.extend(assistance_memory.citations(db, state, user, req, rev))
-            scan = dict(scope=ambiguity_context.scope(state, req, rev), context=context)
+            scan = dict(scope=ambiguity_context.scope(state, req, rev), context=context,
+                        decision_target=[req["id"], rev["number"]])
         attempt = dict(status="generating", scope=_scope(state, req, rev), job=uuid4().hex,
                        until=time()+300, generator=user.identity)
         if prior.get("decision") == "reject":
@@ -307,7 +309,7 @@ def generate(platform, actor, payload):
                 candidate.update(clarifications=questions, matching_usage=matching_usage)
             activity(state, "业务验收用例待复核", f"v{rev['number']} · {len(cases)} 项", req["id"], actor=user)
             _save(platform, db, state, req, rev, candidate)
-            return view(state, user, req, rev)
+            return view(state, user, req, rev, db=db)
     except Exception as error:
         with platform.store.transaction() as db:
             state = platform.store.load(db, actor.workspace)
@@ -352,4 +354,4 @@ def review(platform, actor, payload):
         label = "已复核业务验收用例" if decision == "approve" else "业务验收用例已退回"
         activity(state, label, f"v{rev['number']} · {len(cases)} 项", req["id"], actor=user)
         _save(platform, db, state, req, rev, reviewed)
-        return view(state, user, req, rev)
+        return view(state, user, req, rev, db=db)

@@ -129,12 +129,16 @@ async function captureOrderBoard(page) {
   assert.equal(commented.comments[0].block_id,initial.block_ids[at]);
   await dc(B,"close").click();
   phase="异块并发合并";
+  // Deliberately create two edits from v1 before publishing v2 and v3 in order.
+  // doc-stream-browser exercises default-on automatic saves and reconnects.
+  for (const page of [A,B]) {
+    const auto=page.locator(".dc-auto");
+    assert.equal(await auto.isChecked(),true);
+    await auto.uncheck();
+  }
   const lines=source.split("\n");
   if(withDiagram) {
     assert.ok(commented.comments[0].quote.includes(withOrderBoard?"n16 → n18（等于或晚于）":"n5 → n7（否）"));
-    // This test publishes the board and text in one deliberate revision.
-    // A default-on shared board would otherwise publish before the text edit.
-    await A.locator(".dc-auto").uncheck();
     await A.locator("[data-diagram]").click();
     assert.equal(await A.locator(".draw-dialog").evaluate(el=>el.liveEnabled()),false);
     await A.locator(".draw-dialog [data-node="+expiredNode+"]").click();
@@ -169,6 +173,7 @@ async function captureOrderBoard(page) {
   assert.equal(new Set(updated.history.map(v=>v.updated_by)).size,2);
   proof.writers=2;proof.version=updated.version;
   await version(A,3);
+  for (const page of [A,B]) await page.locator(".dc-auto").check();
   await doc(A,"comments").click();
   await dc(A,"reply").click();
   await A.locator(".dc-compose").fill("按首次受理时间判断。过期只关闭绑定，AC-03 单独验收。");

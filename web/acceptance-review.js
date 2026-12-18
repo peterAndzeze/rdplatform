@@ -15,10 +15,10 @@ const tips={
   qa:"复核输入类型、预期结果和条件边界。"
 };
 const discoveryTips={
-  intake:"展开条目对照原文，检查遗漏或重复的提问。",
-  product:"核对历史决策的适用范围，确认提问岗位和时点。",
-  engineering:"核对仓库和代码行，确认实现是否符合业务规则。",
-  qa:"按歧义涉及的条件逐项对照测试边界。"
+  intake:"对照原文和已有答复，检查漏问或重复提问。",
+  product:"核对决策适用范围和有效期，确认冲突项交给谁处理。",
+  engineering:"对照已确认的规则核查实现，重点检查冲突处。",
+  qa:"核对复用决策的边界值和例外条件，检查用例覆盖。"
 };
 const json=v=>JSON.stringify(v);
 const txTips={

@@ -3,13 +3,14 @@ from hashlib import sha256
 import json
 import re
 
-from . import acceptance_examples, assistance_cases, models, model_transport, rule_semantics, team_evidence
+from . import acceptance_examples, assistance_cases, decision_rules, models, model_transport, rule_semantics, team_evidence
 from .domain import PlatformError
 
 
 # These are the dimensions supported by the team's rule and implementation checker.
 # A model can also identify a gap outside that vocabulary. It cannot invent a rule.
 TOPICS = {
+    **decision_rules.TOPICS,
     "refund": ("退款时限", r"退款|退费|退回款项", "本次退款适用的时限和计时单位是什么？"),
     "stock": ("库存释放数量", r"库存|退库|回补", "部分取消按本次取消数量还是整单数量释放库存？"),
     "coupon": ("返券资格时点", r"券|代金凭证", "取消时券有效，补发时已过期，返券资格以哪个时点为准？"),
@@ -21,6 +22,10 @@ _CLOCK = re.compile(r"(?:取消(?:申请|确认|成功)?|确认取消|补发|重
 _POSITIVE = re.compile(r"(?:按(?:照)?|以|依据|取|看|采用|使用|为)([^，。！？；,;]{1,14})")
 _UNSAFE = re.compile(r"不再|不能|不可|不得|不按|不以|不应|并非|不适用|仅供|曾经|已废|待定|假设|例如|示例|拟按|可能|或|还是|是否|未按|未以|尚未|假如|历史版本|取消使用|已取消|废弃|[?？]"
                      r"|暂按|暂定|拟定|待确认|待核|待定|尚待|可能|条件另|预计|(?:至|到|[-~～])\s*\d")
+# Expiry of a coupon is a business condition. Expiry of a rule removes its authority.
+# Dates embedded in free text lack a trusted validity field; require review.
+_RETIRED = re.compile(r"(?:规则|依据|知识|政策|规定|决策|口径|约定)(?:已|现已|已经)?(?:过期|失效|废止|停用|作废|撤销)"
+                      r"|(?:适用期|有效期|生效期|适用期限|有效期限)(?:为|自|至|截至|到|[:：])\s*[0-9]{4}")
 _STALE = "歧义研判与当前需求、代码或知识依据不匹配，请重新核对。"
 _INVALID = "本机 Qwen 未完整返回歧义来源，请重新核对。"
 
@@ -77,7 +82,8 @@ def needed(source, link=None):
         rows.pop(row["covered"],None)
     text = "\n".join(rows.values())
     return bool(text and (crosses_expiry(text) or _REFERENCE.search(text) or _OPEN.search(text)
-                          or rule_semantics.issues(text) or any(values(k,text) for k in TOPICS)))
+                          or rule_semantics.issues(text) or any(values(k,text) for k in TOPICS)
+                          or any(decision_rules.anchor(k, r) for k in decision_rules.TOPICS for r in rows.values())))
 
 
 def _time(token):
@@ -90,6 +96,9 @@ def _time(token):
 
 def values(topic, text):
     """Only explicit assertions (not examples, negatives, facts or bare amounts) decide policy."""
+    if topic in decision_rules.TOPICS:
+        value = decision_rules.value(topic, text)
+        return {value} if value else set()
     found = set()
     for clause in rule_semantics.clauses(text):
         if clause.policy == topic and clause.value and not clause.issue and not any(_UNSAFE.search(t) for t in clause.evidence):
@@ -126,22 +135,34 @@ def _code_value(key, text):
     return values(key, text)
 
 
-def _evidence(key, sources):
-    rules, implementation, evidence = set(), set(), []
+def _evidence(key, sources, scene):
+    rules, implementation, evidence, unclear = set(), set(), [], []
     for row in sources:
         if row["kind"] == "memory" and row.get("topic",key) != key:
             continue
         code = row["kind"] == "code"
-        readings = _code_value(key, row["text"]) if code else values(key, row["text"])
+        if key in decision_rules.TOPICS:
+            if not scene or row.get("scene", scene) != scene:
+                continue
+            if decision_rules.scope(key, row["text"]) != scene:
+                if row["kind"] == "document" and decision_rules.mentions_boundary(key, row["text"], scene):
+                    unclear.append(row)
+                continue
+            value = decision_rules.value(key, row["text"], criterion=row["kind"] == "document")
+            readings = {value} if value else set()
+        else:
+            readings = _code_value(key, row["text"]) if code else values(key, row["text"])
         if readings:
             (implementation if code else rules).update(readings)
             evidence.append(row)
-    return rules, implementation, evidence
+    return rules, implementation, evidence, unclear
 
 
 def _anchors(rows, criteria):
     text = "\n".join(rows.values())
     for key, (_, subject, _) in TOPICS.items():
+        if key in decision_rules.TOPICS:
+            continue
         hits = [n for n, raw in rows.items() if re.search(subject, raw)]
         if not hits:
             continue
@@ -159,9 +180,12 @@ def _anchors(rows, criteria):
 
 def _item(key, line, criterion, rows, sources):
     topic, _, question = TOPICS[key]
-    rules, code, evidence = _evidence(key, sources)
+    rules, code, evidence, unclear = _evidence(key, sources, decision_rules.scope(key, rows[line]))
     role, status = "产品", "ask"
-    if len(rules) > 1:
+    if rules and unclear:
+        status, reason = "conflict", "原文另有未能核实的适用边界，请确认后再复用。"
+        evidence.extend(unclear)
+    elif len(rules) > 1:
         status, reason = "conflict", "有效规则出现不同口径，请核实适用范围。"
     elif rules and code and code != rules:
         role, status, reason = "研发", "conflict", "代码实现与业务依据不一致，请核实后按已审规则处理。"
@@ -178,13 +202,13 @@ def _item(key, line, criterion, rows, sources):
 
 
 def _same_question(key, question):
-    dimension = {"coupon":r"时点|补发|过期|有效|失效|何时|资格|重发|时刻",
+    dimension = {**decision_rules.DIMENSIONS, "coupon":r"时点|补发|过期|有效|失效|何时|资格|重发|时刻",
                  "stock":r"数量|件数|整单|几件|多少",
                  "refund":r"多久|几个小时|几天|时限|期限|多长|何时"}
     return bool(re.search(TOPICS[key][1], question) and re.search(dimension[key], question))
 
 
-def _infer(source, context, mapping, explicit):
+def _infer(source, context, mapping, explicit, *, typed=True):
     rows = _rows(source)
     criteria = {r["id"]: r for r in acceptance_examples.criteria(source)}
     if set(mapping) != {f"L{n}" for n in rows} or not all(
@@ -192,6 +216,14 @@ def _infer(source, context, mapping, explicit):
         raise ValueError
     sources = _sources(rows, context)
     findings, covered = [], set()
+    if typed:
+        for key, line, candidates in decision_rules.anchors(rows, criteria, mapping):
+            covered.update(candidates)
+            ac = mapping[f"L{line}"]
+            if ac not in candidates:
+                ac = candidates[0]
+            if not any(q["criterion"] in candidates and _same_question(key, q["question"]) for q in explicit):
+                findings.append(_item(key, line, ac, rows, sources))
     for key, line, candidates in _anchors(rows, criteria):
         selected = mapping[f"L{line}"]
         if len(candidates) > 1 and selected not in candidates:
@@ -232,7 +264,8 @@ def _infer(source, context, mapping, explicit):
 
 def validate(source, scan, explicit):
     try:
-        result = _infer(source, scan["context"], scan["mapping"], explicit)
+        # A previously approved scan keeps the exact vocabulary used for its review.
+        result = _infer(source, scan["context"], scan["mapping"], explicit, typed=scan.get("typed") == 1)
         if digest(result) != digest({key:scan[key] for key in result}):
             raise ValueError
         return result["questions"]
@@ -246,7 +279,8 @@ def generate(model, source, authorize, context, explicit):
         raise PlatformError("歧义研判仅允许受管本机 Qwen。", 403)
     criteria = {r["id"]: r["text"] for r in acceptance_examples.criteria(source)}
     lines = {f"L{n}": v for n,v in _rows(source).items()}
-    context = [r for r in context if not team_evidence._SENSITIVE.search(r["text"])]
+    context = [r for r in context if not team_evidence._SENSITIVE.search(r["text"])
+               and not (r["kind"] in {"knowledge", "decision"} and _RETIRED.search(r["text"]))]
     if (not lines or len(lines)>40 or sum(map(len, lines.values()))>5000
             or any(team_evidence._SENSITIVE.search(v) for v in criteria.values())):
         raise PlatformError("请按业务范围拆分需求后再核对歧义。", 400)
@@ -274,7 +308,7 @@ def generate(model, source, authorize, context, explicit):
             raise ValueError
         result = _infer(source, context, mapping, explicit)
         usage = reply.get("usage") or {}
-        return dict(result, context=context, mapping=mapping,
+        return dict(result, typed=1, context=context, mapping=mapping,
                     usage={k:v for k,v in usage.items() if k in {"prompt_tokens","completion_tokens","total_tokens"}
                            and type(v) is int and v >= 0})
     except (ValueError, OSError, KeyError, AttributeError, TypeError, RecursionError):

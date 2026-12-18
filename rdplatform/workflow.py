@@ -779,7 +779,9 @@ class Dispatcher:
         if stage == "development":
             snapshot.update(key=run["key"], requirement=requirement_design.delivery_requirement(state, run),
                             development=deepcopy(run["workflow"]["development"]))
-            from . import rule_code
+            from . import assistance_memory, rule_code
+            if rules := list(assistance_memory.development_rules(state, run)):
+                snapshot["verified_decisions"] = rules
             if findings := rule_code.repairs(state, run):
                 snapshot["rule_repairs"] = findings
             if feedback := quality_gates.feedback(run):

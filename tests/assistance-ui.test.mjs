@@ -264,3 +264,91 @@ test("交付后可回查复核时的依据，只在有权且同一审核的交�
   review.token="new-token";
   assert.doesNotMatch(render(true),/返券资格时点/);
 });
+
+test("负责人确认时自选同场景复用，范围和期限都属于同一答复的重放条件",()=>{
+  const {run,ask}=inferred();
+  assert.doesNotMatch(replyDialog(run,ui),/name="share_decision"/);
+  assert.throws(()=>replyBuilder(run)("confirm","确认",true));
+  ask.can_share=true;
+  ask.discovery.key="shipping";
+  const html=replyDialog(run,ui);
+  assert.match(html,/name="share_decision" disabled/);
+  assert.match(html,/name="valid_until" disabled/);
+  assert.match(html,/北京时间/);
+  assert.match(html,/配送方式/);
+  assert.match(html,/实付满 N 元包邮/);
+  ask.can_share=false;
+  ask.discovery.status="conflict";
+  assert.match(replyDialog(run,ui),/原文中已明确的数值/);
+  assert.doesNotMatch(replyDialog(run,ui),/name="share_decision"/);
+  ask.can_share=true;
+  ask.discovery.status="ask";
+  assert.doesNotMatch(html,/ checked/);
+  const build=replyBuilder(run);
+  const normal=build("confirm","  已核对 ");
+  assert.equal(normal.share_decision,undefined);
+  const same=build("confirm","已核对",true);
+  assert.ok(same.share_decision);
+  assert.equal(same.valid_until,undefined);
+  assert.notEqual(normal.message,same.message);
+  const limited=build("confirm","已核对",true,"2099-10-05");
+  assert.equal(limited.valid_until,"2099-10-05");
+  assert.notEqual(limited.message,same.message);
+  assert.deepEqual(build("confirm","已核对 ",true,"2099-10-05"),limited);
+  assert.notEqual(build("confirm","已核对",true,"2099-10-06").message,limited.message);
+  for(const date of ["2024-03-01","2099-02-29","2099-13-06","2099-03-6","2099-05-01T00:00:00"]){
+    assert.throws(()=>build("confirm","已核对",true,date));
+  }
+  assert.throws(()=>build("revise","改时间",true));
+  assert.throws(()=>build("confirm","已核对",false,"2099-10-05"));
+  ask.can_answer=false;
+  assert.equal(replyDialog(run,ui),"");
+});
+
+test("四岗明确区分求助记忆复用、冲突和过期，草稿统计未混入人工答复",()=>{
+  const {req,rev,review,item,resolved}=inferred("conflict");
+  item.expired_count=2;
+  item.evidence.push({kind:"memory",label:"口径冲突",text:"按其他时间判断"});
+  resolved.evidence.push({kind:"memory",label:"复用依据",text:"重试仅记一次"});
+  for(const html of [reviewBody(rev,review,ui),...["intake","product","engineering","qa"].map(role=>reviewPanel(req,rev,role,ui))]){
+    assert.match(html,/1 项引用答复/);
+    assert.match(html,/已排除 2 条过期答复/);
+    assert.match(html,/依据冲突/);
+    assert.match(html,/复用依据/);
+    assert.doesNotMatch(html,/2 项引用答复|答复次数|返工轮次/);
+  }
+  item.expired_count='<img>';
+  assert.doesNotMatch(reviewPanel(req,rev,"product",ui),/<img>|已排除/);
+});
+
+test("答复记录区分生效范围、过期和待核对，答复及返工统计只读本次授权回执",()=>{
+  const {run,ask,req,rev,review}=inferred();
+  Object.assign(ask,{status:"resumed",can_answer:false,decision:"confirm",answer:"时点已核对",memory:"recorded"});
+  assert.match(assistanceCard(run,ui),/同名需求/);
+  Object.assign(ask,{share_decision:true,valid_until:"2099-05-21"});
+  const html=assistanceCard(run,ui);
+  assert.match(html,/本项目同场景/);
+  assert.match(html,/2099-05-21/);
+  Object.assign(ask,{memory:"expired",valid_until:'<img>'});
+  assert.match(assistanceCard(run,ui),/已过期/);
+  assert.doesNotMatch(assistanceCard(run,ui),/<img>|本项目同场景/);
+  ask.memory="review";
+  assert.match(assistanceCard(run,ui),/未纳入/);
+  review.status="approved";
+  run.business_gate={status:"pending",plan:{profile:"reviewed-examples/v1",cases:review.cases,review_sha256:review.token}};
+  const render=(read=true)=>gatePanel({req,rev,run,read,role:"qa"},ui);
+  assert.doesNotMatch(render(),/ask-metrics/);
+  run.learning={answers:2,revisions:1,repairs:0,reused:3};
+  for(const panel of [render(),assistanceCard(run,ui)]){
+    assert.match(panel,/只统计已有新提交组的返工/);
+    for(const piece of ["答复 2 次","要求修订 1 次","代码返工 0 轮","复用 3 项"])assert.ok(panel.includes(piece),piece);
+  }
+  assert.doesNotMatch(render(false),/ask-metrics/);
+  delete run.assistance;
+  assert.match(render(),/ask-metrics/);
+  run.learning.answers=-1;
+  assert.doesNotMatch(render(),/ask-metrics/);
+  run.learning={answers:1,revisions:0,repairs:0,reused:3};
+  run.status="scope_limited";
+  assert.doesNotMatch(render(),/ask-metrics/);
+});

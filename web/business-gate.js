@@ -1,4 +1,4 @@
-import {discoveryPanel,needsAssistance} from "./assistance.js";
+import {discoveryPanel,learningMetrics,needsAssistance} from "./assistance.js";
 import {caseFacts,reviewAudit,springPlan,transactionSpec,transactionPlan,completeMatrix} from "./acceptance-review.js";
 
 // A business verdict always belongs to one plan, one script and one commit group.
@@ -270,7 +270,7 @@ export function gatePanel({req,rev,run,read=false,role,page},ui){
     <div class="bg-info"><span>需求 v${rev.number}</span>${hint?`<span>${hint}</span>`:""}<b>${detail}</b>
     ${gate?.current?`<code>${esc(gate.current.group.slice(0,14))}</code>`:""}</div>
     <p class="bg-note">${esc(note)}</p>
-    ${showDiscovery?discoveryPanel(review,esc,true):""}
+    ${showDiscovery?learningMetrics(run)+discoveryPanel(review,esc,true):""}
     ${cases.length?`<div class="bg-cases">${body}</div>`:""}
     ${visible && (tx || plan.profile==="reviewed-examples/v1")?reviewAudit(rev.acceptance_review,ui):""}
     ${historyPanel(gate,run,ui)}

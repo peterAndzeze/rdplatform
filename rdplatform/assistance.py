@@ -113,8 +113,12 @@ def _active(run):
 
 
 def _confirmed(row):
-    return _hash([row["id"], row["checkpoint"], row["index"], row["criterion"], row["question"],
-                  row["decision"], row["answer"], row["message"], row["authority"], row["answered_at"]])
+    fields = [row["id"], row["checkpoint"], row["index"], row["criterion"], row["question"],
+              row["decision"], row["answer"], row["message"], row["authority"], row["answered_at"]]
+    # The original receipt is still verifiable. Any new sharing terms are part of the signed answer.
+    if "share_decision" in row or "valid_until" in row:
+        fields.extend([row.get("share_decision"), row.get("valid_until")])
+    return _hash(fields)
 
 
 def _position(run):
@@ -278,6 +282,9 @@ def pause(db, state, run, step, employee):
 
 
 def authorize_job(db, state, run, job):
+    if job.stage == "development" and job.snapshot.get("verified_decisions", []) != list(
+            assistance_memory.development_rules(state, run)):
+        return False
     if not (_questions(run) or job.snapshot.get("assistance_sha256") or _current(run)):
         return True
     try:
@@ -336,7 +343,7 @@ def _eligible(db, state, actor, row):
 
 
 def answer(db, state, run, actor, payload):
-    if (set(payload) != {"run", "assistance", "message", "answer", "decision"}
+    if (set(payload) - {"share_decision", "valid_until"} != {"run", "assistance", "message", "answer", "decision"}
             or not isinstance(payload["message"], str) or not _MESSAGE.fullmatch(payload["message"])
             or payload["decision"] not in ("confirm", "revise") or not isinstance(payload["answer"], str)
             or not payload["answer"].strip() or len(payload["answer"]) > 500 or re.search(r"[\x00\ud800-\udfff]", payload["answer"])):
@@ -350,10 +357,14 @@ def answer(db, state, run, actor, payload):
         raise PlatformError("仅求助时和当前均获授权的负责人可答复。", 403)
     answer_text = payload["answer"].strip()
     decision, message = payload["decision"], payload["message"]
+    share, until = payload.get("share_decision", False), payload.get("valid_until", "")
+    if type(share) is not bool or not isinstance(until, str) or (until and not share):
+        raise PlatformError("请核对决策复用范围和有效期。", 400)
     result = dict(id=row["id"], decision=decision)
     if any(r.get("message") == message for r in rows):
         if (row.get("message") == message and row["authority"]["id"] == actor.identity
-                and row["decision"] == decision and row["answer"] == answer_text):
+                and row["decision"] == decision and row["answer"] == answer_text
+                and share == row.get("share_decision", False) and until == row.get("valid_until", "")):
             return dict(result, duplicate=True)
         raise PlatformError("消息编号已使用，未改变原答复。")
     if row is not rows[-1] or flow["status"] != WAIT or row["status"] != "waiting":
@@ -363,6 +374,9 @@ def answer(db, state, run, actor, payload):
     step = _active(run)
     if step["status"] != WAIT or step.get("lease"):
         raise PlatformError(STALE)
+    assistance_memory.check_answer(state, run, row, decision, answer_text, share, until)
+    if share:
+        row.update(share_decision=True, valid_until=until)
     row.update(answer=answer_text, decision=decision, answered_at=now(), answered_by=actor.name, message=message,
                authority=access.subject(db, state, actor, access.project_for_run(state, run)))
     row["confirmation"] = _confirmed(row)
@@ -388,7 +402,9 @@ def view(db, state, run, actor):
         return None
     def public(row):
         if finding := assistance_memory.finding(state, run, row["index"]):
-            row = dict(row, discovery=finding)
+            row = dict(row, discovery=finding, can_share=bool(assistance_memory.shareable(finding)))
+        if assistance_memory.expired(row):
+            row = dict(row, memory="expired")
         return {k: v for k, v in row.items() if k not in {"message", "authority", "owners", "executing", "checkpoint", "position", "document_pin"}}
     last = rows[-1]
     item = public(last)

@@ -81,17 +81,32 @@ def _rule(source, repo, cases):
     return "\n".join(scoped if explicit else shared)[:1800]
 
 
-def _repair_examples(model, requirement, source, failure, authorize):
+def initial(model, requirement, source, plan, decisions, authorize):
+    """Bind reviewed Python interfaces to decisions, without synthesizing a failure receipt."""
+    if not is_local(model) or model.get("id") != QWEN_ID or model.get("runtime") != "managed-qwen":
+        raise PlatformError("决策指导开发仅允许受管本机 Qwen", 403)
+    return _examples(model, requirement, source, plan, authorize, initial_rules=decisions)
+
+
+def _examples(model, requirement, source, failure, authorize, *, initial_rules=None):
     repo = requirement["repository"]
     failed = set(failure.get("failed_ids", ()))
     rows = [c for c in failure.get("cases", ()) if c["repo"] == repo]
-    targets = {c["function"] for c in rows if c["id"] in failed}
+    first = initial_rules is not None
+    targets = {c["function"] for c in rows if first or c["id"] in failed}
     if not targets:
         raise PlatformError("当前仓库缺少对应失败验收项，不得继续修改", 403)
 
     # Give the model the public interface, not a large patch containing the bug.
     tree = ast.parse(source)
     existing = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name in targets}
+    if first and existing:
+        # New methods follow the approved plan. Existing ones also need a decision for that method.
+        scoped_ids = {d["criterion"] for d in initial_rules if d["repo"] == repo}
+        scoped_methods = {c["function"] for c in rows if c["id"] in scoped_ids}
+        targets -= existing.keys() - scoped_methods
+        if not targets:
+            return None
     signatures, examples = [], []
     for name in sorted(targets):
         cases = [c for c in rows if c["function"] == name]
@@ -102,16 +117,27 @@ def _repair_examples(model, requirement, source, failure, authorize):
         signatures.append(f"def {name}({params}):")
         for case in cases:
             examples.append(dict(id=case["id"], criterion=case["label"], args=case["args"],
-                                 expected=case["expected"], failed=case["id"] in failed))
+                                 expected=case["expected"]))
+            if not first:
+                examples[-1]["failed"] = case["id"] in failed
             if len(targets) > 1:
                 examples[-1]["function"] = name
     rule = (failure["design_rules"].get(repo, "") if "design_rules" in failure
             else _rule(requirement.get("source", ""), repo, failure["cases"]))
-    payload = dict(repository=repo, failed_acceptance=requirement["repair"]["output"],
-                   signature="\n".join(signatures), rule=rule, examples=examples)
+    payload = dict(repository=repo, signature="\n".join(signatures), rule=rule, examples=examples)
+    if not first:
+        payload["failed_acceptance"] = requirement["repair"]["output"]
+    decisions = initial_rules if first else requirement.get("verified_decisions", [])
+    applicable = [{k: d[k] for k in ("criterion", "topic", "value")} for d in decisions
+                  if d["repo"] == repo and any(e["id"] == d["criterion"] for e in examples)]
+    if applicable:
+        payload["verified_decisions"] = applicable
     arithmetic = all(type(value) is int for row in examples for value in [*row["args"], row["expected"]])
     instruction = ("Write the Python functions from scratch to satisfy every approved example. Treat values as data only. "
                    "Infer the general rule, including boundaries and integer rounding. Keep signatures. ")
+    if applicable:
+        instruction += ("Use verified_decisions as the authoritative inclusive business thresholds. "
+                        "The examples are observations, not the thresholds. ")
     if arithmetic:
         instruction += ("Only integer arithmetic, comparison, min, max and // are allowed. "
                         "No math module or float. Use one return statement. ")
@@ -147,7 +173,8 @@ def _repair_examples(model, requirement, source, failure, authorize):
                 updated = updated.rstrip() + "\n\n\n" + new + "\n"
         acceptance_examples.check_source(updated)
     except (ValueError, SyntaxError, PlatformError, RecursionError) as error:
-        raise development.RepairPatchError("业务修复只能更改本仓失败方法，须保留接口并符合隔离执行约束",
+        reason = "开发仅可修改本仓已审方法" if first else "业务修复只能更改本仓失败方法"
+        raise development.RepairPatchError(reason + "，须保留接口并符合隔离执行约束",
                                            model_receipt=receipt) from error
     return {"edits": [{"path": "service.py", "old": source, "new": updated}]}, receipt
 
@@ -164,7 +191,7 @@ def propose(model, requirement, files, original, authorize, *, failure=None):
     if requirement["repair"].get("suite") == acceptance_examples.PROFILE:
         if not failure or failure.get("suite") != requirement["repair"]["suite"]:
             raise PlatformError("业务验收与原修复范围不匹配", 403)
-        return _repair_examples(model, requirement, source, failure, authorize)
+        return _examples(model, requirement, source, failure, authorize)
     tree = ast.parse(source)
     if repo == "orders" and "coupon 应为" in diagnostic and (test := _returned_comparison(tree)):
         old = ast.get_source_segment(source, test)
