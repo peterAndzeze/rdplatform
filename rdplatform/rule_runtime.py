@@ -122,6 +122,10 @@ def inputs(rows):
             if "broker" in msg:
                 broker = msg["broker"]
                 fields["group"] = broker["group"]
+                if "recovery" in broker:
+                    recovery = broker["recovery"]
+                    fields["recovery"] = [recovery["cluster"],recovery["provider"],recovery["faults"],
+                                          [(w["node"],w["host"]) for w in recovery["workers"]]]
                 fields["attempts"] = [(r["node"],r["seq"],r["status"]) for r in broker["attempts"]]
             fields["scenario"] = [(d["seq"],d["status"],d["effects"]) for d in msg["deliveries"]]
         values[row["kind"]] = fields

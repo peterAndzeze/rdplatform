@@ -636,6 +636,44 @@ function streamHistory(steps,nodes) {
     [retry,late].every(a=>a.node===resume.node && a.boot===resume.boot && a.id!==first.id);
 }
 
+// The collector checks keys and hashes. Display the recovery only when every
+// policy carries the same complete attestation and its counters agree with the probe.
+function recoveryRecord(b,config) {
+  if (!Object.hasOwn(config,"recovery")) return !Object.hasOwn(b,"recovery");
+  const r=b.recovery, binding=config.recovery;
+  const exact=(obj,fields)=>obj && typeof obj==="object" && !Array.isArray(obj) &&
+    Object.keys(obj).length===fields.length && fields.every(f=>Object.hasOwn(obj,f));
+  const list=(rows,n)=>Array.isArray(rows) && rows.length===n;
+  const alias=s=>typeof s==="string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,79}$/.test(s);
+  if (!exact(binding,["cluster","provider","hosts"]) || !binding.hosts || typeof binding.hosts!=="object" ||
+      !exact(r,["cluster","provider","workers","masters","entries","claimed","pending","faults",
+                "queries","writes","replay_writes","retries","digest","rows","matched"]) ||
+      !alias(r.cluster) || r.cluster!==binding.cluster || !alias(r.provider) || r.provider!==binding.provider ||
+      ![r.masters,r.entries,r.workers].every(items=>list(items,2)) ||
+      !r.masters.every(m=>streamKey(m)) || r.masters[0]===r.masters[1] ||
+      !r.entries.every(e=>typeof e==="string" && /^[1-9]\d{0,19}-(0|[1-9]\d{0,19})$/.test(e)) ||
+      r.claimed!==r.entries[0]) return false;
+  const [[first,offset],[second,next]]=r.entries.map(e=>e.split("-").map(BigInt));
+  if (first>second || (first===second && offset>=next)) return false;
+  const hosts=Object.entries(binding.hosts);
+  if (hosts.length<2 || hosts.some(([n,h])=>!config.nodes.includes(n) || !alias(n) || !alias(h)) ||
+      new Set(Object.values(binding.hosts)).size!==hosts.length ||
+      !r.workers.every(w=>exact(w,["node","host","boot"]) && alias(w.node) && alias(w.host) &&
+        binding.hosts[w.node]===w.host && streamKey(w.boot)) ||
+      ["node","host","boot"].some(k=>r.workers[0][k]===r.workers[1][k])) return false;
+  if (JSON.stringify(r.pending)!=="[1,1,0]" ||
+      JSON.stringify(r.faults)!=='["interrupted","timeout","disconnect","not_sent"]' ||
+      !Number.isSafeInteger(r.retries) || r.retries<3 || !Number.isSafeInteger(r.queries) || r.queries<5 ||
+      r.writes!==6 || r.replay_writes!==0 || !streamKey(r.digest,64) ||
+      !exact(b.traces,["stock","refund","coupon"]) || ![5,10].includes(b.totals.units) ||
+      !list(r.rows,5) || !list(r.matched,5)) return false;
+  const kinds=["refund","release","refund","release","coupon"];
+  const qty=b.totals.units===5?[3,3,2,2,b.totals.vouchers]:[3,5,2,5,b.totals.vouchers];
+  return r.rows.every((row,i)=>exact(row,["kind","qty","key","receipt"]) &&
+    row.kind===kinds[i] && row.qty===qty[i] && streamKey(row.key,64) && streamKey(row.receipt) &&
+    row.receipt===r.matched[i]) && new Set(r.matched).size===5 && new Set(r.rows.map(row=>row.key)).size===5;
+}
+
 function streamRecord(rows,config) {
   const b=rows?.[0]?.message?.broker;
   if (!b || b.engine!=="redis-streams" || !config?.group || b.group!==config.group || b.channel!==config.channel ||
@@ -650,7 +688,7 @@ function streamRecord(rows,config) {
   if (t.refunds!==2 || t.releases!==2 || t.decisions!==1 || !Number.isSafeInteger(t.units) || t.units<0 ||
       ![0,1].includes(t.vouchers) || (coupon && t.vouchers!==coupon.probe?.result) ||
       (stock && t.units!==stock.probe?.orderQty*(stock.actual==="orderQty"?t.releases:1))) return null;
-  return b;
+  return recoveryRecord(b,config)?b:null;
 }
 
 function streamEvidence(impl) {
@@ -663,7 +701,46 @@ function streamEvidence(impl) {
   const current=streamRecord(impl.corrections,config);
   if (!current || ["scope","operation","ledger"].some(field=>current[field]===base[field]) ||
       current.attempts.some((a,i)=>a.seq!==base.attempts[i].seq || base.attempts.some(prev=>prev.id===a.id))) return false;
+  if (current.recovery && (current.recovery.digest===base.recovery.digest ||
+      current.recovery.rows.some(row=>base.recovery.rows.some(old=>row.receipt===old.receipt || row.key===old.key))))
+    return false;
   return {base,current};
+}
+
+function recoveryPanel({base,current},esc) {
+  const r=(current||base).recovery;
+  if (!r) return "";
+  const field=(title,value)=>`<dt>${title}</dt><dd><code>${esc(value)}</code></dd>`;
+  const labels=["首次退款授权","首次释放库存","再次退款授权","再次释放库存","返券判定"];
+  const stage=(record,label)=>`<details class="tm-recovery">
+    <summary><strong>${label} · 外部对账</strong><span>${record.rows.length} 笔一致 · 重投新增 ${record.replay_writes} 笔</span></summary>
+    <div class="tm-recovery-body">
+      <p>测试接口 <code>${esc(record.provider)}</code>　集群 <code>${esc(record.cluster)}</code></p>
+      <div class="tm-faults"><span>节点宕机</span><span>响应超时</span><span>连接中断</span><span>请求未送达</span></div>
+      <p class="tm-retry-counts"><b>写请求 ${record.writes} 次</b><b>查单 ${record.queries} 次</b><b>重试 ${record.retries} 次</b></p>
+      <details class="tm-failover">
+        <summary>接管原消息 <code>${esc(record.claimed)}</code> · 待确认 ${record.pending.join(" → ")}</summary>
+        <dl>${record.workers.map((w,i)=>`
+          <dt>${i?"接管主机":"中断主机"}</dt><dd>${esc(w.host)} · ${esc(w.node)}</dd>
+          ${field("启动标识",w.boot)}${field(i?"新主节点":"原主节点",record.masters[i])}`).join("")}
+          ${field("重投条目",record.entries[1])}${field("计划摘要",record.digest)}</dl>
+      </details>
+      <ol class="tm-postings" aria-label="${label}业务明细">
+        ${record.rows.map((item,i)=>`<li><details>
+          <summary><span><strong>${labels[i]}</strong><b>${item.qty} ${i===4?"张":"件"}</b><em>一致</em></span></summary>
+          <dl>${field("幂等键",item.key)}${field("接口回执",item.receipt)}</dl>
+        </details></li>`).join("")}
+      </ol>
+    </div>
+  </details>`;
+  return `<section class="tm-recovery-overview" aria-label="跨主机恢复与外部对账">
+    <div class="tm-recovery-summary">
+      <div>跨主机接管<strong>${esc(r.workers[0].host)} → ${esc(r.workers[1].host)}</strong></div>
+      <div>主从切换<strong>新主节点已接管</strong></div>
+      <div>外部对账 · 测试接口<strong>${r.matched.length} / ${r.rows.length} 笔一致</strong></div>
+    </div>
+    ${current?stage(current.recovery,"复验"):""}${stage(base.recovery,"基线")}
+  </section>`;
 }
 
 function streamPanel({base,current},esc) {
@@ -693,6 +770,7 @@ function streamPanel({base,current},esc) {
     <dl class="tm-stream-counts">${stats.map(([key,title,unit])=>`<div><dt>${title}</dt>
       <dd>${current && current.totals[key]!==base.totals[key]?`<span>基线 ${base.totals[key]} ${unit} → </span>`:""}
         <b>${(current||base).totals[key]} ${unit}</b></dd></div>`).join("")}</dl>
+    ${recoveryPanel({base,current},esc)}
     ${current?attempts(current,"复验"):""}${attempts(base,"基线")}
   </section>`;
 }
@@ -778,6 +856,7 @@ function runtimeControls(view,{esc,time}) {
     <p class="micro">将采集单交给本机采集器。收到同组回执后，再核对实现或复验修复。</p>
     ${challenge.channels?`<p class="micro">消息通道 · ${Object.keys(challenge.channels).map(name=>esc(name)).join("、")}。请一并采集延迟、重复及乱序投递。</p>`:""}
     ${challenge.stream?`<p class="micro">Redis Streams 消费组 · ${esc(challenge.stream.group)}。请保留重启接管、并发消费和业务账本记录。</p>`:""}
+    ${challenge.stream?.recovery?`<p class="micro">请采集跨主机接管、消息集群主从切换及测试接口逐笔对账回执。</p>`:""}
     <textarea aria-label="采集单 JSON" readonly rows="5" spellcheck="false">${esc(JSON.stringify(challenge,null,2))}</textarea>
     <button type="button" class="btn small" data-runtime="copy">复制采集单</button>
     <span role="status"></span>

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {teamOutput, implementationPayload} from "../web/teams.js";
-import {fixture,messageFixture,streamFixture} from "./rule-runtime-browser.cjs";
+import {fixture,messageFixture,streamFixture,recoveryFixture} from "./rule-runtime-browser.cjs";
 
 const ui={esc:value=>String(value ?? "").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll('"',"&quot;"),
   time:v=>v,btn:label=>label,isOwner:()=>true,canEdit:()=>true};
@@ -237,4 +237,57 @@ test("业务序号可变，跨轮可复用进程，复验必须沿用相同的�
     steps.push({...steps[4],entry:steps[4].entry.replace("-3","-5")});
   }
   noSuccess(show(impl));
+});
+
+test("跨主机接管、主从切换、两轮外部对账相互独立，版本未绑定时不展示",()=>{
+  const d=recoveryFixture(), html=show(d.verified);
+  assert.equal((html.match(/class="tm-recovery"/g)||[]).length,2);
+  assert.equal((show(d.disputed).match(/class="tm-recovery"/g)||[]).length,1);
+  assert.doesNotMatch(show(streamFixture().verified),/tm-recovery|主从切换|外部对账/);
+  assert.match(show(d.ready),/跨主机接管/);
+  assert.doesNotMatch(show(d.ready,{editable:false}),/orders-ha|fulfilment|linux-a|跨主机接管/);
+  for (const label of ["复验通过","主从切换","跨主机接管","外部对账","测试接口","查单 10 次","写请求 6 次",
+      "重投新增 0 笔","复验 · 外部对账","基线 · 外部对账","幂等键","接口回执","5 笔一致"])
+    assert.ok(html.includes(label),label);
+  for (const item of [d.disputed.locations[0],d.verified.corrections[0]]) {
+    const r=item.message.broker.recovery;
+    for (const bit of [r.cluster,r.provider,r.digest,...r.masters,...r.entries,
+         ...r.workers.flatMap(w=>[w.node,w.boot,w.host]),...r.rows.flatMap(v=>[v.key,v.receipt])])
+      assert.ok(html.includes(bit),bit);
+  }
+});
+
+test("无法核实跨主机恢复、业务回执或作用域不得展示通过和任何对账明细",()=>{
+  for (const change of [
+    r=>r.cluster="other",r=>r.provider="other",r=>r.workers[0].host=r.workers[1].host,
+    r=>r.workers[1].boot=r.workers[0].boot,r=>r.workers[1].node="worker-c",r=>r.workers[1]=null,
+    r=>r.masters[0]=r.masters[1],r=>r.masters.pop(),r=>r.claimed=r.entries[1],r=>r.entries.reverse(),
+    r=>r.entries[1]=r.entries[0],r=>r.pending[2]=1,r=>r.pending[2]=false,r=>r.faults.pop(),
+    r=>r.retries=1,r=>r.queries=2,r=>r.replay_writes=1,r=>r.writes=7,r=>r.digest="",
+    r=>r.rows[1].qty=5,r=>r.rows[4].qty=true,r=>r.rows[2].kind="coupon",r=>r.rows[1].url="private",
+    r=>r.rows[4].receipt=r.matched[4]=r.matched[0],r=>r.rows[0].key=r.rows[1].key,
+    r=>r.rows.pop(),r=>r.matched.reverse(),r=>r.rows[0]=null,r=>delete r.matched,
+    (r,a)=>r.rows[1].key=a.rows[4].key,(r,a)=>r.digest=a.digest,
+    (r,a)=>r.rows[1].receipt=r.matched[1]=a.rows[0].receipt
+  ]) {
+    const d=recoveryFixture().verified;
+    for (const row of d.corrections) change(row.message.broker.recovery,d.locations[0].message.broker.recovery);
+    const html=show(d);
+    noSuccess(html);
+    assert.doesNotMatch(html,/tm-recovery|fulfilment|tm-stream/);
+  }
+  for (const change of [
+    d=>d.corrections[2].message.broker.recovery.queries++,
+    d=>delete d.runtime.stream.recovery,
+    d=>delete d.locations[0].message.broker.recovery,
+    d=>d.corrections.forEach(row=>delete row.message.broker.recovery),
+    d=>d.locations.forEach(row=>row.message.broker.recovery=null)
+  ]) {
+    const d=recoveryFixture().verified;
+    change(d);
+    noSuccess(show(d));
+  }
+  const disputed=recoveryFixture().disputed;
+  for (const row of disputed.locations) row.message.broker.recovery.workers[0].host="<img onerror=bad()>";
+  assert.doesNotMatch(show(disputed),/data-code="resolve"|<img |linux-b|tm-recovery/);
 });

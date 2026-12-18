@@ -418,3 +418,38 @@ a.tm-role:hover {border-color:#adc1ed}
   .tm-stream-counts>div:last-child {grid-column:1/-1}
   .tm-stream-counts dd span {display:inline-block}
 }
+
+/* Reconcile each external posting separately from transport retries. */
+.tm-recovery-overview {margin:0 0 10px;background:#fff;border:1px solid #d9e9e8;border-radius:9px}
+.tm-recovery-summary {display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:8px 14px;padding:12px;
+  color:#4b6b6e;background:linear-gradient(105deg,#f1fcf9,#f5faff);border-radius:8px 8px 0 0;font-size:12px}
+.tm-recovery-summary strong {display:block;color:#145f51;margin-top:2px;font-size:14px;font-weight:650}
+.tm-recovery {padding:0 12px;border-top:1px solid #dfebed}
+.tm-recovery>summary>span {display:inline-block;color:#465f78;margin-left:12px;font-size:12px}
+.tm-recovery-body {padding-bottom:8px}
+.tm-recovery-body>p:first-child {margin-top:0}
+.tm-faults,.tm-retry-counts {display:flex;flex-wrap:wrap;gap:5px 10px}
+.tm-faults span {padding:3px 6px;background:#fff5e6;color:#8b4d06;font-size:12px;border-radius:5px}
+.tm-retry-counts b {color:#34566a;font-weight:550}
+.tm-failover {font-size:12px}
+.tm-recovery dl {display:grid;grid-template-columns:5em minmax(0,1fr);gap:4px;padding:8px;
+  font-size:12px;background:#f5f9ff;border-radius:6px;margin:0 0 8px}
+.tm-recovery dd {margin:0;min-width:0}
+.tm-recovery dd code {user-select:all}
+.tm-postings {list-style:none;margin:0;padding:0}
+.tm-postings li {border-top:1px solid #e3edf3}
+.tm-postings summary>span {display:inline-grid;width:calc(100% - 20px);align-items:baseline;
+  grid-template-columns:minmax(0,1fr) 5em auto;gap:4px}
+.tm-postings strong {font-size:13px;font-weight:550;color:#244b81}
+.tm-postings b {color:#274c63}
+.tm-postings em {justify-self:end;color:#126249;font-size:12px;font-style:normal}
+@media(max-width:720px) {
+  .tm-recovery-summary {grid-template-columns:1fr;gap:4px;padding:9px}
+  .tm-recovery-summary>div {display:flex;align-items:baseline;flex-wrap:wrap;justify-content:space-between;gap:2px 8px}
+  .tm-recovery-summary strong {font-size:13px}
+  .tm-recovery {padding:0 8px}
+  .tm-recovery>summary>span {display:block;margin-left:14px}
+  .tm-recovery dl {grid-template-columns:minmax(0,1fr)}
+  .tm-recovery dd+dt {margin-top:4px}
+  .tm-postings summary>span {grid-template-columns:minmax(0,1fr) auto auto;gap:7px}
+}

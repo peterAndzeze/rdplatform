@@ -5,6 +5,7 @@ connection. External effects need an outbox or an idempotent downstream API.
 """
 from contextlib import closing
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -226,3 +227,31 @@ class Streams:
         status, result = ledger.apply(body, callback)
         _require(self.ack(entry), "未能确认已落账的消息，请核对消费组")
         return entry, status, result
+
+
+class DeliveryKey:
+    """Authenticate the producer, operation and plan before calling a remote provider."""
+
+    def __init__(self, scope, channel, group, secret):
+        _require(isinstance(secret, bytes) and len(secret) >= 32)
+        self.scope = scope
+        self.stream = "rd:" + _namespace(scope, channel, group)
+        self._secret = secret
+
+    def _signature(self, envelope):
+        return hmac.new(self._secret, self.stream.encode() + b"\0" + _body(envelope),
+                        hashlib.sha256).hexdigest()
+
+    def issue(self, message_id, operation, seq, data, plan):
+        _require(isinstance(data, dict) and isinstance(plan, list) and plan)
+        envelope = dict(id=message_id, operation=operation, seq=seq, payload=dict(data=data, plan=plan))
+        envelope["payload"]["signature"] = self._signature(envelope)
+        return json.loads(_body(envelope))
+
+    def open(self, envelope):
+        body = json.loads(_body(envelope))
+        payload = body["payload"]
+        signature = payload.pop("signature", None)
+        _require(_id(signature, r"[0-9a-f]{64}") and hmac.compare_digest(signature, self._signature(body)),
+                 "消息签名或消费范围不符")
+        return body["operation"], body["seq"], payload["data"], payload["plan"]

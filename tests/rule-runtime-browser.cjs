@@ -119,7 +119,35 @@ function streamFixture() {
 }
 exports.streamFixture=streamFixture;
 
-async function exercise(browser,width,asyncMode=false,streamMode=false) {
+function recoveryFixture() {
+  const data=streamFixture();
+  const {view,ctx,ready,repair,disputed,verified}=data;
+  view.version=ctx.revision.number=10;
+  const binding={cluster:"orders-ha",provider:"fulfilment",hosts:{"worker-a":"linux-a","worker-b":"linux-b"}};
+  for (const item of [ready,repair,disputed,verified]) {
+    item.runtime.stream.recovery=binding;
+    item.run="req-v10";
+    if (item.runtime.challenge) item.runtime.challenge.run=item.run;
+  }
+  verified.group=repair.runtime.challenge.group="CG-10";
+  for (const [i,records] of [disputed.locations,verified.corrections].entries()) {
+    const hex=(n,len=32)=>(i*1000+n).toString(16).padStart(len,"e");
+    const rows=["refund","release","refund","release","coupon"].map((kind,j)=>({
+      kind,qty:[3,i?3:5,2,i?2:5,i][j],key:hex(30+j,64),receipt:hex(50+j)
+    }));
+    const entries=[String(1797497896630+i)+"-0",String(1797497896630+i)+"-1"];
+    const recovery={cluster:binding.cluster,provider:binding.provider,
+      workers:Object.entries(binding.hosts).map(([node,host],j)=>({node,host,boot:hex(1+j)})),
+      masters:[hex(12),hex(13)],entries,claimed:entries[0],pending:[1,1,0],
+      faults:["interrupted","timeout","disconnect","not_sent"],retries:3,queries:10,writes:6,
+      replay_writes:0,digest:hex(20,64),rows,matched:rows.map(r=>r.receipt)};
+    for (const row of records) row.message.broker.recovery=structuredClone(recovery);
+  }
+  return data;
+}
+exports.recoveryFixture=recoveryFixture;
+
+async function exercise(browser,width,asyncMode=false,streamMode=false,recoveryMode=false) {
   const page=await browser.newPage({locale:"zh-CN",viewport:{width,height:900},reducedMotion:"reduce"});
   page.setDefaultTimeout(5000);
   const errors=[];
@@ -135,7 +163,7 @@ async function exercise(browser,width,asyncMode=false,streamMode=false) {
   await page.goto(origin);
   for (const css of ["styles.css","teams.css"])
     await page.addStyleTag({path:path.join(__dirname,"../web",css)});
-  const data=streamMode?streamFixture():asyncMode?messageFixture():fixture();
+  const data=recoveryMode?recoveryFixture():streamMode?streamFixture():asyncMode?messageFixture():fixture();
   await page.evaluate(async({ctx,view,ready,disputed,repair,verified})=>{
     const {mountTeam}=await import("/teams.js");
     Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>{window.copied=text;}}});
@@ -163,6 +191,10 @@ async function exercise(browser,width,asyncMode=false,streamMode=false) {
           state=structuredClone(verified);
           for(const row of state.corrections) row.message.broker.pending=1;
         }
+        if (window.badRecovery && action==="retest_rule_code") {
+          state=structuredClone(verified);
+          for(const row of state.corrections) row.message.broker.recovery.matched.pop();
+        }
         if (window.mixed) {
           state=structuredClone(verified);
           state.corrections[0].chain[0].commit="9".repeat(40);
@@ -182,7 +214,7 @@ async function exercise(browser,width,asyncMode=false,streamMode=false) {
     assert.deepEqual(bad,[],[width,phase,JSON.stringify(bad)].join(" "));
     if (process.env.RD_QA_DIR) {
       fs.mkdirSync(process.env.RD_QA_DIR,{recursive:true});
-      await panel.screenshot({path:path.join(process.env.RD_QA_DIR,(streamMode?"streams-":asyncMode?"messages-":"runtime-")+phase+"-"+width+".png")});
+      await panel.screenshot({path:path.join(process.env.RD_QA_DIR,(recoveryMode?"ha-":streamMode?"streams-":asyncMode?"messages-":"runtime-")+phase+"-"+width+".png")});
     }
   }
   async function collect(action,challenge) {
@@ -248,7 +280,34 @@ async function exercise(browser,width,asyncMode=false,streamMode=false) {
     assert.ok(!(await block.innerHTML()).includes(broker.scope));
     await layout(stage);
   }
+  async function inspectRecovery(records,index) {
+    const block=panel.locator(".tm-stream .tm-recovery").nth(index);
+    const recovery=records[0].message.broker.recovery;
+    await block.locator(":scope > summary").press("Enter");
+    const text=await block.innerText();
+    for (const bit of ["测试接口",recovery.cluster,recovery.provider,recovery.claimed,"查单 10 次","重试 3 次",
+                       "写请求 6 次","重投新增 0 笔","响应超时","连接中断","未送达"])
+      assert.ok(text.includes(bit),bit);
+    const route=block.locator(".tm-failover");
+    if (!await route.evaluate(n=>n.open)) await route.locator(":scope > summary").click();
+    for (const bit of [...recovery.masters,...recovery.entries,...recovery.workers.flatMap(w=>[w.host,w.node,w.boot])])
+      assert.ok((await route.innerText()).includes(bit),bit);
+    const effects=block.locator(".tm-postings > li");
+    assert.equal(await effects.count(),5);
+    for (const [i,item] of recovery.rows.entries()) {
+      const li=effects.nth(i);
+      await li.locator("summary").click();
+      for (const fragment of [item.key,item.receipt,item.qty+(i===4?" 张":" 件")])
+        assert.ok((await li.innerText()).includes(fragment),fragment);
+    }
+    await layout("effects-"+index);
+    await block.locator(":scope > summary").click();
+  }
   if (streamMode) await inspectStream(data.disputed.locations,"interrupted");
+  if (recoveryMode) {
+    assert.equal(await panel.locator(".tm-recovery").count(),1);
+    await inspectRecovery(data.disputed.locations,0);
+  }
   const reason=panel.locator("textarea[name=reason]");
   const resolve=panel.locator("[data-code=resolve]");
   await reason.fill("   ");
@@ -283,6 +342,11 @@ async function exercise(browser,width,asyncMode=false,streamMode=false) {
     await history.last().locator(":scope > summary").click();
     assert.ok((await history.last().innerText()).includes("基线"));
   }
+  if (recoveryMode) {
+    assert.equal(await panel.locator(".tm-recovery").count(),2);
+    await inspectRecovery(data.verified.corrections,0);
+    await inspectRecovery(data.disputed.locations,1);
+  }
   const verified=await panel.innerText();
   for (const value of [data.reason,"复验通过","符合规则","整单 5 件","返回值 5 件","返回值 2 件",
       data.verified.corrections[0].trace,data.disputed.locations[0].trace])
@@ -299,6 +363,16 @@ async function exercise(browser,width,asyncMode=false,streamMode=false) {
   assert.doesNotMatch(await panel.innerText(),/复验通过/);
   await layout("mixed");
   if (asyncMode) {
+    if (recoveryMode) {
+      await page.evaluate(()=>{window.restore=true;window.mixed=false;});
+      await panel.locator("[data-team-refresh]").click();
+      await page.evaluate(()=>{window.badRecovery=true;window.notices=[];});
+      await panel.locator("[data-code=retest]").click();
+      await panel.getByText(/与本组提交不符/).waitFor();
+      assert.equal(await panel.locator(".tm-recovery").count(),0);
+      assert.doesNotMatch(await page.evaluate(()=>window.notices.join("")),/已完成同组复验/);
+      await page.evaluate(()=>{window.badRecovery=false;});
+    }
     if(streamMode) {
       await page.evaluate(()=>{window.restore=true;window.mixed=false;});
       await panel.locator("[data-team-refresh]").click();
@@ -318,10 +392,16 @@ async function exercise(browser,width,asyncMode=false,streamMode=false) {
       await inspectStream(data.disputed.locations,"prior");
       assert.ok((await panel.innerText()).includes("order-workers"));
     }
+    if (recoveryMode) {
+      await panel.locator(".tm-recovery > summary").click();
+      assert.ok((await panel.innerText()).includes("fulfilment"));
+    }
     await page.evaluate(()=>{window.revoked=true;});
     await panel.locator("[data-code=retest]").click();
     await page.waitForFunction(()=>window.denied);
     assert.equal(await panel.count(),0);
+    if (recoveryMode)
+      assert.doesNotMatch(await page.locator("main").innerHTML(),/orders-ha|linux-a|fulfilment|tm-recovery/);
     assert.doesNotMatch(await page.locator("main").innerHTML(),/order.cancelled|demo.Router|order-workers|worker-a/);
   }
   assert.deepEqual(errors,[]);
@@ -337,7 +417,9 @@ async function main() {
     const asyncWidths=[320,...widths];
     for (const width of asyncWidths) await exercise(browser,width,true);
     for (const width of asyncWidths) await exercise(browser,width,true,true);
-    console.log(JSON.stringify({fixture:true,streamWidths:asyncWidths,recovered:true,streamRevoked:true,widths,retries:2,confirmed:true,mixedBlocked:true,passed:true,
+    for (const width of asyncWidths) await exercise(browser,width,true,true,true);
+    console.log(JSON.stringify({recoveryWidths:asyncWidths,failover:true,reconciled:true,recoveryBlocked:true,recoveryRevoked:true,
+      fixture:true,streamWidths:asyncWidths,recovered:true,streamRevoked:true,widths,retries:2,confirmed:true,mixedBlocked:true,passed:true,
       asyncWidths,timeline:true,multiDynamic:true,revoked:true}));
   } finally {
     await browser.close();
