@@ -40,8 +40,8 @@ def require_denial(func):
     raise AssertionError("an unreviewed or obsolete group was accepted")
 
 
-def register(app, op):
-    project = op("create_project", name="门店售后", mode="new", repos=",".join(ACTIONS))["id"]
+def register(app, op, *, source=SOURCE, mode="new"):
+    project = op("create_project", name="门店售后", mode=mode, repos=",".join(ACTIONS))["id"]
     op("set_access_grant", project=project, kind="member", subject=AUTHOR.identity,
        repos=list(ACTIONS), environments={"test": ["read"]})
     for employee in op("configure_employees"):
@@ -49,7 +49,7 @@ def register(app, op):
            repos=list(ACTIONS), write_repos=list(ACTIONS) if employee["role"] == "业务系统开发" else [],
            environments={"test": ["test"]} if employee["role"] == "测试" else {})
     blocks = []
-    for line in SOURCE.splitlines():
+    for line in source.splitlines():
         kind, prefix = next(((k, p) for k, p in (("heading1", "# "), ("heading2", "## "), ("bullet", "- "))
                              if line.startswith(p)), ("paragraph", ""))
         blocks.append({"type": kind, "text": line.removeprefix(prefix)})
@@ -62,7 +62,7 @@ def register(app, op):
     target = op("transfer_document", **proof)["review"]["target"]
     base = dict(requirement=target["requirement"], version=target["version"])
     link = app.view(OWNER)["document_links"]["{requirement}/{version}".format(**base)]
-    assert link["source_sha256"] == sha256(SOURCE.encode()).hexdigest()
+    assert link["source_sha256"] == sha256(source.encode()).hexdigest()
 
     def assignment(row):
         return [repo for repo in ACTIONS if repo in row["text"]] or list(ACTIONS)

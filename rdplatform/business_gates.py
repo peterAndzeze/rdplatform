@@ -4,13 +4,14 @@ import json
 from copy import deepcopy
 from hashlib import sha256
 
-from . import acceptance_examples, acceptance_reviews, access, business_checks, java_sandbox, transaction_cases
+from . import acceptance_examples, acceptance_reviews, access, business_checks, java_sandbox, spring_cases, spring_sandbox, transaction_cases
 from .coordination import commit_group
 from .domain import PlatformError, now
 
 POLICY = "business_policy"
 RECEIPTS = "business_receipts"
-REVIEWED = {acceptance_examples.PROFILE: acceptance_examples, java_sandbox.PROFILE: java_sandbox}
+TRANSACTIONS = {java_sandbox.PROFILE: java_sandbox, spring_sandbox.PROFILE: spring_sandbox}
+REVIEWED = {acceptance_examples.PROFILE: acceptance_examples, **TRANSACTIONS}
 INVALID = "业务验收回执缺失或与当前版本、提交组不一致，请重新验收。"
 FAILED = "业务验收未通过，请修复失败项并重新联调、验收。"
 
@@ -21,6 +22,8 @@ def _digest(data):
 
 def preview(state, requirement, revision):
     project = state["projects"][requirement["project"]]
+    if spring_cases.declared(revision.get("source")):
+        return acceptance_reviews.approved_plan(state, requirement, revision)
     if project.get("mode") == "new" and isinstance(revision.get("source"), str):
         approved = acceptance_reviews.approved_plan(state, requirement, revision)
         if approved or transaction_cases.declared(revision["source"]):
@@ -44,7 +47,7 @@ def require_approval(state, req, repositories, design=None):
     if plan and plan["profile"] not in REVIEWED:
         return  # Preserve the mandatory built-in checks, including their blocked states.
     acceptance_reviews.require_approval(state, req, rev, repositories)
-    if design and plan and plan["profile"] == java_sandbox.PROFILE:
+    if design and plan and plan["profile"] in TRANSACTIONS:
         # A review of the example alone cannot authorize a different service to implement it.
         for case in plan["cases"]:
             if not any(clause["start_line"] <= case["line"] <= clause["end_line"]
@@ -109,7 +112,11 @@ def evaluate(tracked, workspace, snapshot, is_current):
                                 group=binding["group"], tasks=snapshot["tasks"]) as root:
         tracked._require_current(is_current)
         engine = REVIEWED.get(policy["plan"]["profile"], business_checks)
-        outcome = engine.execute(tracked, root, policy["plan"])
+        if engine is spring_sandbox:
+            outcome = engine.execute(root, policy["plan"], lambda: tracked._require_current(is_current),
+                                     workspace=workspace, project=policy["project"])
+        else:
+            outcome = engine.execute(tracked, root, policy["plan"])
     tracked._require_current(is_current)
     return dict(binding, results=outcome["results"])
 
@@ -118,7 +125,7 @@ def _success(row):
     return row["passed"] is True and type(row["returncode"]) is int and row["returncode"] == 0
 
 
-def same_transactions(cases, results):
+def same_transactions(cases, results, faults=java_sandbox.FAULTS):
     """Each fault must follow one cancellation through every service, independent of the other trials."""
     by_fault = {}
     seen = set()
@@ -130,9 +137,9 @@ def same_transactions(cases, results):
         if row["repo"] != case["repo"] or by_fault.setdefault(fault, request) != request:
             return False
         seen.add((fault, case["repo"]))
-    expected = {(fault, case["repo"]) for case in cases for fault in java_sandbox.FAULTS}
+    expected = {(fault, case["repo"]) for case in cases for fault in faults}
     return (len(cases) == len(expected) and seen == expected
-            and len(set(by_fault.values())) == len(java_sandbox.FAULTS))
+            and len(set(by_fault.values())) == len(faults))
 
 
 def _receipt(run, outcome):
@@ -158,16 +165,18 @@ def _receipt(run, outcome):
     cases = policy["plan"]["cases"]
     if not isinstance(results, list) or len(results) != len(cases):
         return None
-    transactional = policy["plan"]["profile"] == java_sandbox.PROFILE
+    transactional = TRANSACTIONS.get(policy["plan"]["profile"])
     fields = {"id", "repo", "passed", "detail"}
     if transactional:
         fields.add("evidence")
     for row, case in zip(results, cases):
         if (not isinstance(row, dict) or set(row) != fields or any(row[k] != case[k] for k in ("id", "repo"))
                 or type(row["passed"]) is not bool or not isinstance(row["detail"], str) or not row["detail"].strip()
-                or (transactional and not java_sandbox.validate_evidence(case, row))):
+                or (transactional and not transactional.validate_evidence(case, row))):
             return None
-    if transactional and not same_transactions(cases, results):
+    if transactional is spring_sandbox and not transactional.independent_services(results):
+        return None
+    if transactional and not same_transactions(cases, results, transactional.FAULTS):
         return None
     return dict(binding, stage="test", template=template, results=results, passed=all(r["passed"] for r in results),
                 round=flow["round"], evidence_revision=run["evidence_revision"], code_revision=run["code_revision"])
@@ -241,7 +250,7 @@ def failure(run):
     if run[POLICY]["plan"]["profile"] in REVIEWED:
         extra = dict(cases=deepcopy(run[POLICY]["plan"]["cases"]),
                      failed_ids=[r["id"] for r in row["results"] if not r["passed"]])
-        if run[POLICY]["plan"]["profile"] == java_sandbox.PROFILE:
+        if run[POLICY]["plan"]["profile"] in TRANSACTIONS:
             extra["results"] = deepcopy(row["results"])
         elif design := run.get("requirement_design"):
             extra["design_rules"] = design_rules(design, extra["cases"])

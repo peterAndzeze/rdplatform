@@ -19,34 +19,58 @@ const txTips={
   engineering:"实现各仓的 Effect.java，核对重复请求和重试的业务键。",
   qa:"逐项比对数据库与接口沙箱，检查失败中间态和重试结果。"
 };
-export const transactionPlan=plan=>plan?.profile==="java-transaction/v1";
-export function transactionPaths(run){
-  if(!transactionPlan(run?.business_gate?.plan))return null;
-  return run.tasks.map(t=>run.tasks.length===1?"Effect.java":t.repo+":Effect.java").join("\n");
-}
 export const boundaries={
   timeout_before:["入账前超时","接口未入账，重试补齐执行"],
   timeout_after:["入账后超时","接口已入账，重试不得重复执行"],
   duplicate:["重复请求","同一业务键并发提交，仅执行一次"],
   rollback:["事务回滚","回滚后两侧均为零，重试仅执行一次"]
 };
-const boundaryName=fault=>Object.hasOwn(boundaries,fault)?boundaries[fault][0]:"未知场景";
-export function completeMatrix(cases,criteria){
-  if(!cases?.length || !criteria?.length || cases.length!==criteria.length*Object.keys(boundaries).length)return false;
+const javaSpec={title:"Java 事务验收",service:"Java 服务",path:"Effect.java",tips:txTips,boundaries};
+const springSpec={
+  title:"Spring Boot 事务验收",service:"Spring Boot 服务",path:"src/main/java/rd/EffectService.java",
+  tips:{
+    intake:"逐条核对原文、数量单位和所属微服务。",
+    product:"核对同一业务重试后应生效的金额和数量。",
+    engineering:"检查并发去重和重启后待发记录的恢复逻辑。",
+    qa:"核对 MySQL 与沙箱回执，确认重启补发后没有积压。"
+  },
+  boundaries:{
+    ...boundaries,
+    duplicate:["并发重试","同一业务号 4 路并发请求，最终只生效一次"],
+    restart:["服务重启","本地提交后强制停止服务，重启后自动补发"]
+  }
+};
+export const springPlan=plan=>plan?.profile==="spring-mysql/v1";
+export const transactionSpec=plan=>springPlan(plan)?springSpec:plan?.profile==="java-transaction/v1"?javaSpec:null;
+export const transactionPlan=plan=>!!transactionSpec(plan);
+export function transactionPaths(run){
+  const spec=transactionSpec(run?.business_gate?.plan);
+  if(!spec)return null;
+  return run.tasks.map(t=>run.tasks.length===1?spec.path:t.repo+":"+spec.path).join("\n");
+}
+
+export function completeMatrix(cases,criteria,plan={profile:"java-transaction/v1"}){
+  const spec=transactionSpec(plan);
+  if(!spec || !cases?.length || !criteria?.length)return false;
+  const faults=Object.keys(spec.boundaries);
+  if(cases.length!==criteria.length*faults.length || new Set(cases.map(c=>c.repo)).size!==criteria.length)return false;
   return new Set(cases.map(c=>c.id)).size===cases.length && criteria.every(({id})=>{
     const rows=cases.filter(c=>c.criterion===id);
-    return rows.length===4 && Object.keys(boundaries).every(fault=>rows.some(c=>c.fault===fault &&
+    return rows.length===faults.length && faults.every(fault=>rows.some(c=>c.fault===fault &&
       c.repo===rows[0].repo && c.effect===rows[0].effect && c.expected===rows[0].expected &&
       Number.isSafeInteger(c.expected) && c.expected>0 && c.args?.[0]===fault && c.args[1]===c.expected));
   });
 }
-function boundaryList(items,esc){
-  return `<ul class="ar-risks">${items.map(c=>`<li><b>${boundaryName(c.fault)}</b><span>${esc(boundaries[c.fault]?.[1])}</span>
+function boundaryList(items,esc,{boundaries}){
+  return `<ul class="ar-risks">${items.map(c=>`<li><b>${Object.hasOwn(boundaries,c.fault)?boundaries[c.fault][0]:"未知场景"}</b><span>${esc(boundaries[c.fault]?.[1])}</span>
     <code>${esc(c.id)}</code></li>`).join("")}</ul>`;
 }
-function txFacts(item,esc){
+function txFacts(item,esc,spec){
+  const service=spec===springSpec
+    ? `<dt>${spec.service} · ${esc(item.repo)} · ${esc(item.function)}()</dt><dd><code>${spec.path}</code></dd>`
+    : `<dt>${spec.service}</dt><dd><code>${esc(item.repo)}/${spec.path} · ${esc(item.function)}</code></dd>`;
   return `<dl class="ar-facts ar-tx-facts">
-    <div><dt>Java 服务</dt><dd><code>${esc(item.repo)}/Effect.java · ${esc(item.function)}</code></dd></div>
+    <div>${service}</div>
     <div><dt>业务动作</dt><dd>${esc(item.effect)}</dd></div>
     <div><dt>预期数值 · 原文单位</dt><dd>${esc(item.expected)}</dd></div>
   </dl>`;
@@ -71,8 +95,8 @@ function mayReview(req,rev,info,ui){
 const icon=`<svg width="19" height="19" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.8"
   stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M7 4H5a1 1 0 0 0-1 1v15a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V5a1 1 0 0 0-1-1h-2M8 2h8v5H8zM8 13l3 3 5-6"/></svg>`;
 
-export function caseFacts(item,esc){
-  if(item?.fault && item.criterion)return txFacts(item,esc);
+export function caseFacts(item,esc,spec=javaSpec){
+  if(spec && item?.fault && item.criterion)return txFacts(item,esc,spec);
   if(!item?.function || !Array.isArray(item.args) || !Object.hasOwn(item,"expected"))return "";
   return `<dl class="ar-facts">
     <div><dt>调用函数</dt><dd><code>${esc(item.repo)}/service.py · ${esc(item.function)}</code></dd></div>
@@ -93,7 +117,7 @@ export function reviewPanel(req,rev,role,ui){
   const {esc,btn}=ui;
   const current=rev.number===req.active || rev.status==="draft" && rev.number===req.revisions.at(-1)?.number;
   const {status,criteria=[],cases=[]}=info;
-  const pending=status==="pending",approved=status==="approved",java=transactionPlan(info);
+  const pending=status==="pending",approved=status==="approved",tx=transactionSpec(info);
   const payload={requirement:req.id,version:rev.number};
   const canGenerate=current && info.can_generate===true && ui.canEdit() && !approved && status!=="generating";
   const generate=btn(cases.length?"重新生成":actions[status]||"生成验收用例","generate_acceptance_cases",
@@ -103,20 +127,20 @@ export function reviewPanel(req,rev,role,ui){
     "已固定验收用例。交付后可在测试页核对同一组提交的结果。" :
     pending ? "人工批准后才能按这些用例执行验收。" :
     status==="generating" ? "本机 Qwen 正在提取验收标准并生成用例，完成后会自动更新。" :
-    java ? "本机 Qwen 将为每项标准补齐 4 类故障用例。需负责人批准后才能执行。" :
+    tx ? `本机 Qwen 将为每项标准补齐 ${Object.keys(tx.boundaries).length} 类故障用例。需负责人批准后才能执行。` :
     "本机 Qwen 将根据需求原文生成输入和预期结果，复核后用于交付验收。");
   const rows=criteria.map(criterion=>{
-    const related=java ? cases.filter(c=>c.criterion===criterion.id):[];
-    const item=java ? related[0]:cases.find(r=>r.id===criterion.id);
+    const related=tx ? cases.filter(c=>c.criterion===criterion.id):[];
+    const item=tx ? related[0]:cases.find(r=>r.id===criterion.id);
     const call=related.length ? `<code>${esc(item.repo)} · ${esc(item.effect)} · ${related.length} 条</code>` : item ? `<code>${esc(item.repo)} · ${esc(item.function)}(…) → ${esc(json(item.expected))}</code>`:"";
     const line=`<span class="ar-id">${esc(criterion.id)}</span><span>${esc(criterion.text)}</span>`;
     const source=rev.source?.split(/\r?\n/)[criterion.line-1];
     const details=`<blockquote>第 ${esc(criterion.line)} 行 · ${esc(source||criterion.text)}</blockquote>`;
     return `<details data-release-evidence="plan-${esc(req.id)}-${rev.number}-${esc(criterion.id)}">
-      <summary>${line}${call}</summary>${details}${caseFacts(item,esc)}${related.length?boundaryList(related,esc):""}</details>`;
+      <summary>${line}${call}</summary>${details}${caseFacts(item,esc,tx)}${related.length?boundaryList(related,esc,tx):""}</details>`;
   }).join("");
   const statusText=Object.hasOwn(states,status)?states[status]:"待核对";
-  const roleTips=java?txTips:tips;
+  const roleTips=tx?.tips??tips;
   const hint=current && roleTips[role] ? roleTips[role]+" " : "";
   return `<section class="ar-plan" data-acceptance-plan="${esc(status)}" aria-label="业务验收用例" tabindex="-1">
     <header><div class="ar-heading">${icon}<h3>业务验收用例</h3><span class="ar-chip">${statusText}</span></div>
@@ -124,7 +148,7 @@ export function reviewPanel(req,rev,role,ui){
     <p class="ar-tip" aria-live="polite">${esc(hint+next)}</p>
     <div class="ar-meta"><span>需求 v${rev.number}</span><span>${criteria.length} 项标准</span><span>${cases.length} 条用例</span>
       ${info.generated_at?`<span>本机 Qwen · ${esc(ui.time(info.generated_at))}</span>`:""}</div>
-    ${java?`<div class="ar-scenario"><b>Java 事务验收</b>${Object.values(boundaries).map(([title])=>`<span>${title}</span>`).join("")}</div>`:""}
+    ${tx?`<div class="ar-scenario"><b>${tx.title}</b>${Object.values(tx.boundaries).map(([title])=>`<span>${title}</span>`).join("")}</div>`:""}
     ${reviewAudit(info,ui)}
     ${rows?`<div class="ar-list">${rows}</div>`:""}
   </section>`;
@@ -148,7 +172,7 @@ export function reviewPayload(info,decision,comment,rows){
   if(!note && decision==="reject")throw new Error("请填写退回原因。");
   if(note.length>500)throw new Error("复核意见不能超过 500 字。");
   if(transactionPlan(info)){
-    if(decision==="approve" && !completeMatrix(info.cases,info.criteria))
+    if(decision==="approve" && !completeMatrix(info.cases,info.criteria,info))
       throw new Error("边界用例缺失或重复，请退回重新生成。");
     return {requirement,version,token,decision,note,cases:info.cases};
   }
@@ -166,14 +190,14 @@ export function reviewPayload(info,decision,comment,rows){
 
 export function reviewBody(rev,info,{esc}){
   const lines=rev.source.split(/\r?\n/);
-  const java=transactionPlan(info);
-  const txReview=()=>`<p class="ar-help">逐条核对业务动作、仓库和原文单位。每项将执行 4 类故障，重试后数据库与接口沙箱应各生效一次。整组批准或填写原因退回。</p>
+  const tx=transactionSpec(info);
+  const txReview=()=>`<p class="ar-help">逐条核对业务动作、仓库和原文单位。每项将执行 ${Object.keys(tx.boundaries).length} 类故障，重试后${springPlan(info)?" MySQL ":"数据库"}与接口沙箱应各生效一次。整组批准或填写原因退回。</p>
     ${info.criteria.map(c=>{
       const items=info.cases.filter(item=>item.criterion===c.id);
       return `<fieldset class="ar-editor" data-case="${esc(c.id)}">
         <legend>${esc(c.id)} <span>原文 · 第 ${esc(c.line)} 行</span></legend>
         <p>${esc(lines[c.line-1]||c.text)}</p>
-        ${caseFacts(items[0],esc)}${boundaryList(items,esc)}
+        ${caseFacts(items[0],esc,tx)}${boundaryList(items,esc,tx)}
       </fieldset>`;
     }).join("")}`;
   return `<form data-form="acceptance-review" class="ar-form">
@@ -181,7 +205,7 @@ export function reviewBody(rev,info,{esc}){
       <p>需求 v${rev.number} · 本机 Qwen 生成 · ${info.cases.length} 条用例</p></div>
       <button type="button" class="btn light small" data-ar-close>关闭</button></header>
     <div class="ar-body">
-      ${java?txReview():`<p class="ar-help">请对照原文核对每条用例。输入参数按函数顺序填入数组，文本用英文双引号包围，如 <code>[12, "普通"]</code>。</p>
+      ${tx?txReview():`<p class="ar-help">请对照原文核对每条用例。输入参数按函数顺序填入数组，文本用英文双引号包围，如 <code>[12, "普通"]</code>。</p>
       ${info.cases.map(item=>`<fieldset class="ar-editor" data-case="${esc(item.id)}">
         <legend>${esc(item.id)} <span>原文 · 第 ${esc(item.line)} 行</span></legend>
         <p>${esc(lines[item.line-1]||item.label)}</p>

@@ -96,6 +96,8 @@ async function snapshot(page,name) {
   const both=async n=>Promise.all([saved(a,n),saved(b,n)]);
   phase="实时订阅与空闲流量";
   await Promise.all([a,b].map(page=>waitMode(page,"online")));
+  // A fresh profile can connect to the stream before the offline editor takes control.
+  await b.waitForFunction(()=>!!navigator.serviceWorker.controller);
   assert.equal(calls.filter(path=>path==="/api/document-events").length,2);
   await a.waitForTimeout(550);
   const last=calls.length;

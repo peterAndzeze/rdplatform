@@ -6,7 +6,8 @@ from contextlib import nullcontext
 from copy import copy, deepcopy
 
 from . import (business_repair, development, field_examples, java_sandbox, model_handoff_context,
-               model_transport, quality_scan, record_fields, repair_skills, transaction_cases)
+               model_transport, quality_scan, record_fields, repair_skills, spring_cases, spring_sandbox,
+               spring_service, transaction_cases)
 from .development import Development
 from .domain import PlatformError
 from .models import QWEN_ID, QWEN_MODEL, is_local
@@ -146,7 +147,7 @@ def propose_quality(model, requirement, base, files, *, authorize=None, skill=No
 
 def _transaction_plan(run):
     plan = (run.get("business_policy") or {}).get("plan", {})
-    return plan if plan.get("profile") == java_sandbox.PROFILE else None
+    return plan if plan.get("profile") in (java_sandbox.PROFILE, spring_cases.PROFILE) else None
 
 
 def _require_java_scope(plan, config):
@@ -154,10 +155,11 @@ def _require_java_scope(plan, config):
     if (model.get("id") != QWEN_ID or model.get("model") != QWEN_MODEL or model.get("destination") != "local"
             or model.get("transport") != "managed-qwen"):
         raise PlatformError("事务交付仅允许使用受管本机 Qwen。", 403)
+    path = spring_service.PATH if plan["profile"] == spring_cases.PROFILE else "Effect.java"
     entries = config.get("repositories") or []
     if ({e["repo"] for e in entries} != {c["repo"] for c in plan["cases"]}
-            or any(list(e["paths"]) != ["Effect.java"] for e in entries)):
-        raise PlatformError("事务交付每仓仅可授权 Effect.java，且须覆盖全部复核用例。", 403)
+            or any(list(e["paths"]) != [path] for e in entries)):
+        raise PlatformError(f"事务交付每仓仅可授权 {path}，且须覆盖全部复核用例。", 403)
 
 
 class ManagedDevelopment(Development):
@@ -165,6 +167,7 @@ class ManagedDevelopment(Development):
     _check_examples = False
     _iteration = None
     _business_repair = None
+    _spring_versions = None
 
     def _develop_repository(self, workspace, key, model, requirement, task, paths, dependencies, lock_fds,
                             require_current, candidate_write, authorize_model, approval, *, precheck_skill=None):
@@ -214,6 +217,9 @@ class ManagedDevelopment(Development):
     def _local_repair_proposal(self, model, requirement, base, files, original, require_current, authorize):
         if self._business_repair:
             require_current()
+            if self._business_repair.get("suite") == spring_cases.PROFILE:
+                return spring_cases.propose(model, requirement, files, authorize, failure=self._business_repair,
+                                            versions=self._spring_versions[requirement["repository"]])
             if self._business_repair.get("suite") == transaction_cases.PROFILE:
                 return transaction_cases.propose(model, requirement, files, original, authorize,
                                                  failure=self._business_repair)
@@ -241,7 +247,10 @@ class ManagedDevelopment(Development):
         config = Development.configure(scoped, workspace, run, payload, preview=preview)
         if plan := _transaction_plan(run):
             _require_java_scope(plan, config)
-            if not java_sandbox.available():
+            if plan["profile"] == spring_cases.PROFILE:
+                if not spring_sandbox.available():
+                    raise PlatformError("请检查 JDK、Spring Boot、MySQL 和 MockWebServer 受信依赖。", 503)
+            elif not java_sandbox.available():
                 raise PlatformError("事务验收需要 JDK 17 及以上和已校验的 H2 2.2.224，请先配置本机运行环境。", 503)
         return config
 
@@ -265,6 +274,12 @@ class ManagedDevelopment(Development):
         if scoped is self and (transaction or business or targets or fixes or snapshot.get("requirement", {}).get("quality_gate_feedback")):
             scoped = copy(self)
         if scoped is not self:
+            if transaction and transaction["profile"] == spring_cases.PROFILE:
+                project = snapshot["business_policy"]["project"]
+                scoped._spring_versions = {t["repo"]:spring_service.trusted_versions(workspace, project, t["repo"])
+                                           for t in tasks}
+                if spring_service.trust_digest(scoped._spring_versions) != transaction["service_pins_sha256"]:
+                    raise PlatformError("Spring 服务登记已变化，需重新复核。", 409)
             scoped._business_repair = snapshot["repair"]["failure"] if business else None
             scoped._record_targets = None if business else targets
             skill = (snapshot.get("repair") or {}).get("skill", {})
@@ -280,6 +295,9 @@ class ManagedDevelopment(Development):
                     cases = [c for c in transaction["cases"] if c["repo"] == repo]
                     request = {"repository": repo, "approved_cases": cases, "source": cases[0]["label"]}
                     if proposal in (development.propose, model_handoff_context.propose):
+                        if transaction["profile"] == spring_cases.PROFILE:
+                            return spring_cases.propose(model, request, files, candidate_write,
+                                                        versions=scoped._spring_versions[repo])
                         return transaction_cases.initial(model, request, files, candidate_write)
                     return proposal(model, request, base, files, authorize=candidate_write)
                 if is_local(model) and requirement.get("repository") in aliases and isinstance(requirement.get("source"), str):

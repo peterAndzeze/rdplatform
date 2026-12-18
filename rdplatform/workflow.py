@@ -1213,6 +1213,8 @@ class Dispatcher:
         if business_failed:
             reason = business_gates.FAILED if receipt else business_gates.INVALID
             run.update(status="tracked_failed", validation_error=reason)
+            if not receipt and isinstance(outcome, dict) and outcome.get("sandbox_error"):
+                reason = outcome["sandbox_error"]
             self._block(state, run, step, reason, employee)
             self._queue_repair(db, state, run, step, business_gates.failure(run) if receipt else None, employee)
             template_improvements.reconcile(state, access.project_for_run(state, run))
@@ -1482,6 +1484,8 @@ class Dispatcher:
         if business and group and (outcome.get("integration") or {}).get("passed"):
             try:
                 outcome["business_gate"] = business_gates.evaluate(self.tracked, job.workspace, job.snapshot, is_current)
+            except business_gates.spring_sandbox.ProbeUnavailable as error:
+                outcome.update(business_gate=None, sandbox_error=str(error))
             except PlatformError:
                 # Preserve the template receipts, but never infer business success or a repair from runner errors.
                 outcome["business_gate"] = None

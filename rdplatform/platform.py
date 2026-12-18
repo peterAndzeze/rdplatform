@@ -333,7 +333,7 @@ class Platform:
                             repo["baseline"] = "本地 Git 已绑定"
         for key, req in requirements.items():
             product_project = projects[req["project"]]
-            if (product_project["mode"] == "new" and product_project.get("delivery_repositories_accessible")
+            if (product_project.get("delivery_repositories_accessible")
                     and req.get("revisions")):
                 requirements[key] = {**req, "revisions": [
                     business_gates.revision_view(state, actor, req, revision) for revision in req["revisions"]]}
@@ -915,7 +915,7 @@ class Platform:
                 raise PlatformError("已有交付使用另一份固定设计", 409)
             return run
         design = requirement_design.for_delivery(state, req, payload)
-        if req.get("active") is not None and state["projects"][req["project"]].get("mode") == "new":
+        if req.get("active") is not None:
             selected = ([task["repo"] for task in design["tasks"]] if design is not None
                         else access.project_repositories(state["projects"][req["project"]]))
             business_gates.require_approval(state, req, selected, design)

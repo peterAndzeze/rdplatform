@@ -111,7 +111,7 @@
   .ar-body {overflow:visible}
 }
 
-/* A signed transaction plan always keeps all four tests beside its original rule. */
+/* A signed transaction plan always keeps all boundary tests beside its original rule. */
 .ar-scenario {
   display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:12px;
   font-size:13px; color:#405577;
@@ -159,4 +159,17 @@
     border-top:1px solid var(--edge); padding:10px 5px;
   }
   .dialog .form:has([name=source_paths][readonly])>.actions .btn {flex:1; min-height:42px}
+}
+
+/* Keep the full repository path readable when a service has a nested source tree. */
+.ar-tx-facts div:first-child {flex:0 1 auto;max-width:100%}
+.ar-tx-facts dd {overflow-wrap:anywhere}
+.ar-tx-facts dd code {font-size:12px}
+.dialog .form [name=source_paths][readonly] {
+  field-sizing:content; max-height:34dvh; white-space:pre-wrap; overflow-wrap:anywhere;
+}
+@media(max-width:660px) {
+  .ar-tx-facts div:first-child {flex-basis:100%}
+  .ar-form .ar-body {padding-inline:11px}
+  .ar-editor .ar-tx-facts {padding:8px 10px}
 }

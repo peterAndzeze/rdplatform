@@ -19,8 +19,8 @@ import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
 import {workspaceShell, icon, contextProject, openNavigator, bindSections} from "./workspace.js";
 import {spacePage, spaceContext, spaceLink, mountSpace, productTrail} from "./product-space.js";
-import {openReview,requiresCases,reviewPanel,transactionPaths,transactionPlan} from "./acceptance-review.js";
-import {businessFailure,gateBadge,gatePanel,gateSummary,holdsCompletion} from "./business-gate.js";
+import {openReview,requiresCases,reviewPanel,transactionPaths,transactionPlan,transactionSpec,springPlan} from "./acceptance-review.js";
+import {businessFailure,filterScenarios,gateBadge,gatePanel,gateSummary,holdsCompletion} from "./business-gate.js";
 import {renderJourney, bindJourney} from "./journey.js";
 import {searchable, filterList, deliverySections} from "./navigation.js";
 import {catalogPanel, mergeDependencies} from "./service-catalog.js";
@@ -720,7 +720,7 @@ function workflowCard(run) {
     const owner = isOwner() && run.status !== "superseded";
     const eligible = owner && modelDevelopmentAction(run);
     const project = data.projects[data.requirements[run.requirement]?.project];
-    const missingGrants = owner && project?.mode === "new" && !Object.keys(data.access?.grants?.[project.id]?.employee ?? {}).length;
+    const missingGrants = owner && (project?.mode === "new" || springPlan(run.business_gate?.plan)) && !Object.keys(data.access?.grants?.[project.id]?.employee ?? {}).length;
     const employeeSetup = missingGrants ? `<p>此项目还没有 AI 员工的仓库授权。</p>
       ${data.agents.length ? btn("配置项目权限", "ui:manage_project_access", {project: project.id}, "small") :
         link("配置 AI 员工", "employees", "small")}` : "";
@@ -728,7 +728,7 @@ function workflowCard(run) {
     const defaultModel = localDevelopmentModels(run).find((item) => item.id === data.default_development_model);
     const readiness = eligible ? `<p class="lead">${defaultModel
       ? `默认开发模型 · ${esc(defaultModel.label)}（本机）。本地模型不可用时暂停开发。`
-      : tx?"请先配置受管本机 Qwen，再启动 Java 事务验收。":"本地默认模型尚未配置。"}</p>` : "";
+      : tx?`请先配置受管本机 Qwen，再启动 ${transactionSpec(run.business_gate.plan).title}。`:"本地默认模型尚未配置。"}</p>` : "";
     return card("岗位接力", `<ol class="ws-roles">${["产品","业务系统开发","研发","测试"].map((role,i)=>`<li><b>${i+1}</b>${role}</li>`).join("")}</ol>` + employeeSetup + readiness,
       `<div class="actions">${btn("启动岗位接力", "start_workflow", {run: run.key, ...templateLaunchPreview(run)}, eligible && defaultModel ? "" : "primary", owner && !tx)}
       ${btn("启动模型开发", "ui:model_development", {run: run.key}, "primary", eligible && !!defaultModel)}</div>`);
@@ -2099,6 +2099,8 @@ function render({followCapabilityLink = false} = {}) {
   const reviewsOpen = app.querySelector("[data-review-summary]")?.open;
   const revealFailures = followCapabilityLink && activeElement?.classList.contains("dm-cause");
   const workbenchFilter = activeElement?.dataset.workbenchFilter;
+  const scenarioFilters = new Map(Array.from(app.querySelectorAll("[data-bg-filter]"),
+    select=>[select.dataset.bgFilter,{mode:select.value,focused:select===activeElement}]));
   const detailRows = "[data-improvement-child], [data-template-change], [data-precheck-evaluation], [data-precheck-skill], [data-issue-diff], [data-release-evidence]";
   const detailId = element => element.dataset.improvementChild ?? element.dataset.templateChange ??
     element.dataset.precheckEvaluation ?? element.dataset.precheckSkill ?? element.dataset.issueDiff ??
@@ -2157,6 +2159,14 @@ function render({followCapabilityLink = false} = {}) {
       getWorkspace:()=>api("/api/workspace"),
       api: async (action, payload) => (await api("/api/actions", {action, payload})).result,
     });
+  }
+  for (const select of app.querySelectorAll("[data-bg-filter]")) {
+    const saved=scenarioFilters.get(select.dataset.bgFilter);
+    if(saved?.mode && Array.from(select.options).some(o=>o.value===saved.mode)){
+      select.value=saved.mode;
+      filterScenarios(select);
+    }
+    if(saved?.focused)select.focus({preventScroll:true});
   }
   for (const element of app.querySelectorAll(detailRows)) {
     const key = detailId(element);
@@ -2317,7 +2327,7 @@ function modelScopeFields(run, frozen) {
   const edges = requirementDesignDependencies(frozen?.repositories ?? run.requirement_design?.tasks);
   const hint = multi ? "每行填 仓库:文件路径" : "每行一个现有仓库文件";
   return `<p class="body-text">交付仓库 · ${esc(run.tasks.map((task) => task.repo).join("、"))}</p>
-    ${fixedPaths?'<p class="micro">Java 事务验收只授权当前各仓的 Effect.java。测试程序与沙箱配置不可修改。</p>':""}
+    ${fixedPaths?`<p class="micro">${transactionSpec(run.business_gate.plan).title}仅授权下列服务文件，测试程序与沙箱配置不可修改。</p>`:""}
     <label>授权文件<textarea name="source_paths" maxlength="${multi ? 16000 : 3000}" required placeholder="${hint}"${fixedPaths?' readonly rows="'+Math.min(run.tasks.length,8)+'"':""}>${esc(fixedPaths??paths?.join("\n"))}</textarea></label>
     ${multi ? `<label>${run.requirement_design ? "冻结仓库依赖" : "仓库依赖"}<textarea name="dependencies" maxlength="4000"
       placeholder="每行填 下游仓库:上游仓库"${run.requirement_design ? " readonly" : ""}>${esc(edges)}</textarea></label>` : ""}`;
@@ -2385,7 +2395,8 @@ function modelDialog(name, payload) {
       `<label>开发模型<select name="development_model" required>${selected ? "" : '<option value="">选择本地模型</option>'}${options}</select></label>
       ${modelScopeFields(run, frozen)}
       ${tx?"":reuseOption(run, {esc, prior})}
-      <p>${tx?"本机 Qwen 依据本仓的验收标准和边界用例生成事务策略，失败时按回执返修。":
+      <p>${springPlan(run.business_gate?.plan)?"本机 Qwen 按复核用例修改服务代码。测试岗在独立 Spring Boot 进程核对 MySQL 和接口沙箱，失败时按回执返修。":
+        tx?"本机 Qwen 依据本仓的验收标准和边界用例生成事务策略，失败时按回执返修。":
         "本地模型会收到已确认的需求及所列源码文件。"+(run.tasks.length > 1 ? "下游仓库还可读取已通过检查且获授权的上游变更。" : "")}本地模型不可用时暂停开发。</p>
       ${launch.fields}`, launch.payload, retry ? "重试" : "启动");
     const form = document.querySelector("#dialog form");
@@ -3272,6 +3283,7 @@ app.addEventListener("input", (event) => {
 });
 
 app.addEventListener("change", (event) => {
+  if(event.target.matches("[data-bg-filter]"))return filterScenarios(event.target);
   if (event.target.id==="team-product") {
     location.hash=teamRoute(event.target.value);
     return;

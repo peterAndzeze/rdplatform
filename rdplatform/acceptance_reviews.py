@@ -7,7 +7,7 @@ import json
 from time import time
 from uuid import uuid4
 
-from . import access, acceptance_examples as examples, development, maintenance, models, transaction_cases
+from . import access, acceptance_examples as examples, development, maintenance, models, spring_cases, transaction_cases
 from .domain import PlatformError, activity, entity, now
 
 GENERATE = "generate_acceptance_cases"
@@ -20,6 +20,8 @@ STALE = "验收依据已变化，请刷新当前版本后重新核对。"
 
 
 def adapter(source):
+    if spring_cases.declared(source):
+        return spring_cases
     return transaction_cases if transaction_cases.declared(source) else examples
 
 
@@ -41,18 +43,33 @@ def _row(state, req, rev):
     return None
 
 
+def _service_pins(state, req, repos):
+    service = spring_cases.spring_service
+    return service.trust_digest({repo:service.trusted_versions(state["workspace"], req["project"], repo)
+                                 for repo in repos})
+
+
 def _scope(state, req, rev):
     project = state["projects"][req["project"]]
     link = state.get("document_links", {}).get(_key(req, rev)) or {}
     engine = adapter(rev["source"])
+    repos = list(access.project_repositories(project))
+    runtime = engine.SCRIPT
+    if engine is spring_cases:
+        runtime = [runtime, _service_pins(state, req, repos)]
     return _hash([state["workspace"], req["project"], req["id"], rev["number"], rev["source"],
                   [link.get(k) for k in ("document", "version", "digest", "source_sha256")],
-                  list(access.project_repositories(project)), engine.PROFILE, engine.SCRIPT])
+                  repos, engine.PROFILE, runtime])
 
 
 def _inputs(state, req, rev):
     project = state["projects"][req["project"]]
-    if project.get("mode") != "new" or req.get("sample") or not isinstance(rev.get("source"), str):
+    if req.get("sample") or not isinstance(rev.get("source"), str):
+        return [], ""
+    if spring_cases.declared(rev["source"]):
+        if project.get("mode") != "existing":
+            return [], "Spring Boot 事务验收需要从已有业务接入独立 Git 仓库。"
+    elif project.get("mode") != "new":
         return [], ""
     try:
         return adapter(rev["source"]).criteria(rev["source"]), ""
@@ -84,11 +101,12 @@ def _approved(state, req, rev):
     engine = adapter(rev["source"])
     try:
         cases = engine.validate(rev["source"], list(repos), row["cases"])
-        if engine is transaction_cases and _hash(cases) != _hash(row["candidate"]):
+        if engine in (transaction_cases, spring_cases) and _hash(cases) != _hash(row["candidate"]):
             return None
     except (KeyError, ValueError, TypeError, PlatformError):
         return None
-    return dict(profile=engine.PROFILE, cases=deepcopy(cases), script_sha256=engine.SCRIPT, blocked="",
+    pins = {"service_pins_sha256": _service_pins(state, req, repos)} if engine is spring_cases else {}
+    return dict(profile=engine.PROFILE, cases=deepcopy(cases), script_sha256=engine.SCRIPT, blocked="", **pins,
                 review_sha256=row["token"], reviewer=row["reviewer"], reviewed_at=row["reviewed_at"])
 
 
@@ -256,7 +274,7 @@ def review(platform, actor, payload):
         if decision == "approve":
             engine = adapter(rev["source"])
             submitted = payload.get("cases", cases)
-            if engine is transaction_cases and _hash(submitted) != _hash(cases):
+            if engine in (transaction_cases, spring_cases) and _hash(submitted) != _hash(cases):
                 raise PlatformError("事务边界须整组复核，修改请退回并重新生成。", 409)
             cases = engine.validate(rev["source"], repos, submitted)
         reviewed = dict(prior, cases=deepcopy(cases), candidate=prior["cases"], candidate_token=prior["token"],
