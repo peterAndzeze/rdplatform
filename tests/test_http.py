@@ -37,6 +37,17 @@ class HttpTests(unittest.TestCase):
         with self.get("/app.js") as js:
             self.assertIn("javascript", js.headers["Content-Type"])
 
+    def test_public_shell_serves_navigation_and_flow_assets_without_a_session(self):
+        with self.get("/doc-shell.html") as page:
+            html = page.read().decode()
+        for module in ("workspace", "journey"):
+            self.assertIn(f'/{module}.css', html)
+            for extension, mime in (("js", "javascript"), ("css", "text/css")):
+                with self.get(f"/{module}.{extension}") as resource:
+                    self.assertIn(mime, resource.headers["Content-Type"])
+                    self.assertFalse(resource.headers.get("Set-Cookie"))
+                    self.assertTrue(resource.read())
+
     def test_api_requires_authentication_and_filters_workspace(self):
         with self.assertRaises(HTTPError) as denied:
             self.get("/api/workspace")

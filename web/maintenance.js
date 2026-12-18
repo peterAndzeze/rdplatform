@@ -6,8 +6,23 @@ export function loginCard(config, {expired, failed}, {esc}) {
   const message = failed ? "企业登录未完成。请重试或联系管理员检查账号授权。" :
     expired ? "会话已失效，请重新登录。" : "";
   return `<main class="session-login">
-    <section class="card" aria-labelledby="login-heading">
-      <span class="mark" aria-hidden="true">AI</span>
+    <div class="ws-welcome">
+      <section class="ws-intro" aria-label="平台介绍">
+        <div><img width="38" height="38" src="/mark.svg" alt="">AI 研发平台</div>
+        <p>从一份需求，到团队交付。</p>
+        <div class="ws-diagram" aria-hidden="true">
+          <svg viewBox="0 0 360 220" fill="none" preserveAspectRatio="none">
+            <path d="M72 30h85q23 0 23 24v112q0 24 24 24h86M72 190h85q23 0 23-24V54q0-24 24-24h86"
+              stroke="#aab2fa" stroke-width="2" stroke-dasharray="4 5"/>
+            <circle cx="180" cy="110" r="53" stroke="#d2d6ff"/>
+            <circle cx="180" cy="110" r="41" fill="#e0e4ff" stroke="#c5c7fc"/>
+          </svg>
+          <img src="/mark.svg" width="55" height="55" alt="">
+          <span>需求分析</span><span>产品设计</span><span>跨仓开发</span><span>联调测试</span>
+        </div>
+      </section>
+      <section class="card" aria-labelledby="login-heading">
+      <img class="ws-signin-mark" alt="" src="/mark.svg" width="40" height="40">
       <h1 id="login-heading">登录 AI 研发平台</h1>
       ${message ? `<p class="login-alert" role="alert">${message}</p>` : ""}
       ${enterprise ? `<div class="login-provider">
@@ -18,7 +33,7 @@ export function loginCard(config, {expired, failed}, {esc}) {
         <label>访问令牌<input type="password" name="token" autocomplete="off" required></label>
         <button class="btn ${enterprise ? "" : "primary"}" type="submit">进入工作台</button>
       </form>
-    </section>
+    </section></div>
   </main>`;
 }
 

@@ -17,7 +17,9 @@ import {accessDialog, approvedTestRelease, grantPayload, managedBaselineActions,
 import {mountTeam, productField, reviewNotices, teamContext, teamDialog, teamPage, teamRoute} from "./teams.js";
 import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
-import {navIcon, searchable, filterList, deliverySections} from "./navigation.js";
+import {workspaceShell, icon, contextProject, openNavigator, bindSections} from "./workspace.js";
+import {renderJourney, bindJourney} from "./journey.js";
+import {searchable, filterList, deliverySections} from "./navigation.js";
 import {catalogPanel, mergeDependencies} from "./service-catalog.js";
 import {bindServiceMap, serviceMapPanel} from "./service-map.js";
 import {crossRetestPanel, retestActions} from "./cross-retest.js";
@@ -130,6 +132,8 @@ const testDeployPolicyLabels = {
 const app = document.getElementById("app");
 const notification = document.getElementById("notification");
 let data;
+let collapsedSidebar=false;
+let focusedDelivery=null;
 let selectedRequirement = "REQ-042";
 let selectedVersion = null;
 let selectedRun = null;
@@ -258,7 +262,7 @@ function next(run, req) {
 
 function flow(run) {
   const stages = ["需求确认", "多仓变更", "模型接力", "联调验收", "发布验证", "能力进化"];
-  const phase = {ready: 2, paused: 2, ready_for_tests: 3, validated: 4, partial: 4, released: 5}[run?.status] ?? 1;
+  const phase = !run ? 1 : {ready: 2, paused: 2, ready_for_tests: 3, validated: 4, partial: 4, released: 5}[run?.status] ?? 1;
   return `<div class="steps">${stages.map((name, i) => `<div class="step ${i < phase ? "done" : i === phase ? "current" : ""}">
     <i aria-hidden="true">${i < phase ? "✓" : i + 1}</i>${name}</div>`).join("")}</div>`;
 }
@@ -309,29 +313,43 @@ function caseDashboard() {
   const run = caseRuns.sort((a, b) => b.version - a.version)[0];
   const status = next(run, req);
   const targets = new Set([req?.id, data.evolution?.id, ...caseRuns.map((item) => item.key)]);
-  const stats = [
-    ["已确认需求", req?.active ? 1 : 0, "▤", "可查业务版本"],
-    ["交付仓库", run?.tasks.length ?? 0, "◇", "按需求版本绑定"],
-    ["业务验收", `${run?.tests.filter((x) => x.passed).length ?? 0}/6`, "✓", "门店订单场景"],
-    ["能力候选", data.evolution ? 1 : 0, "✧", data.evolution?.active_version === "v1" ? "已有启用版本" : "独立评测后启用"],
+  const reqPath=req ? "requirements/"+encodeURIComponent(req.id)+"/"+req.revisions.at(-1).number : "requirements";
+  const runPath=run?"delivery/"+encodeURIComponent(run.key):"delivery";
+  const stats=[
+    ["确认版本",req?.active?"v"+req.active:"待确认","requirements",reqPath],
+    ["交付仓库",run?.tasks.length??0,"delivery",runPath],
+    ["业务验收",`${run?.tests.filter(x=>x.passed).length??0}/6`,"metrics",runPath],
+    ["能力候选",data.evolution?1:0,"capability","capability"]
   ];
-  return heading("交付工作台", entry("home")[2],
-    link("真实工作台", "home/project/all/all") + link("打开交付中心", "delivery")) +
-    `<div class="metrics">${stats.map(([label, value, icon, foot]) => `<section class="card metric">
-      <div><span>${label}</span><h2>${esc(value)}</h2><p class="micro">${foot}</p></div><span class="metric-icon" aria-hidden="true">${icon}</span></section>`).join("")}</div>
-    <div class="grid-two">
-      <div class="stack">
-        ${req ? `<section class="hero"><div class="hero-body"><div class="actions">${badge("REQ-042")} ${badge(`需求 v${req.active}`)}</div>
-          <h2>${esc(req.title)}</h2><p class="lead">${esc(status.detail)}</p></div><div class="actions">${status.button ?? ""} ${link("查看需求", "requirements", "light")}</div></section>`
-          : card("项目接入", empty(status.detail), btn("接入项目", "ui:project", {}, "primary", canEdit()))}
-        ${card("交付路径", flow(run))}
-        ${card("仓库任务", repoTable(run), link("查看证据", "delivery", "small"))}
-      </div>
-      <div class="stack">
-        ${card("模型接力", modelStatus(run), badge("离线演练"))}
-        ${card("最近动态", timeline(data.activity.filter((event) => targets.has(event.target))))}
+  return heading("交付工作台","门店订单演练 · 使用隔离数据和模拟模型",link("真实工作台","home/project/all/all")+link("打开交付中心",runPath))+
+    `<div class="ws-sample stack">
+      ${req?`<section class="ws-sample-feature">
+        <div class="ws-sample-lead"><div><div class="actions">${badge("REQ-042")}${badge("需求 v"+req.revisions.at(-1).number)}</div>
+          <h2>${esc(req.title)}</h2><p>${esc(status.detail)}</p></div>
+          <div class="actions">${status.button??""}${link("查看需求",reqPath)}</div></div>
+        ${flow(run)}
+      </section>`:card("项目接入",empty(status.detail),btn("接入项目","ui:project",{},"primary",canEdit()))}
+      <div class="ws-figures">${stats.map(([label,value,glyph,path])=>`<a href="#${path}">${icon(glyph)}<span>${label}</span><strong>${esc(value)}</strong></a>`).join("")}</div>
+      <div class="grid-two">
+        <div class="stack">${card("仓库任务",repoTable(run),link("查看证据",runPath,"small"))}
+          ${card("最近动态", timeline(data.activity.filter((event)=>targets.has(event.target))))}</div>
+        ${card("模型接力",modelStatus(run),badge("离线演练"))}
       </div>
     </div>`;
+}
+
+function journey(req,version,run,initialSection) {
+  const page=currentPage();
+  const parts=pathParts();
+  return renderJourney(data,{page,requirement:req.id,version,run:run?.key,
+    section:parts[2]==="section"?parts[3]:initialSection,
+    hash:initialSection && !parts[2]?location.hash+"/section/"+initialSection:location.hash,
+    scenario:page==="requirements"?parts[4]:page==="task"?parts[3]:parts[2]}, {esc});
+}
+
+function casePageUI(run) {
+  const ui=caseUI();
+  return {...ui,heading:(...args)=>heading(...args)+journey(data.requirements[run.requirement],run.version,run)};
 }
 
 function caseUI() {
@@ -347,9 +365,9 @@ function requirementVersion(req, number) {
 function requirements() {
   const [, requested, version, ...route] = pathParts();
   const req = requirement();
-  const actions = link("业务项目", "projects") +
+  const actions = (req ? '<button class="btn" type="button" data-find data-requests>切换需求</button>' : "") + link("业务项目", "projects") +
     (data.github_issues?.can_manage && data.github_issues.sources.length ? link("GitHub Issues", "projects/github-issues") : "") +
-    btn("新建需求", "ui:create", {}, "primary", canEdit() && !!Object.keys(data.projects).length);
+    btn("新建需求", "ui:create", {}, "primary", !req && canEdit() && !!Object.keys(data.projects).length);
   if (requested && !Object.hasOwn(data.requirements, requested)) {
     return heading("需求中心", "需求不存在或超出当前范围", actions) + empty("可从需求中心选择当前空间的其他需求。");
   }
@@ -360,7 +378,7 @@ function requirements() {
       empty("此版本未录入当前工作空间。");
   }
   const latest = req.revisions.at(-1);
-  const rev = requirementVersion(req, version);
+  const rev = requirementVersion(req, version ?? (requested ? req.revisions.at(-1).number : undefined));
   const routeKey = encodeURIComponent(req.id);
   const anchor = `requirements/${routeKey}/${rev.number}`;
   const isCase = req.sample && (rev.number === 1 || rev.number === 2 && data.case_catalog);
@@ -411,7 +429,8 @@ function requirements() {
       <a href="#requirements/${encodeURIComponent(item.id)}"${item.id === req.id ? ' aria-current="true"' : ''}>${esc(item.title)}</a>
       <p class="micro">${esc(item.id)} · ${item.active ? "有效 v" + item.active : "待确认"}</p></div>`).join("")));
   return heading(req.title, `${req.id} · ${project?.name ?? ""} · 需求 v${rev.number}`, actions) +
-    `<div class="stack">
+    journey(req,rev.number,run) +
+    `<div class="stack requirement-detail">
       ${card("需求版本", `<div class="actions">${versions}</div><div class="actions lead">
         ${isCase && rev.number === 2 ? link("对比 v1 和 v2", anchor + "/versions") +
           link("查看 AC-03", anchor + "/scenarios/AC-03") : ""}${revision}${classify}${confirm}${design}${serviceMapEntry(project)}${writeDoc}${outputs}${start}</div>${setupMessage}
@@ -420,7 +439,7 @@ function requirements() {
         badge(rev.status), (req.active ? `当前已确认版本 v${req.active}` : "等待产品确认") +
           (rev.work_type ? ` · ${workTypes[rev.work_type]}` : ""))}
       ${documentOrigin(data, req.id, rev.number, run, {esc,time,showAnalysis:true})}
-      ${completionCard(run, caseUI())}
+      ${run?.completion?.confirmation || run?.completion?.current || run?.completion?.history?.length ? completionCard(run, caseUI()) : ""}
       ${githubIssueEvidence(data, req.id, caseUI(), rev.number)}
       <div class="requirement-summary"><div>${isCase ? caseRequirement(data, req, rev, run, route, casePreview, caseControls) : generic}</div>${list}</div>
     </div>`;
@@ -446,7 +465,7 @@ function projects() {
     const team=index===0 && data.product_teams?.find(t=>t.projects.includes(project.id));
     const controls = (team ? link("产品团队",teamRoute(team.id),"small") : "") + catalog + (index === 0 ? serviceMapEntry(project) : "") + intake + download;
     const restored = recovery && data.recovery.project === project.id;
-    return [`<span>${esc(project.name)}</span>${controls ? `<div class="actions">${controls}</div>` : ""}`,
+    return [`<span${index===0?` id="project-${esc(project.id)}"`:""}>${esc(project.name)}</span>${controls ? `<div class="actions">${controls}</div>` : ""}`,
       project.mode === "new" ? "从模板创建" : "接入已有业务",
       `${esc(repo.name)}${repo.binding_status ? `<small>${esc(repo.binding_status)}</small>` : ""}`,
       esc(snapshot?.branch || repo.branch), /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(baseline) ? shortVersion(baseline) : esc(baseline),
@@ -691,8 +710,8 @@ function workflowCard(run) {
     const readiness = eligible ? `<p class="lead">${defaultModel
       ? `默认开发模型 · ${esc(defaultModel.label)}（本机）。本地模型不可用时暂停开发。`
       : "本地默认模型尚未配置。"}</p>` : "";
-    return card("岗位接力", empty("启用后，平台会按产品、业务系统开发、研发、测试的顺序派发和接单。") + employeeSetup + readiness,
-      `<div class="actions">${btn("启动岗位接力", "start_workflow", {run: run.key, ...templateLaunchPreview(run)}, "", owner)}
+    return card("岗位接力", `<ol class="ws-roles">${["产品","业务系统开发","研发","测试"].map((role,i)=>`<li><b>${i+1}</b>${role}</li>`).join("")}</ol>` + employeeSetup + readiness,
+      `<div class="actions">${btn("启动岗位接力", "start_workflow", {run: run.key, ...templateLaunchPreview(run)}, eligible && defaultModel ? "" : "primary", owner)}
       ${btn("启动模型开发", "ui:model_development", {run: run.key}, "primary", eligible && !!defaultModel)}</div>`);
   }
   const stages = (steps) => table(["岗位", "接单员工", "状态", "处理记录"], steps.map((step) => [
@@ -1219,8 +1238,11 @@ function trackedDetails(run) {
       ${pre(task.change.diff)}
       ${task.change.diff_truncated ? '<p class="micro">仅展示前 24,000 个字符。</p>' : ""}</details>`).join("");
   const source = data.projects[req.project]?.mode === "new" ? "托管 Git 仓库" : "已登记 Git 仓库";
-  return heading("交付中心", req.title, validate + link("查看本轮需求", `requirements/${encodeURIComponent(req.id)}/${run.version}`) +
+  const startWithTeam=readTest && run.status!=="superseded" && !run.tasks.some(t=>t.change) &&
+    (isOwner() || run.workflow?.status==="active");
+  return heading("交付中心", req.title+" · "+req.id+" · v"+run.version, validate + link("查看本轮需求", `requirements/${encodeURIComponent(req.id)}/${run.version}`) +
     btn("回到交付列表", "ui:close_tracked")) +
+    journey(req,run.version,run,startWithTeam?"workflow":"overview") +
     deliverySections(run.key, [
       ["overview", "提交与需求", `${completionCard(run, caseUI())}
       ${documentOrigin(data, req.id, run.version, run, {esc,time})}
@@ -1252,7 +1274,7 @@ function trackedDetails(run) {
       ${templateImprovementCard(run, {esc, btn, card, empty, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}
       ${knowledgeEvolutionCard(run, {esc, btn, card, empty, time, canEdit: canEdit(), isOwner: isOwner(), actor: data.actor.id})}`.trim()],
       ["history", "交付列表", trackedLinks()],
-    ], pathParts()[2] === "section" ? pathParts()[3] : null);
+    ], pathParts()[2] === "section" ? pathParts()[3] : null, startWithTeam ? "workflow" : "overview");
 }
 
 function delivery() {
@@ -1266,7 +1288,7 @@ function delivery() {
   const tracked = trackedLinks();
   if (!run) return heading("交付中心", entry("delivery")[2], status.button ?? "") +
     `<div class="stack">${tracked}${card(req?.title ?? "尚无演练交付", empty(status.detail))}</div>`;
-  return caseDelivery(data, run, caseUI(), focusedCase) + (key ? "" : `<div class="lead">${tracked}</div>`);
+  return caseDelivery(data, run, casePageUI(run), focusedCase) + (key ? "" : `<div class="lead">${tracked}</div>`);
 }
 
 function unavailableDelivery() {
@@ -1276,14 +1298,14 @@ function unavailableDelivery() {
 function task() {
   const [, key, id, scenario] = pathParts();
   const run = data.runs[key];
-  return run && run.kind !== "tracked" ? caseTask(data, run, id, scenario, caseUI()) : unavailableDelivery();
+  return run && run.kind !== "tracked" ? caseTask(data, run, id, scenario, casePageUI(run)) : unavailableDelivery();
 }
 
 function release() {
   const [, key, scenario] = pathParts();
   const run = data.runs[key];
   return run && run.kind !== "tracked" && runPermission(data, run, "test", "read")
-    ? caseRelease(data, run, scenario, caseUI()) : unavailableDelivery();
+    ? caseRelease(data, run, scenario, casePageUI(run)) : unavailableDelivery();
 }
 
 function knowledge() {
@@ -1377,17 +1399,26 @@ function employees() {
   const configure = btn("配置默认岗位", "configure_employees", {}, "primary", isOwner() && !configured);
   return heading("AI 员工", entry("employees")[2], configure + link("查看能力中心", "capability")) +
     `<div class="stack">${employeeDispatch(deliveries)}
-    ${data.agents.length ? `<div class="grid-two">${data.agents.map((person) => {
-      const tasks = deliveries.flatMap((run) => run.workflow.stages.filter((step) =>
-        step.assignee?.name === person.name && step.assignee.role === person.role).map((step) =>
-        `<li><a href="#delivery/${encodeURIComponent(run.key)}">${esc(data.requirements[run.requirement].title)}</a>
-          · v${run.version} · ${badge("flow_" + step.status)}</li>`));
-      return card(person.name, `<div class="rail-item"><h3>Soul</h3><p>${esc(person.soul)}</p></div>
-        <div class="rail-item"><h3>岗位 Skill</h3><p>${esc(person.skill)}</p></div>
-        <div class="rail-item"><h3>岗位任务</h3>
-          ${tasks.length ? `<ul>${tasks.join("")}</ul>` : "<p>暂无接单记录。</p>"}</div>
-        <div class="rail-item"><h3>自主探索</h3><p>按命名空间策略使用交付证据和探索预算。</p></div>`, badge(person.role));
-    }).join("")}</div>` : card("员工目录", empty("当前命名空间暂无 AI 员工。"))}</div>`;
+    ${data.agents.length ? searchable("people-query","查找 AI 员工、岗位或负责的需求",
+      `<div class="employee-grid">${data.agents.map((person) => {
+        const tasks=deliveries.flatMap(run=>run.workflow.stages.filter(step=>
+          step.assignee?.name===person.name && step.assignee.role===person.role).map(step=>({run,step})));
+        const active=tasks.filter(({step})=>!["completed","superseded"].includes(step.status));
+        const links=tasks.map(({run,step})=>`<li><a href="#delivery/${encodeURIComponent(run.key)}/section/workflow">
+          ${esc(data.requirements[run.requirement]?.title || run.requirement)} · v${run.version}</a>
+          ${badge("flow_"+step.status)}</li>`);
+        const style=roles.indexOf(person.role);
+        return `<section class="card employee-profile" data-list-row="${esc(person.name)}" data-position="${style}">
+          <header><span class="employee-icon">${icon(["requirements","delivery","capability","metrics"][style] || "employees")}</span>
+          <div><h2>${esc(person.name)}</h2><small>${esc(person.role)}</small></div>
+          <span class="employee-load">${active.length?`${active.length} 项跟进中`:"暂无待办"}</span></header>
+          <p>${esc(person.skill)}</p>
+          ${links.length?`<div class="employee-work"><h3>岗位任务 · ${links.length}</h3><ul>${links.join("")}</ul></div>`:""}
+          <details><summary>工作原则与自主探索</summary>
+            <h3>Soul</h3><p>${esc(person.soul)}</p>
+            <h3>自主探索</h3><p>按命名空间策略使用交付证据和探索预算。</p></details>
+        </section>`;
+      }).join("")}</div>`) : card("员工目录", empty("当前命名空间暂无 AI 员工。"))}</div>`;
 }
 
 function releaseSkillEvaluation(evaluation) {
@@ -2056,24 +2087,29 @@ function render({followCapabilityLink = false} = {}) {
   const ctx=page==="teams" ? teamContext(data,pathParts()) : null;
   const reviewCount=data.product_teams?.reduce((count,t)=>count+(t.reviews?.length||0),0);
   const teamBadge=reviewCount?`<span class="tm-count" aria-hidden="true" title="${reviewCount} 项岗位待复核">${reviewCount}</span>`:"";
-  const view = {home: dashboard, teams:()=>teamPage(data,ctx,caseUI()), requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings,
+  const view = {home: dashboard, teams:()=>teamPage(data,ctx,{...caseUI(),journey}), requirements, projects, delivery, task, release, knowledge, employees, capability, skill, settings,
     documents: () => '<div id="documents"></div>',
     metrics: () => renderMetrics(data, readSelection(pathParts()), {esc, heading})}[page];
   const section = parentViews[page] ?? page;
-  const space = data.maintenance?.name ?? data.workspace;
-  app.innerHTML = `<div class="shell"><aside class="sidebar">
-    <a class="brand" href="#home"><span class="mark" aria-hidden="true">AI</span>研发平台</a>
-    <div class="scope"><span class="scope-mark" aria-hidden="true">${esc(space.slice(0, 1))}</span><div><strong>${esc(space)}</strong><small>${esc(data.workspace)}</small></div></div>
-    <div class="nav-group">工作区</div>
-    <nav class="nav" aria-label="工作区">${Object.entries(views).map(([id, [name]]) =>
-      `<a href="#${id}" title="${name}" class="${id === section ? "active" : ""}" ${id === section ? 'aria-current="page"' : ""}>${navIcon(id)}${name}${id==="teams"?teamBadge:""}</a>`).join("")}</nav>
-    <div class="identity"><span class="avatar" aria-hidden="true">${esc(data.actor.name.slice(0, 1))}</span>
-      <div><strong>${esc(data.actor.name)}</strong><small>${esc(data.actor.role)}</small></div></div>
-      ${page === "documents" ? btn("退出登录", "ui:logout", {}, "small subtle doc-sign-out") : ""}
-    </aside><main class="main"><header class="top"><div class="crumb"><span>工作区</span><span aria-hidden="true">/</span><strong>${entry(page)[0]}</strong></div>
-      <div class="actions">${badge("本地研发环境")} ${btn("新建需求", "ui:create", {}, "small", canEdit() && !!Object.keys(data.projects).length)}
-        ${btn("退出登录", "ui:logout", {}, "small subtle sign-out")}</div>
-    </header><div class="content">${view()}</div></main></div><dialog class="dialog" aria-labelledby="dialog-title" id="dialog"></dialog>`;
+  const parts=pathParts();
+  const project=contextProject(data,parts) ?? (page==="teams" ? ctx?.project?.id :
+    page==="requirements" && !parts[1] ? requirement()?.project : undefined);
+  const focusKey=page==="delivery" && data.runs[parts[1]]?.kind==="tracked" ? parts[1] : null;
+  if(focusKey!==focusedDelivery || parts[2]==="quality-gates") focusedDelivery=null;
+  app.innerHTML=workspaceShell(data,views,{
+    page,section,content:view(),project,collapsed:collapsedSidebar,teamBadge
+  },{esc,btn,canEdit});
+  bindSections(app,!!focusedDelivery,focus=>{ focusedDelivery=focus?focusKey:null; });
+  bindJourney(app);
+  if(page==="projects" && parts[1]==="project"){
+    const target=project && document.getElementById("project-"+project)?.closest("tr");
+    if(target){
+      target.classList.add("ws-selected-project");
+      target.tabIndex=-1;
+      target.focus({preventScroll:true});
+      target.scrollIntoView({block:"center"});
+    }
+  }
   const board=app.querySelector("[data-team-board]");
   if (board) void mountTeam(board,ctx,{...caseUI(), notify, evidenceDialog,
     expire:()=>showLogin({expired:true}),
@@ -2128,7 +2164,10 @@ function render({followCapabilityLink = false} = {}) {
   }
   for (const active of app.querySelectorAll(".nav a.active, .delivery-jumps [aria-current]")) {
     const parent = active.parentElement;
-    if (parent.scrollWidth > parent.clientWidth) parent.scrollLeft = active.offsetLeft - parent.offsetLeft - 12;
+    if (parent.scrollWidth > parent.clientWidth) {
+      const inset=parent.querySelector(".ws-focus")?.offsetWidth??0;
+      parent.scrollLeft+=active.getBoundingClientRect().left-parent.getBoundingClientRect().left-inset-16;
+    }
   }
 }
 
@@ -2713,7 +2752,25 @@ async function downloadRecovery(id, button) {
   }
 }
 
+window.addEventListener("keydown",event=>{
+  if(!data||event.defaultPrevented||event.isComposing||!(event.ctrlKey||event.metaKey)||
+     event.key.toLowerCase()!=="k"||event.target.closest("input,textarea,select,[contenteditable],dialog,#documents"))return;
+  event.preventDefault();
+  app.querySelector("[data-find]")?.click();
+});
 app.addEventListener("click", async (event) => {
+  if(event.target.closest("[data-collapse]")){
+    const control=event.target.closest("[data-collapse]");
+    collapsedSidebar=app.querySelector(".shell").classList.toggle("is-compact");
+    control.title=collapsedSidebar?"展开侧栏":"收起侧栏";
+    control.setAttribute("aria-label",control.title);
+    control.setAttribute("aria-expanded",String(!collapsedSidebar));
+    return;
+  }
+  if(event.target.closest("[data-find],[data-all]")){
+    openNavigator(data,views,!!event.target.closest("[data-all]"),{esc,requests:!!event.target.closest("[data-requests]")});
+    return;
+  }
   const jump = event.target.closest("[data-design-jump]");
   if (jump) {
     const section = document.getElementById(jump.dataset.designJump);
@@ -3222,14 +3279,18 @@ function visibleWorkflowRuns(workspace) {
   }
   const page = currentPage();
   const issues = workspace.github_issues;
-  if (page==="teams") return [workspace.product_teams, Object.values(workspace.requirements)
+  if (page==="teams") {
+    const ctx=teamContext(workspace,pathParts());
+    const run=Object.values(workspace.runs).find(r=>r.requirement===ctx.requirement?.id && r.version===ctx.revision?.number);
+    return [run,workspace.product_teams, Object.values(workspace.requirements)
     .map(r=>[r.id,r.revisions.length,r.revisions.at(-1)?.status])];
+  }
   if (page === "projects" || page === "requirements") {
     const visible = issues?.sources.length || issues?.subscriptions.length ? [issues] : [];
     if (page === "requirements") {
       const id = pathParts()[1] || selectedRequirement;
       for (const run of Object.values(workspace.runs)) {
-        if (run.requirement === id && run.completion) visible.push(run.completion);
+        if (run.requirement === id) visible.push(run);
       }
     }
     return visible;
@@ -3261,7 +3322,7 @@ function effectiveScope(workspace) {
 async function refreshWorkflows() {
   const retesting = !!document.querySelector("dialog[open] [data-cross-retest]");
   if (!data || (busy && !retesting) || refreshingWorkflow || document.hidden) return;
-  const restricted = retesting || currentPage() === "teams" || currentPage() === "documents" || data.actor.role !== "owner" || !!data.maintenance?.directory
+  const restricted = retesting || !!document.querySelector("#ws-switch[open]") || currentPage() === "teams" || currentPage() === "documents" || data.actor.role !== "owner" || !!data.maintenance?.directory
     || !!document.querySelector("dialog[open] [data-service-map],dialog[open] [data-form=document-check],dialog[open] .tm-library");
   if (!restricted && document.querySelector("dialog[open]")) return;
   const original = data;
@@ -3284,7 +3345,7 @@ async function refreshWorkflows() {
     if (scopeChanged) {
       void bindDrafts(updated);
       casePreview = null;
-      if (inDocuments && !document.querySelector("#dialog[open]") &&
+      if (inDocuments && !document.querySelector("dialog[open]") &&
           refreshDocumentLibrary(original, updated, documentsBeforePoll, true)) {
         data = updated;
         return;
@@ -3327,10 +3388,12 @@ window.addEventListener("hashchange", event => {
   else render({followCapabilityLink: true});
 });
 window.setInterval(()=>{
-  if (currentPage() !== "documents" || !streamingDocument()) void refreshWorkflows();
+  if (currentPage() !== "documents" || !streamingDocument() || document.querySelector("#ws-switch[open]")) void refreshWorkflows();
 }, 1000);
 function clearWorkspace() {
   resetDocuments();
+  collapsedSidebar=false;
+  focusedDelivery=null;
   data = null;
   selectedRequirement = "REQ-042";
   selectedRun = selectedVersion = templateProject = policyProject = casePreview = requirementIntake = null;

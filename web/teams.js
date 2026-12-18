@@ -113,6 +113,7 @@ export function teamPage(data,ctx,ui) {
       <label>版本<select id="team-version">${req.revisions.map(row=>option(row.number,`v${row.number} · ${row.status==="confirmed"?"已确认":"草稿"}`,v.number,esc)).join("")}</select></label>
       <div class="actions">${link("需求详情",`requirements/${encodeURIComponent(req.id)}/${v.number}`,"small")}
         ${btn("新建需求","ui:create",{project:req.project},"primary small",canEdit())}</div></div>
+      ${ui.journey?.(req,v.number)??""}
       <div data-team-board><p role="status">正在读取岗位交付物…</p></div>`:
       `<div class="tm-welcome"><h2>${project?"开始编写第一份需求":"项目接入后即可协作"}</h2>
       <p>${project?`${esc(project.name)} 暂无可见需求。`:"每个项目单独授权，登记产品不会授予仓库操作权限。"}</p>

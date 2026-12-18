@@ -37,8 +37,9 @@ export function filterList(input) {
   area.querySelector("[data-no-match]").hidden = count !== 0;
 }
 
-export function deliverySections(key, sections, selected) {
+export function deliverySections(key, sections, selected, leading) {
   const visible = sections.filter(([, , body]) => body);
+  if (leading) visible.sort(([a],[b])=>Number(b===leading)-Number(a===leading));
   const route = `delivery/${encodeURIComponent(key)}/section/`;
   const current = visible.some(([id]) => id === selected) ? selected : visible[0]?.[0];
   const jumps = visible.map(([id,title]) =>

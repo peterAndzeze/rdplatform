@@ -7,6 +7,8 @@ ai 自动化开发平台
 
 [业务线登记与四岗交付指南](docs/product-teams.md) · [团队知识库与长期记忆](docs/team-memory.md) · [规则裁决与跨项目晋升](docs/team-rules.md) · [从需求原文定位到 Git 实现](docs/rule-evidence.md) · [Java 跨仓规则追溯与复验](docs/rule-java.md) · [RPC 实测与规则复验](docs/rule-runtime.md) · [异步消息与多层派发](docs/rule-messaging.md) · [消息中断与恢复](docs/stream-recovery.md) · [跨主机接管与外部对账](docs/cluster-recovery.md) · [当前范围与剩余工作](docs/product-coverage.md) · [三版设计与参考资料逐项核对](docs/requirements-audit.md)
 
+[工作台操作指南 · 从一条待办到一次交付](docs/workspace-flow.md)
+
 ## 启动
 
 需要 Python 3.11+ 和 Git 2.28+。后端与网页无需安装第三方依赖。进入本仓库后执行：
