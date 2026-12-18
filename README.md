@@ -7,7 +7,7 @@ ai 自动化开发平台
 
 [业务线登记与四岗交付指南](docs/product-teams.md) · [团队知识库与长期记忆](docs/team-memory.md) · [规则裁决与跨项目晋升](docs/team-rules.md) · [从需求原文定位到 Git 实现](docs/rule-evidence.md) · [Java 跨仓规则追溯与复验](docs/rule-java.md) · [RPC 实测与规则复验](docs/rule-runtime.md) · [异步消息与多层派发](docs/rule-messaging.md) · [消息中断与恢复](docs/stream-recovery.md) · [跨主机接管与外部对账](docs/cluster-recovery.md) · [当前范围与剩余工作](docs/product-coverage.md) · [三版设计与参考资料逐项核对](docs/requirements-audit.md)
 
-[业务线工作空间 · 从登记产品到四岗交付](docs/product-space.md) · [从需求生成和复核验收用例](docs/reviewed-acceptance.md) · [Java 事务与接口超时验收](docs/java-transaction-gates.md) · [Spring Boot 与 MySQL 门禁](docs/spring-mysql-gates.md) · [从业务歧义发现到求助、记忆与续跑](docs/employee-assistance.md) · [跨需求复用负责人答复](docs/employee-assistance.md#跨需求复用负责人答复) · [数字员工怎样学习项目决策](docs/decision-ontology.md) · [企业级 Agent 设计参考](docs/enterprise-agent-design.md) · [门店部分取消与本机 Qwen 返修](docs/business-gates.md) · [工作台操作指南 · 从一条待办到一次交付](docs/workspace-flow.md)
+[业务线工作空间 · 从登记产品到四岗交付](docs/product-space.md) · [从需求生成和复核验收用例](docs/reviewed-acceptance.md) · [Java 事务与接口超时验收](docs/java-transaction-gates.md) · [Spring Boot 与 MySQL 门禁](docs/spring-mysql-gates.md) · [从业务歧义发现到求助、记忆与续跑](docs/employee-assistance.md) · [跨需求复用负责人答复](docs/employee-assistance.md#跨需求复用负责人答复) · [数字员工怎样学习项目决策](docs/decision-ontology.md) · [从规则变更追到代码、测试和返修](docs/decision-graph.md) · [企业级 Agent 设计参考](docs/enterprise-agent-design.md) · [门店部分取消与本机 Qwen 返修](docs/business-gates.md) · [工作台操作指南 · 从一条待办到一次交付](docs/workspace-flow.md)
 
 ## 启动
 

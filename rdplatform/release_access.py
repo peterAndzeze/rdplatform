@@ -73,8 +73,8 @@ def subject(db, state, actor, project, *, kind="member"):
 
 def delivery_authorized(db, state, run):
     """Bind downstream operations to the people and grant generations that produced the group."""
-    from . import assistance_memory
-    if not assistance_memory.authorized(db, state, run):
+    from . import assistance_memory, decision_graph
+    if not decision_graph.authorized(db, state, run) or not assistance_memory.authorized(db, state, run):
         return False
     flow = run.get("workflow") or {}
     if not flow.get("started_by"):

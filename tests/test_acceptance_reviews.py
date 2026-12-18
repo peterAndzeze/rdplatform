@@ -9,12 +9,13 @@ from rdplatform import business_gates, maintenance, models
 from rdplatform.domain import Actor, PlatformError
 from rdplatform.platform import Platform
 from tests.acceptance_scenarios import FREIGHT
+from tests.workspace_cleanup import cleanup_workspace
 
 
 class AcceptanceReviewTests(TestCase):
     def setUp(self):
         d = TemporaryDirectory()
-        self.addCleanup(d.cleanup)
+        self.addCleanup(cleanup_workspace, d)
         self.owner = Actor("项目负责人", "demo", "owner", "lead")
         self.editor = Actor("产品经理", "demo", "editor", "author")
         self.viewer = Actor("评审观察员", "demo", "viewer", "guest")

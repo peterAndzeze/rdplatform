@@ -1,3 +1,5 @@
+import {impactPanel} from "./decision-graph.js";
+
 // Keep all selections scoped to an access-filtered product and a concrete requirement revision.
 export function teamRoute(...parts) {
   return ["teams", ...parts.filter(v=>v!=null).map(encodeURIComponent)].join("/");
@@ -20,7 +22,8 @@ export function teamContext(data, [,product,req,v,position]) {
   const role=position ? roles.find(r=>r.id===position) : roles[0];
   if ((req && !requirement) || (v && !revision) || !role) return {invalid:true};
   const project=projects.find(p=>p.id===requirement?.project) ?? projects[0];
-  return {team,projects,project,requirements,requirement,revision,role,roles};
+  const run=Object.values(data.runs??{}).find(r=>r.requirement===requirement?.id && r.version===revision?.number);
+  return {team,projects,project,requirements,requirement,revision,role,roles,run};
 }
 
 const option=(id,label,active,esc)=>`<option value="${esc(id)}"${id===active?" selected":""}>${esc(label)}</option>`;
@@ -999,7 +1002,7 @@ export function teamOutput(view,ctx,ui) {
     </div>`;
   const gate=!restricted && ui.businessPanel?.(ctx.requirement,ctx.revision,role.id);
   const tools=roleTools(view,ctx,ui,editable?btn(label,"ui:team_edit",{},"primary small"):"");
-  return positions(ctx,esc,view)+tools+(gate||"")+active+rulePanel(view,ctx,ui)+implementationPanel(view,ui);
+  return positions(ctx,esc,view)+tools+impactPanel(view,ctx,ui)+(gate||"")+active+rulePanel(view,ctx,ui)+implementationPanel(view,ui);
 }
 
 export function teamEditBody(view,ctx,stage,ui) {
@@ -1013,6 +1016,7 @@ export function teamEditBody(view,ctx,stage,ui) {
     <div class="tm-scroll">
       <strong>${esc(requirement.title)} · v${esc(revision.number)}</strong>
       <p class="micro">${esc(role.duty)}</p>
+      ${impactPanel(view,ctx,ui,true)}
       ${references(stage,ctx,ui,true)}
       ${inputs(view,ctx,stage,ui)}
       ${stage.blocked?`<p class="tm-tip">${esc(stage.blocked)}</p>`:""}
@@ -1140,6 +1144,20 @@ export async function mountTeam(root,ctx,ui) {
     const check=event.target.closest("button[data-code]");
     if (view && check && check.dataset.code!=="resolve" && Object.hasOwn(codeActions,check.dataset.code))
       return checkImplementation(check.dataset.code);
+    const link=event.target.closest("[data-dg-case]");
+    if (link && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+      const id=link.dataset.dgCase;
+      const plan=`plan-${ctx.requirement.id}-${ctx.revision.number}-${id}`;
+      const target=[...root.querySelectorAll("details[data-bg-case],.ar-plan details[data-release-evidence]")]
+        .find(item=>item.dataset.bgCase===id || item.dataset.releaseEvidence===plan);
+      if (target && !target.closest("[hidden]")) {
+        event.preventDefault();
+        for (let item=target; item; item=item.parentElement.closest("details")) item.open=true;
+        target.querySelector("summary")?.focus({preventScroll:true});
+        target.scrollIntoView({block:"center"});
+      }
+      return;
+    }
     if (event.target.closest("[data-team-output]")) {
       const output=root.querySelector(".tm-document");
       output?.focus({preventScroll:true});

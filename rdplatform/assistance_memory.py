@@ -199,6 +199,8 @@ def _matches(db, state, req, rev, *, include_expired=False):
 
 def citations(db, state, actor, req, rev):
     """Owner opt-in permits only a bounded, typed scene within this project."""
+    from . import decision_graph
+    yield from decision_graph.citations(db, state, req, rev, actor)
     for origin, item, row, token, scene in _matches(db, state, req, rev):
         if not document_review.visible_requirement(state, actor, origin):
             continue
@@ -234,7 +236,11 @@ def current(db, state, project, scan):
         if not req or req["project"] != project or not 1 <= target[1] <= len(req["revisions"]):
             return False
         # Recompute both sides: a new competing decision also invalidates a frozen review.
-        return pins == {t for _, _, _, t, _ in _matches(db, state, req, req["revisions"][target[1]-1])}
+        from . import decision_graph
+        rev = req["revisions"][target[1]-1]
+        expected = {t for _, _, _, t, _ in _matches(db, state, req, rev)}
+        expected.update(item["digest"] for item in decision_graph.citations(db, state, req, rev))
+        return pins == expected
     return not pins or pins <= {token for _,_,_,token in _entries(db, state, project)}
 
 

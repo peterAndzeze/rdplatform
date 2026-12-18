@@ -11,6 +11,7 @@ from rdplatform.domain import Actor
 from rdplatform.git_workspace import GitWorkspace
 from rdplatform.platform import Platform
 from rdplatform.tracked import RepoBinding
+from tests.workspace_cleanup import cleanup_workspace
 
 
 ROOT = str(Path(__file__).resolve().parents[1])
@@ -39,7 +40,7 @@ raise SystemExit(serve_child(Executor(), sys.argv[1]))
 class DispatchClientCancellationTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
+        self.addCleanup(cleanup_workspace, temporary)
         self.root = Path(temporary.name)
         checkout = self.root / "orders"
         checkout.mkdir()

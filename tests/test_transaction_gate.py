@@ -8,12 +8,13 @@ from rdplatform import business_gates as gates, maintenance, models
 from rdplatform.domain import Actor, PlatformError
 from rdplatform.platform import Platform
 from tests.transaction_scenario import SOURCE
+from tests.workspace_cleanup import cleanup_workspace
 
 
 class TransactionGateTests(TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        self.addCleanup(cleanup_workspace, tmp)
         self.actor = Actor("复核", "lab", "owner", "reviewer")
         self.app = Platform(tmp.name, tracked_repos={})
         maintenance.register_bootstrap(self.app.store, [self.actor])

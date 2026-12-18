@@ -2,10 +2,10 @@
 // In particular, the regular "/" response may establish a session. Never store it.
 const shell = "/doc-shell.html";
 const prefix = "rd-doc-shell-";
-const cacheName = prefix + "26";
+const cacheName = prefix + "27";
 const assets = new Set([
   shell, "/mark.svg", "/app.js", "/styles.css",
-  ...["access","case-knowledge","case-requirement","document-collaboration","document-origin",
+  ...["access","decision-graph","case-knowledge","case-requirement","document-collaboration","document-origin",
     "doc-pages","doc-selection","doc-tools","drawing-live","drawing-routes","drawing-shapes",
     "drawing-workspace","improvement-events","knowledge-evolution","maintenance","navigation",
     "order-board","recovery","requirement-design","template-improvements"].map(name=>"/"+name+".js"),

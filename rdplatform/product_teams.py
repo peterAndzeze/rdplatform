@@ -4,7 +4,7 @@ from collections import Counter
 from copy import deepcopy
 from uuid import uuid4
 
-from . import access, document_review, rule_code, rule_conflicts, rule_semantics, team_evidence, team_memory, team_rules, workflow
+from . import access, decision_graph, document_review, rule_code, rule_conflicts, rule_semantics, team_evidence, team_memory, team_rules, workflow
 from .domain import PlatformError, activity, entity, now, text
 
 REGISTER = "register_product"
@@ -97,6 +97,7 @@ def _library(db, state, actor, product):
     from . import assistance_memory
     for project in product["projects"]:
         library.items.extend(assistance_memory.library(db, state, actor, project))
+    library.reviews.extend(decision_graph.notices(db, state, actor, product, library))
     library.publication_status = statuses
     return library
 
@@ -282,7 +283,9 @@ def _preview(db, state, actor, payload, *, scopes=None):
         if status != "shared" and not missing:
             missing = template["output"]
         upstream.append(dict(role=role, revision=revision))
+    impact = decision_graph.preview(db, state, actor, req, version, stages, conflicts)
     return dict(product=product["id"], project=project, requirement=req["id"], version=number,
+                **({"impact": impact} if impact else {}),
                 latest=latest, editable=editable, stages=stages, governance=governance,
                 implementation=rule_code.view(db, state, actor, req, version, library.conflicts.get((req["id"], number), [])),
                 memory=dict(items=library.items, reviews=library.reviews))
@@ -323,6 +326,7 @@ def save(db, state, actor, payload):
     conflicts = view["governance"]["conflicts"] if role != "intake" else []
     if role == "product" and payload["status"] == "shared":
         rule_conflicts.product_fields(values, conflicts)
+        decision_graph.check_product(view, values)
     key = f"{view['requirement']}/{view['version']}"
     history = state.setdefault("team_outputs", {}).setdefault(key, {}).setdefault(role, [])
     upstream = [dict(role=s["role"], revision=s["revision"]) for s in view["stages"][:index]]
@@ -335,6 +339,7 @@ def save(db, state, actor, payload):
                         rulings=[c["decision"]["revision"] for c in conflicts if c["decision"]],
                         reviewed=bool(review and payload["status"] == "shared"),
                         review_reason=review if payload["status"] == "draft" else ""))
+    decision_graph.sign(db, state, actor, view, role, history[-1])
     label = "已共享" if payload["status"] == "shared" else "草稿已保存"
     activity(state, template["output"] + label, f"{view['requirement']} v{view['version']} · 第 {len(history)} 版",
              view["requirement"], actor=actor)

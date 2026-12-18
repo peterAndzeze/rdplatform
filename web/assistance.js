@@ -88,6 +88,7 @@ function policySources(item,esc){
 
 // Read only the permission-filtered snapshot of this revision. Evidence is display text,
 // never a link to a repository or another workspace.
+const fromDelivery=ref=>ref?.kind==="memory" && typeof ref.group==="string" && !!ref.group;
 function evidence(item,esc){
   const refs=Array.isArray(item.evidence)?item.evidence:[];
   const quote=item.excerpt?`<blockquote><b>原文${item.line?`第 ${esc(item.line)} 行`:""}</b>${esc(item.excerpt)}</blockquote>`:"";
@@ -98,23 +99,23 @@ function evidence(item,esc){
     const code=ref.kind==="code" && path
       ? `<code>${esc(path)}${ref.line?` · 第 ${esc(ref.line)} 行`:""}${commit}</code>`:"";
     const label=ref.kind==="document" && ref.line?`第 ${ref.line} 行`:ref.label;
-    return `<li><b>${sources[ref.kind]}</b>${esc(label)}${code}${ref.text?`<p>${esc(ref.text)}</p>`:""}</li>`;
+    return `<li><b>${fromDelivery(ref)?"执行反馈":sources[ref.kind]}</b>${esc(label)}${code}${ref.text?`<p>${esc(ref.text)}</p>`:""}</li>`;
   }).join("");
   return `<div class="ask-basis">${quote}${rows?`<ul>${rows}</ul>`:""}</div>`;
 }
 
-const citesReply=item=>item.status==="resolved" && Array.isArray(item.evidence) &&
-  item.evidence.some(ref=>ref?.kind==="memory");
+const citation=item=>item.status!=="resolved" || !Array.isArray(item.evidence) ? "" :
+  item.evidence.some(fromDelivery)?"交付复验":item.evidence.some(ref=>ref?.kind==="memory")?"历史答复":"";
 function expirationNotice(item){
   const n=item.expired_count;
   return Number.isSafeInteger(n) && n>0?`<span class="ask-excluded">已排除 ${n} 条过期答复</span>`:"";
 }
 
 function finding(item,esc,key,route,archive){
-  const resolved=item.status==="resolved";
+  const resolved=item.status==="resolved",source=citation(item);
   return `<details class="ask-finding" data-finding="${item.status}" data-release-evidence="${esc(key)}">
     <summary><span class="ask-caption"><b>${findings[item.status]}</b>${esc(item.criterion)} · ${esc(topicTitle(item))}
-      ${!resolved?`<span>${pauseTitle(route??item)}</span>`:citesReply(item)?`<span class="ask-cited">引用历史答复</span>`:""}</span>
+      ${!resolved?`<span>${pauseTitle(route??item)}</span>`:source?`<span class="ask-cited">引用${source}</span>`:""}</span>
       ${policyDetails(item,esc)}${policySources(item,esc)}${expirationNotice(item)}
       ${!resolved && item.question?`<strong>${esc(item.question)}</strong>`:""}
       ${!archive && item.reason?`<span class="ask-why">${esc(item.reason)}</span>`:""}
@@ -130,15 +131,17 @@ export function discoveryPanel(plan,esc,archive=false){
   const resolved=rows.filter(r=>r.status==="resolved");
   const body=[...pending,...resolved].map((item,i)=>finding(item,esc,
     `scan-${plan.requirement}-${plan.version}-${i}`,plan.clarifications?.find(r=>inferred(r,item)),archive)).join("");
-  const reused=resolved.filter(citesReply).length;
+  const reused=resolved.filter(item=>citation(item)==="历史答复").length;
+  const verified=resolved.filter(item=>citation(item)==="交付复验").length;
+  const citations=[reused && `${reused} 项引用答复`,verified && `${verified} 项引用交付复验`].filter(Boolean).join("、");
   const counts=[pending.length && `${pending.length} 项求助`,
-    resolved.length && `${resolved.length} 项已明确${reused?`（${reused} 项引用答复）`:""}`]
+    resolved.length && `${resolved.length} 项已明确${citations?`（${citations}）`:""}`]
     .filter(Boolean).join(" · ");
   if(archive)return `<details class="ask-discovery ask-archive" data-release-evidence="scan-${esc(plan.requirement)}-${esc(plan.version)}">
     <summary>复核时的歧义检查 · ${counts}</summary>${body}</details>`;
   const delivery=pending.some(needsRevision)?"有冲突的规则不能直接续跑，请退回修订。":
     pending.length?"批准后，员工会在对应步骤求助。":"已有依据的条目不发起求助。";
-  const scope=reused?"请核对引用答复的场景和有效期。":"";
+  const scope=(reused?"请核对引用答复的场景和有效期。":"")+(verified?"请核对来源需求和复验提交组。":"");
   const help=plan.status==="pending" ? `<p>${scope}${delivery}${plan.can_review?"若判断有误，请填写原因并退回。":""}</p>`:"";
   return `<aside class="ask-discovery"><div class="ask-strip"><strong>本机 Qwen · 歧义检查</strong><span>${counts}</span></div>${body}${help}</aside>`;
 }

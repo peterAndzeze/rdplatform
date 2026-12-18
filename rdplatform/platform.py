@@ -22,7 +22,7 @@ from . import access, deployments, development, dispatch_maintenance, handoff, m
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import acceptance_reviews, assistance, assistance_memory, business_gates, github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
 from . import alert_delivery, subscription_monitor, documents, manual_completion, document_review
-from . import product_teams, team_rules, rule_code, rule_conflicts, cross_retest, delivery_metrics, iteration, release_evidence, service_catalog, service_map, service_rollout, workbench
+from . import decision_graph, product_teams, team_rules, rule_code, rule_conflicts, cross_retest, delivery_metrics, iteration, release_evidence, service_catalog, service_map, service_rollout, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import QWEN_ID, QWEN_MODEL, configured_models, is_local, is_remote, probe_model
@@ -774,6 +774,7 @@ class Platform:
                         if run.get("workflow"):
                             result = workflow.public(run["workflow"])
                         else:
+                            decision_graph.require_reviews(db, state, actor, run)
                             options = self._development_options(db, state, run, payload, actor)
                             iteration.authorize(state, run, options, payload.get("reuse_previous", False))
                             staged = payload.get("staged_services", False)
@@ -831,6 +832,7 @@ class Platform:
                             if not any(step["id"] == "development" and step["status"] == "failed"
                                        for step in flow.get("stages", [])):
                                 raise PlatformError("开发阶段阻塞时可重新授权开发模型")
+                            decision_graph.require_reviews(db, state, actor, run)
                             options = self._development_options(db, state, run, payload, actor)
                         if not options:
                             stage = next((step for step in flow.get("stages", []) if step["status"] == "failed"), None)
@@ -949,6 +951,7 @@ class Platform:
             release_evidence.freeze(state, run)
             iteration.freeze(state, run)
         business_gates.freeze(state, run)
+        decision_graph.freeze(self.tracked, state, req, run)
         scan = state.get(acceptance_reviews.LEDGER, {}).get(f"{req['id']}/{number}", {}).get("scan")
         if scan:
             bases = {task["repo"]:task["base"] for task in run["tasks"]}

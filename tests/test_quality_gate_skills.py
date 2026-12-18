@@ -8,6 +8,7 @@ from rdplatform.coordination import commit_group
 from rdplatform.development import model_descriptor
 from rdplatform.domain import Actor, PlatformError
 from rdplatform.platform import Platform
+from tests.workspace_cleanup import cleanup_workspace
 
 
 class QualityGateSkillLifecycleTests(unittest.TestCase):
@@ -19,7 +20,9 @@ class QualityGateSkillLifecycleTests(unittest.TestCase):
              'rules': ['unreviewed-delivery-placeholder']}
 
     def setUp(self):
-        self.data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(cleanup_workspace, temp)
+        self.data = Path(temp.name)
         self.app = Platform(self.data, tracked_repos={})
         maintenance.register_bootstrap(self.app.store, (self.owner, self.editor))
         self.project = self.apply('create_project', name='Quality checks', mode='new', repos='audit,orders')['id']

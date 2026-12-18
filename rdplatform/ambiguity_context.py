@@ -74,7 +74,7 @@ def current(db, state, project, scan):
 
 
 def _knowledge(db, state, actor, req, rev):
-    from . import rule_semantics, team_memory
+    from . import decision_graph, rule_semantics, team_memory
     team = _team(state, req["project"])
     if not team:
         return
@@ -101,6 +101,10 @@ def _knowledge(db, state, actor, req, rev):
         if prior[rid]["revisions"][number - 1]["status"] != "confirmed":
             continue
         key = f"{rid}/{number}"
+        # A changed specification is a proposal until its affected methods have
+        # passed both roles' checks. Only decision_graph may relay that output.
+        if decision_graph.pending_source(state, item, req["id"]):
+            continue
         origin = {}
         if link := state.get("document_links", {}).get(key):
             if not (pin := _document_pin(db, state, req["project"], link)):
