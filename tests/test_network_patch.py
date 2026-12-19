@@ -233,6 +233,19 @@ class DispatchTests(unittest.TestCase):
     def queue(self, **kw):
         return project_patch.queue(self.db, self.state, self.record, dict(self.failure, **kw))
 
+    def test_sibling_rejection_never_partially_starts_an_authorized_worker(self):
+        stale = deepcopy(self.record)
+        stale["key"] += "-another"
+        stale["workflow"]["committer"]["generation"] += 1
+        before = deepcopy(self.record)
+        with self.assertRaises(PlatformError):
+            project_patch.queue_batch(
+                self.db, self.state, [(self.record, self.failure), (stale, self.failure)]
+            )
+        self.assertTrue(self.bind.called)
+        self.assertEqual(self.record, before)
+        self.assertNotIn("repairs", self.flow)
+
     def test_receipt_lease_and_worker_identity_remain_pinned(self):
         self.assertTrue(self.queue())
         self.assertTrue(self.bind.call_args.kwargs["queuing"])
@@ -285,3 +298,61 @@ class DispatchTests(unittest.TestCase):
         with self.assertRaises(PlatformError):
             self.queue()
         self.assertNotIn("repairs", self.flow)
+
+
+class GuardedCalculations(unittest.TestCase):
+    def test_preserves_guards_and_rebate_while_locating_the_wrong_quantity(self):
+        from rdplatform import network_patch
+
+        guarded = FILES["Amount.java"].replace(
+            "price * reserved", "used > 0 && used <= reserved ? price * reserved - 0 : 0"
+        )
+        guarded = guarded.replace("int used)", "int used, int rebate)").replace(" - 0 ", " - rebate ")
+        failure = deepcopy(FAILURE)
+        failure["parameters"].append("rebate")
+        for row, before, after in zip(failure["examples"], (179, 0, 11, 11, 3), (89, 0, 11, 7, 1)):
+            row["inputs"].append(1)
+            row["actual"][1], row["expected"][1] = before, after
+        files = dict(FILES, **{"Amount.java": guarded})
+        targets, _ = network_patch._targets(files, failure)
+        amount = targets["output_2"]
+        self.assertEqual(guarded[slice(*amount.anchor)], "reserved")
+        self.assertEqual(amount.hints["failure"]["candidate_values"]["used"], 89)
+        for bad in (
+            "used != 0 ? price * reserved - rebate : 1",
+            "price * reserved - rebate / 2",
+            "price * reserved - rebate + 1",
+            "call(price)",
+        ):
+            with self.assertRaises(PlatformError):
+                network_patch._targets(
+                    dict(
+                        files,
+                        **{
+                            "Amount.java": guarded.replace(
+                                "used > 0 && used <= reserved ? price * reserved - rebate : 0", bad
+                            )
+                        },
+                    ),
+                    failure,
+                )
+
+    def test_no_intermediate_overflow_hidden_by_a_later_discount(self):
+        from rdplatform import network_patch
+
+        value = network_patch._evaluate(
+            ["count", "*", "rate", "-", "fee"], {"count": 2**30, "rate": 2, "fee": 10}
+        )
+        self.assertIsNone(value)
+        self.assertEqual(
+            network_patch._evaluate(["count", "*", "rate", "-", "fee"], {"count": 5, "rate": 2, "fee": 3}), 7
+        )
+
+    def test_selection_hints_distinguish_accidental_matches_on_one_input(self):
+        from rdplatform import network_patch
+
+        targets, _ = network_patch._targets(FILES, FAILURE)
+        proof = targets["output_2"].hints["failure"]
+        self.assertIn("replay_matches", proof)
+        self.assertEqual(proof["replay_matches"]["used"], 5)
+        self.assertLess(proof["replay_matches"]["price"], 5)

@@ -767,3 +767,47 @@ a.tm-role:hover {border-color:#adc1ed}
   .pn-card .pr-actions .pn-confirm p {margin:0}
 }
 .pn-card details:not([open])>.pn-confirm {display:none}
+
+/* Group the audit trail by repo so a reviewer can isolate one team's output. */
+.pn-impact {margin-top:12px;border:1px solid var(--pn-line);border-radius:11px;background:#fff;
+  font-variant-numeric:tabular-nums}
+.pn-progress,.pn-proof>div:first-child {display:flex;align-items:center;gap:4px 14px;flex-wrap:wrap}
+.pn-progress {padding:9px 14px;background:#f5f7fc;border-radius:10px 10px 0 0}
+.pn-progress b {font-size:14px;color:var(--ink)}
+.pn-progress [data-pn-next] {margin-left:auto;font-size:12px;color:#405574}
+.pn-card .pn-repair {margin:0;border-top:1px solid var(--pn-line)}
+.pn-repair>summary {display:grid;grid-template-columns:minmax(0,1fr) 6em 7em minmax(0,17em) 12px;
+  align-items:center;gap:4px 14px;list-style:none;cursor:pointer;padding:10px 15px}
+.pn-repair>summary::-webkit-details-marker {display:none}
+.pn-card .pn-repair>summary:hover {text-decoration:none;background:#f7faff}
+.pn-repair>summary:after {content:"";width:7px;height:7px;justify-self:end;border:solid #4b638b;
+  border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:-3px 2px 0 0}
+.pn-repair[open]>summary:after {transform:rotate(225deg);margin-top:3px}
+.pn-identity {display:flex;align-items:center;flex-wrap:wrap;gap:0 10px;color:#50627e;font-size:12px}
+.pn-identity b {font-size:14px;color:var(--ink)}
+.pn-issue {color:#91371d}
+.pn-step {justify-self:start;font-weight:600;background:#edf1ff;color:#3555a3;border-radius:6px;padding:2px 7px}
+.pn-repair[data-pn-repair=blocked] .pn-step {color:#89310b;background:#ffede7}
+.pn-repair[data-pn-repair=passed] .pn-step {color:#036449;background:#dcf7ed}
+.pn-groups {color:#4d607d;font:12px/1.45 ui-monospace,monospace}
+.pn-proof {padding:0 15px 12px}
+.pn-proof>div:first-child {justify-content:space-between}
+.pn-diff {margin-top:8px;padding:9px 12px;background:#f6f8fd;border-radius:8px;display:grid;align-items:center;
+  grid-template-columns:minmax(0,2fr) repeat(4,minmax(0,1fr));gap:8px}
+.pn-diff span {color:#576b84;font-size:12px}
+.pn-diff strong {display:block;font-size:14px;color:var(--ink)}
+.pn-diff span:nth-of-type(2) strong {color:#9e3217}
+@container roleboard (max-width:760px) {
+  .pn-progress,.pn-proof,.pn-repair>summary {padding-inline:10px}
+  .pn-progress [data-pn-next] {width:100%;margin:0}
+  .pn-repair>summary {grid-template-columns:minmax(0,1fr) auto 12px;gap:4px 6px;
+    grid-template-areas:"name name arrow" "issue stage arrow" "groups groups groups"}
+  .pn-identity {grid-area:name}
+  .pn-step {grid-area:stage;justify-self:end}
+  .pn-issue {grid-area:issue}
+  .pn-groups {grid-area:groups}
+  .pn-repair>summary:after {grid-area:arrow}
+  .pn-diff {grid-template-columns:repeat(2,minmax(0,1fr));padding:7px 9px}
+  .pn-diff b {grid-column:1/-1}
+  .pn-proof>div:first-child {gap:4px 10px}
+}

@@ -404,18 +404,47 @@ function validNetwork(nodes,parts){
 function validRound(round,nodes){
   const rows=list(round?.results);
   return digest(round?.digest) && rows.length && unique(rows.map(r=>r?.id)) &&
-    nodes.every(n=>/^CG-[a-f0-9]{64}$/.test(round.groups?.[n.project])) &&
+    Object.keys(round.groups??{}).length===nodes.length && nodes.every(n=>/^CG-[a-f0-9]{64}$/.test(round.groups?.[n.project])) &&
     rows.every(r=>r?.id && integers(r.inputs) && list(r.expected).length===nodes.length && list(r.actual).length===nodes.length &&
       r.expected.every((v,i)=>integers(v) && integers(r.actual[i]) && v.length===r.actual[i].length) &&
       r.passed===same(r.expected,r.actual)) && round.passed===rows.every(r=>r.passed);
 }
+
+const repairSteps={queued:"等待返修",running:"正在返修",submitted:"已提交",passed:"复验通过",blocked:"返修暂停"};
+const repairIds=row=>Array.isArray(row.repair_projects)?row.repair_projects:row.repair_project?[row.repair_project]:[];
+const hasRepair=n=>["prior_group","failed_cases","repair_status"].some(k=>Object.hasOwn(n,k));
+const sameCases=(first,other)=>other.results.length===first.results.length && other.results.every((r,i)=>
+  ["id","inputs","expected"].every(k=>same(r[k],first.results[i][k])));
+const misses=(first,i)=>first.results.flatMap((r,k)=>same(r.expected[i],r.actual[i])?[]:[k]);
+
+// A fresh final receipt must cover exactly the failed inputs and the *entire*
+// repair set. An extra changed repo is as significant as a missing repair.
+function consistentRepair(row,first,last){
+  const ids=repairIds(row);
+  const assigned=row.nodes.filter(n=>ids.includes(n.project));
+  const legacy=!Object.hasOwn(row,"repair_projects") && !row.nodes.some(hasRepair);
+  if(!ids.length || !unique(ids) || assigned.length!==ids.length ||
+    !unique(assigned.map(n=>Object.keys(n.paths)[0])) ||
+    row.repair_project && !same(ids,[row.repair_project]))return false;
+  return row.nodes.every((n,i)=>{
+    const old=first.groups[n.project],count=misses(first,i).length;
+    if(ids.includes(n.project)){
+      return count>0 && old!==last.groups[n.project] && Object.keys(n.paths).length===1 &&
+        (legacy || Array.isArray(row.repair_projects) &&
+          n.repair_status==="passed" && n.prior_group===old && n.failed_cases===count);
+    }
+    return count===0 && old===last.groups[n.project] && !hasRepair(n);
+  });
+}
 function verifiedNetwork(row,parts){
   const trials=list(row.trials),official=list(row.receipts),last=trials.at(-1),final=official.at(-1);
   const log=[...trials,...official];
-  return last?.passed && final?.passed && unique(log.map(r=>r?.digest)) && log.every(r=>validRound(r,row.nodes)) &&
+  return last?.passed && final?.passed && (!Object.hasOwn(row,"repair_projects") || Array.isArray(row.repair_projects)) &&
+    unique(log.map(r=>r?.digest)) && log.every(r=>validRound(r,row.nodes)) &&
     parts.every(p=>p.row.approved && currentGroup(p) && [last,final].every(r=>r.groups[p.row.project]===p.row.group)) &&
-    final.results.length===last.results.length && final.results.every((r,i)=>
-      ["id","inputs","expected"].every(k=>same(r[k],last.results[i][k])));
+    official.length===1 && sameCases(last,final) && (trials.length===1 ?
+      !repairIds(row).length && !row.repair_project && !row.nodes.some(hasRepair) :
+      trials.length===2 && !trials[0].passed && sameCases(trials[0],last) && consistentRepair(row,trials[0],last));
 }
 function networkProjection(view,ctx,index){
   const row=list(view?.networks)[index];
@@ -450,7 +479,7 @@ export function networkCommand(view,ctx,index,verb){
 function networkNode(part,item,ctx,esc){
   const {row:n,project,req,run}=part;
   const {local,phase,parts}=item;
-  const repair=phase!=="limited" && item.row.repair_project===project.id;
+  const repair=phase!=="limited" && repairIds(item.row).includes(project.id);
   const early=["available","authorizing"].includes(phase);
   const status=early?n.approved?"已授权":"待授权":n.status==="pending"?"待调度":progress[n.status] || "待核对";
   const tone=repair && phase==="repairing" || n.status==="blocked"?"warning":
@@ -485,6 +514,66 @@ function networkGraph(item,ctx,esc){
     return `<li data-pn-level="${level}"><div class="pn-level">第 ${level} 层${group.length>1?` · ${group.length} 项目可并行`:""}</div>
       ${group.map(p=>networkNode(p,item,ctx,esc)).join("")}</li>`;
   }).join("")}</ol>`;
+}
+
+function repairBreakdown(item,ctx,esc){
+  const {row,parts,phase}=item;
+  const ids=repairIds(row),[first,retry]=list(row.trials),[final]=list(row.receipts);
+  if(!ids.length || !first)return "";
+  const log=[...list(row.trials),...list(row.receipts)];
+  if(first.passed || !log.every(r=>validRound(r,row.nodes) && sameCases(first,r)))return "";
+  const repairs=parts.flatMap(({row:n,project,req,run},i)=>{
+    if(!ids.includes(project.id))return [];
+    const failed=misses(first,i),repos=Object.keys(n.paths);
+    if(!failed.length || repos.length!==1)return [];
+    const prior=first.groups[project.id];
+    const changed=/^CG-[a-f0-9]{64}$/.test(n.group) && n.group!==prior;
+    const stage=n.repair_status ?? (phase==="passed"?"passed":phase==="blocked"?"blocked":changed?"submitted":"running");
+    if(!Object.hasOwn(repairSteps,stage))return [];
+    return [{n,project,req,run,i,failed,repo:repos[0],prior,changed,stage}];
+  });
+  if(!unique(ids) || repairs.length!==ids.length)return "";
+  const next={
+    intake:"核对验收条款",product:"查看业务影响",engineering:"核对提交与文件",qa:"对照失败样本"
+  }[ctx.role.id];
+  const result=(r,k,i)=>r?esc(r.results[k].actual[i].join("、")):"待验";
+  const panel=repairs.map(({n,project,req,run,i,failed,repo,prior,changed,stage})=>{
+    const revision=req.revisions.find(v=>v.number===n.version);
+    const clause=revision?.source?.split("\n").find(l=>/^\s*(?:[-*+]\s+)?(AC-L?\d+)\b/i.exec(l)?.[1]?.toUpperCase()===n.criterion);
+    const subject={
+      intake:clause || req.title,
+      product:req.title+" · v"+n.version,
+      engineering:"授权文件 · "+n.paths[repo].join("、")
+    }[ctx.role.id];
+    const samples=failed.map(k=>{
+      const r=first.results[k];
+      const inputs=ctx.role.id==="qa" && list(row.parameters).length===r.inputs.length?
+        row.parameters.map((p,m)=>p+" = "+r.inputs[m]).join(" · "):r.inputs.join("、");
+      return `<div class="pn-diff">
+        <b>${esc(r.id)} · 输入 ${esc(inputs)}</b>
+        <span>预期<strong>${esc(r.expected[i].join("、"))}</strong></span>
+        <span>原实测<strong>${result(first,k,i)}</strong></span>
+        <span>返修后<strong>${result(retry,k,i)}</strong></span>
+        <span>正式核验<strong>${result(final,k,i)}</strong></span>
+      </div>`;
+    }).join("");
+    return `<details class="pn-repair" data-pn-repair="${stage}">
+      <summary><span class="pn-identity"><b>${esc(project.name)}</b>${esc(repo)} · ${esc(n.criterion)}</span>
+        <span class="pn-issue">${failed.length} 项差异</span><span class="pn-step">${repairSteps[stage]}</span>
+        <span class="pn-groups">${esc(prior.slice(0,12))} → ${changed?esc(n.group.slice(0,12)):"待提交"}</span>
+      </summary>
+      <div class="pn-proof">
+        <div>${criterionLink(req,n,run,n.criterion,esc)}
+          <a href="${route("delivery",run.key,"section","workflow")}">${esc(project.name)}返修记录 ↗</a></div>
+        ${subject?`<p>${esc(subject)}</p>`:""}${samples}
+      </div></details>`;
+  }).join("");
+  return `<div class="pn-impact">
+    <div class="pn-progress"><b>${ids.length} 个责任仓</b>
+      <span>${repairs.filter(r=>r.changed).length}/${ids.length} 已重新提交</span>
+      <span data-pn-next>${next}</span>
+    </div>${panel}
+  </div>`;
 }
 
 function networkLog(item,esc,trial){
@@ -555,6 +644,7 @@ function networkCard(view,ctx,index,esc){
     <header>${peerIcon}<h3>多项目协同</h3><b role="status">${headline}</b></header>
     ${active?`<div class="pn-guide"><b>${parts.length} 个项目 · ${parts.filter(p=>p.row.approved).length} 已授权 · 本机 Qwen</b>
       <p data-pn-guide>${guide[ctx.role.id] || ""}</p></div>`:""}
+    ${active?repairBreakdown(item,ctx,esc):""}
     ${skill}
     <footer><p role="status" aria-live="polite">${esc(note)}</p><div class="pr-actions">
     ${actions.map(a=>networkButton(a,item.local,esc)).join("")}</div></footer>

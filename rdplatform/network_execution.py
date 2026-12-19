@@ -14,6 +14,7 @@ from . import (
     network_patch,
     network_skills,
     project_network as graph,
+    project_patch,
     project_probe,
     project_repair,
     quality_gates,
@@ -102,12 +103,15 @@ def _material(db, state, plan, formal):
     trials = plan["trials"]
     if not all(_intact(t) for t in trials):
         return
+    if trials and not trials[0]["passed"]:
+        if not _group_matches(state, plan, completed=True):
+            return
     if formal:
         if not trials or not trials[-1]["passed"] or groups != trials[-1]["groups"]:
             return
     elif trials:
         changes = [p for p, g in groups.items() if g != trials[0]["groups"].get(p)]
-        if len(trials) != 1 or trials[0]["passed"] or changes != [plan.get("repair_project")]:
+        if len(trials) != 1 or trials[0]["passed"] or changes != _targets(plan):
             return
     return dict(
         nodes=nodes,
@@ -171,9 +175,26 @@ def evaluate(db, plan, ticket, values):
     return dict(result, digest=digest(result))
 
 
-def _failure(state, plan, original=None):
-    (trial,) = plan["trials"]
-    i, n = next((i, n) for i, n in enumerate(plan["nodes"]) if n["project"] == plan["repair_project"])
+def _targets(plan):
+    """Retain compatibility with cached single-project repairs."""
+    return plan.get("repair_projects", [plan["repair_project"]] if plan.get("repair_project") else [])
+
+
+def _affected(plan):
+    return [
+        n
+        for i, n in enumerate(plan["nodes"])
+        if any(r["actual"][i] != r["expected"][i] for r in plan["trials"][0]["results"])
+    ]
+
+
+def _failure(state, plan, original=None, *, project=None):
+    trial = plan["trials"][0]
+    project = project or plan["repair_project"]
+    i, n = next((i, n) for i, n in enumerate(plan["nodes"]) if n["project"] == project)
+    advice = plan.get("reuse")
+    if advice and "by_project" in advice:
+        advice = dict(id=advice["id"], version=advice["version"], guidance=advice["by_project"][project])
     (repo,) = n["paths"]
     group = original or manual_completion._registered_group(state, state["runs"][n["run"]])
     examples = [
@@ -192,39 +213,67 @@ def _failure(state, plan, original=None):
         returncode=1,
         script_sha256=digest([plan["cases"], plan["adapter"]]),
         parameters=plan["parameters"],
-        skill=plan.get("reuse"),
+        skill=advice,
     )
+
+
+def _group_matches(state, plan, *, queuing=False, completed=False):
+    """Every peer must remain pinned to its original or its own recorded repair."""
+    first = plan["trials"][0]
+    targets = _targets(plan)
+    if not targets or targets != [n["project"] for n in _affected(plan)]:
+        return False
+    for n in plan["nodes"]:
+        project = n["project"]
+        peer = state["runs"][n["run"]]
+        current = manual_completion._registered_group(state, peer)
+        if not current:
+            return False
+        original = current
+        if queuing or project not in targets:
+            if not _verified(state, peer):
+                return False
+        else:
+            repairs = peer["workflow"].get("repairs", [])
+            if len(repairs) != 1 or peer["workflow"]["status"] not in {"active", "completed"}:
+                return False
+            repair = repairs[0]
+            original = repair["prior_group"]
+            fixed = repair.get("fixed_group")
+            if current != (fixed or original) or repair["status"] not in (
+                "queued",
+                "developing",
+                "rechecking",
+                "local_verified",
+                "passed",
+            ):
+                return False
+            if completed and (
+                not fixed or fixed == original or repair["status"] not in ("local_verified", "passed")
+            ):
+                return False
+            if len(targets) > 1 and digest(repair.get("failure")) != digest(
+                _failure(state, plan, original, project=project)
+            ):
+                return False
+        if original["id"] != first["groups"].get(project):
+            return False
+    return True
 
 
 def matches(db, state, plan, run, failure, queuing):
     if plan["phase"] != ("probing" if queuing else "repairing") or len(plan["trials"]) != 1:
         return False
-    (first,) = plan["trials"]
+    first = plan["trials"][0]
     if first["passed"] or not _intact(first):
         return False
-    original = None
-    for n in plan["nodes"]:
-        own = n["project"] == plan["repair_project"]
-        peer = state["runs"][n["run"]]
-        if own != (run["key"] == n["run"]):
-            return False
-        group = manual_completion._registered_group(state, peer)
-        if not group:
-            return False
-        if own:
-            if not queuing:
-                repairs = peer["workflow"].get("repairs", [])
-                if len(repairs) != 1 or group != repairs[0].get("fixed_group", repairs[0]["prior_group"]):
-                    return False
-                group = repairs[0]["prior_group"]
-            original = group
-        elif not _verified(state, peer):
-            return False
-        if group["id"] != first["groups"][n["project"]]:
-            return False
+    node = next((n for n in plan["nodes"] if n["run"] == run["key"]), None)
+    if not node or node["project"] not in _targets(plan) or not _group_matches(state, plan, queuing=queuing):
+        return False
     if plan.get("reuse") and plan["reuse"] != network_skills.select(db, state, plan):
         return False
-    return original is not None and digest(failure) == digest(_failure(state, plan, original))
+    original = None if queuing else run["workflow"]["repairs"][0]["prior_group"]
+    return digest(failure) == digest(_failure(state, plan, original, project=node["project"]))
 
 
 def _block(plan, reason):
@@ -236,8 +285,9 @@ def _advance(db, state, plan, result, formal):
         plan["receipts"].append(result)
         if result["passed"]:
             plan.update(phase="passed", finished=now())
-            if plan.get("repair_project"):
-                node = next(n for n in plan["nodes"] if n["project"] == plan["repair_project"])
+            for node in plan["nodes"]:
+                if node["project"] not in _targets(plan):
+                    continue
                 state["runs"][node["run"]]["workflow"]["repairs"][-1].update(
                     status="passed", completed_at=now()
                 )
@@ -253,19 +303,27 @@ def _advance(db, state, plan, result, formal):
     if len(plan["trials"]) > 1:
         _block(plan, "自动返修后仍有差异，请人工复核")
         return
-    affected = [
-        n
-        for i, n in enumerate(plan["nodes"])
-        if any(r["actual"][i] != r["expected"][i] for r in result["results"])
-    ]
-    if len(affected) != 1 or len(affected[0]["paths"]) != 1:
-        _block(plan, "差异无法归因到唯一项目和仓库，请复核")
+    affected = _affected(plan)
+    if (
+        not affected
+        or any(len(n["paths"]) != 1 for n in affected)
+        or len({next(iter(n["paths"])) for n in affected}) != len(affected)
+    ):
+        _block(plan, "多个输出无法分别归属到独立仓库，请复核")
         return
-    (node,) = affected
-    plan["repair_project"] = node["project"]
+    plan["repair_projects"] = [n["project"] for n in affected]
+    if len(affected) == 1:
+        plan["repair_project"] = affected[0]["project"]
     plan["reuse"] = network_skills.select(db, state, plan)
     try:
-        network_patch.queue(db, state, state["runs"][node["run"]], _failure(state, plan))
+        project_patch.queue_batch(
+            db,
+            state,
+            [
+                (state["runs"][node["run"]], _failure(state, plan, project=node["project"]))
+                for node in affected
+            ],
+        )
     except PlatformError:
         _block(plan, "原授权或实测不足以安全返修，请复核责任项目")
         return

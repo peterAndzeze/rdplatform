@@ -1,61 +1,26 @@
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 
 // A short-lived, local Java process per service. One ledger per service instance.
 // Business responses come from the authorized Git blobs, never the case oracle.
 public final class NetworkRpc {
-    private record Receipt(String request, String response, int units, int amount) {}
+    interface Business { Receipt apply(String role, String payload); }
+    record Receipt(String request, String response, int units, int amount) {}
     private final ConcurrentMap<String, Receipt> ledger = new ConcurrentHashMap<>();
     private final AtomicInteger executions = new AtomicInteger();
     private final AtomicInteger received = new AtomicInteger();
     private final AtomicInteger losses = new AtomicInteger();
     private final AtomicInteger conflicts = new AtomicInteger();
     private final String role;
+    private final Business business;
     private final String secret = System.getenv("RPC_SESSION");
 
-    private NetworkRpc(String role) {
+    private NetworkRpc(String role, Business business) {
+        this.business = business;
         this.role = role;
-    }
-
-    private Receipt apply(String payload) {
-        int[] a = Arrays.stream(payload.split(",")).mapToInt(Integer::parseInt).toArray();
-        int age = a[0], days = a[1], count = a[2], unit = a[3], total = a[4];
-        boolean accepted = a[5] == 1;
-        int units = 0, amount = 0;
-        String answer;
-        switch (role) {
-            case "orders" -> {
-                if (Orders.cancel() != days) throw new IllegalStateException();
-                units = Orders.eligible(age, count, total) ? 1 : 0;
-                answer = Integer.toString(units);
-            }
-            case "stock" -> {
-                if (Stock.cancel() != days) throw new IllegalStateException();
-                units = Stock.release(age, accepted, count);
-                answer = Integer.toString(units);
-            }
-            case "settlement" -> {
-                if (Settlement.cancel() != days) throw new IllegalStateException();
-                amount = Settlement.amount(age, accepted, count, unit);
-                answer = Integer.toString(amount);
-            }
-            case "reminders" -> {
-                if (Reminders.cancel() != days) throw new IllegalStateException();
-                // A notification cannot be emitted before both upstream effects are reconciled.
-                if ((accepted && a[6] != count) || (!accepted && a[6] != 0)
-                        || a[7] != Math.multiplyExact(a[6], unit)) throw new IllegalStateException();
-                units = Reminders.validAt(age, Reminders.refundDays(), count) ? 1 : 0;
-                amount = ReminderValue.value(unit, total, count);
-                answer = units + "," + amount;
-            }
-            default -> throw new IllegalArgumentException();
-        }
-        executions.incrementAndGet();
-        return new Receipt(payload, answer, units, amount);
     }
 
     private void handle(Socket socket) {
@@ -74,7 +39,11 @@ public final class NetworkRpc {
             }
             if (!args[1].matches("[0-9a-f]{32}")) return;
             received.incrementAndGet();
-            Receipt entry = ledger.computeIfAbsent(args[1], key -> apply(args[2]));
+            Receipt entry = ledger.computeIfAbsent(args[1], key -> {
+                Receipt result = business.apply(role, args[2]);
+                executions.incrementAndGet();
+                return result;
+            });
             if (!entry.request().equals(args[2])) {
                 conflicts.incrementAndGet();
                 writer.println("conflict");
@@ -89,8 +58,8 @@ public final class NetworkRpc {
         }
     }
 
-    public static void main(String[] args) throws IOException {
-        var service = new NetworkRpc(args[0]);
+    static void serve(String role, Business business) throws IOException {
+        var service = new NetworkRpc(role, business);
         var workers = Executors.newFixedThreadPool(12);
         try (var listener = new ServerSocket(0, 128, InetAddress.getByName("127.0.0.1"))) {
             System.out.println(listener.getLocalPort());

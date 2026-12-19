@@ -252,11 +252,29 @@ def _public(db, state, actor, plan, side):
     full = len(visible) == len(plan["nodes"])
     phase, reason = _status(db, state, plan)
     actions, nodes = [], []
+    targets = plan.get("repair_projects", [plan["repair_project"]] if plan.get("repair_project") else [])
     for n in plan["nodes"] if full else [own]:
         row = link._side_view(db, state, n)
         row["approved"] = n["project"] in plan["owners"]
         if row["status"] == "ready" and not row["approved"]:
             row["status"] = "pending"
+        if n["project"] in targets and plan["trials"]:
+            first = plan["trials"][0]
+            index = plan["nodes"].index(n)
+            flow = state["runs"][n["run"]].get("workflow") or {}
+            repair = (flow.get("repairs") or [{}])[-1]
+            status = {
+                "queued": "queued",
+                "developing": "running",
+                "rechecking": "submitted",
+                "local_verified": "submitted",
+                "passed": "passed",
+            }.get(repair.get("status"), "blocked")
+            row.update(
+                repair_status="blocked" if phase in ("stale", "blocked") else status,
+                prior_group=first["groups"][n["project"]],
+                failed_cases=sum(v["actual"][index] != v["expected"][index] for v in first["results"]),
+            )
         if not full:
             row.update(requires=[], level=1)
         nodes.append(row)
@@ -287,6 +305,7 @@ def _public(db, state, actor, plan, side):
         trials=plan["trials"] if full else [],
         receipts=plan["receipts"] if full else [],
         repair_project=plan.get("repair_project", "") if full else "",
+        repair_projects=targets if full else [],
     )
     row["token"] = digest([row, plan["revision"], link._authority(db, state, actor, own)])
     return deepcopy(row)

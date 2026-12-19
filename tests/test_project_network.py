@@ -368,3 +368,91 @@ class NetworkTests(TestCase):
         with self.assertRaises(PlatformError):
             self.worker.configure(config)
         self.assertFalse(self.worker.tick())
+
+    def test_two_repair_groups_may_advance_separately_but_neither_can_substitute_a_third(self):
+        from rdplatform import manual_completion, network_execution as engine
+
+        key = self.seed_checked(self.run_probe)
+        with self.app.store.transaction() as db:
+            state = self.app.store.load(db, self.owner.workspace)
+            plan = state["project_networks"][key]
+            ticket = dict(engine._material(db, state, plan, False), nonce="b" * 64)
+            result = engine.evaluate(
+                db, plan, ticket, [self.run_probe(ticket)[0] | {"actual": [[1], [0], [2]]}]
+            )
+            plan.update(phase="repairing", trials=[result], repair_projects=[self.target, self.third])
+            source, left, right = [state["runs"][node["run"]] for node in plan["nodes"]]
+            for run, value in [(left, 0), (right, 2)]:
+                prior = manual_completion._registered_group(state, run)
+                failure = engine._failure(
+                    state, plan, prior, project=state["requirements"][run["requirement"]]["project"]
+                )
+                self.assertEqual(failure["examples"], [dict(inputs=[7], actual=[value], expected=[1])])
+                run["workflow"]["repairs"] = [
+                    dict(status="queued", prior_group=prior, failure=deepcopy(failure))
+                ]
+            a, b = [r["workflow"]["repairs"][0] for r in (left, right)]
+            self.assertTrue(engine.matches(db, state, plan, left, a["failure"], False))
+            self.assertFalse(engine.matches(db, state, plan, left, b["failure"], False))
+            right["workflow"]["status"] = "blocked"
+            self.assertFalse(engine.matches(db, state, plan, left, a["failure"], False))
+            right["workflow"]["status"] = "active"
+            b["failure"]["examples"][0]["expected"][0] = True
+            self.assertFalse(engine.matches(db, state, plan, left, a["failure"], False))
+            b["failure"]["examples"][0]["expected"][0] = 1
+            left["tasks"][0]["change"]["commit"] = "0" * 40
+            self.assertFalse(engine.matches(db, state, plan, right, b["failure"], False))
+            a.update(status="local_verified", fixed_group=manual_completion._registered_group(state, left))
+            left["validation"][0]["commit"] = "0" * 40
+            self.assertTrue(engine.matches(db, state, plan, right, b["failure"], False))
+            self.assertIsNone(engine._material(db, state, plan, False))
+            right["tasks"][0]["change"]["commit"] = "1" * 40
+            right["validation"][0]["commit"] = "1" * 40
+            right["workflow"]["status"] = "completed"
+            b.update(status="local_verified", fixed_group=manual_completion._registered_group(state, right))
+            self.assertIsNotNone(engine._material(db, state, plan, False))
+            a["failure"]["digest"] = "c" * 64
+            self.assertFalse(engine.matches(db, state, plan, right, b["failure"], False))
+            self.assertIsNone(engine._material(db, state, plan, False))
+            a["failure"]["digest"] = result["digest"]
+            source["tasks"][0]["change"]["commit"] = "2" * 40
+            source["validation"][0]["commit"] = "2" * 40
+            self.assertIsNone(engine._material(db, state, plan, False))
+
+    def test_multi_skill_cannot_pass_peer_columns_into_local_advice_or_survive_tampering(self):
+        from rdplatform import network_skills as skills
+
+        self.register()
+        with self.app.store.transaction() as db:
+            state = self.app.store.load(db, self.owner.workspace)
+            (plan,) = state["project_networks"].values()
+            plan["trials"] = [
+                dict(
+                    digest="a" * 64,
+                    passed=False,
+                    results=[dict(inputs=[7], expected=[[1], [1], [1]], actual=[[1], [0], [2]])],
+                )
+            ]
+            plan["phase"] = "passed"
+            plan["receipts"] = [dict(passed=True, digest="b" * 64)]
+            skills.capture(state, plan)
+            skills.review(db, state, plan, self.owner, True)
+            selected = skills.select(db, state, plan)
+            self.assertIn("by_project", selected)
+            self.assertIn("偏低", selected["by_project"][self.target])
+            self.assertNotIn("偏高", selected["by_project"][self.target])
+            self.assertIn("偏高", selected["by_project"][self.third])
+            state[skills.LEDGER][selected["id"]]["by_project"][self.target] = "changed"
+            self.assertIsNone(skills.select(db, state, plan))
+
+    def test_pending_project_does_not_gain_cross_project_details_for_failed_cases(self):
+        def measure(ticket):
+            return [self.run_probe(ticket)[0] | {"actual": [[1], [0], [2]]}]
+
+        self.seed_checked(measure)
+        self.worker.tick()
+        private = self.panel(1, self.writer)
+        self.assertEqual(private.get("repair_projects"), [])
+        self.assertEqual(private["trials"], [])
+        self.assertIsNone(private["skill"])
+        self.assertNotIn(self.third, str(private))

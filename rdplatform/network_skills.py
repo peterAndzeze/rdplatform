@@ -77,12 +77,15 @@ def _lesson(plan):
     if len(affected) == 1:
         i = next(i for i, n in enumerate(plan["nodes"]) if n["project"] == affected[0][0])
         rules = patterns(plan["parameters"], rows, i)
+    if len(affected) > 1:
+        indices = {n["project"]: i for i, n in enumerate(plan["nodes"])}
+        rules = {p: patterns(plan["parameters"], rows, indices[p]) for p, _ in affected}
     return digest([_scope(plan), affected, rules]), affected, rules
 
 
 def _guidance(affected, verified):
     if len(affected) != 1:
-        return "多个服务同时出现差异。先隔离上游输入和下游计算，等待归属复核。"
+        return f"{len(affected)} 个项目出现偏差，按各仓原始输入复现，保留未出错项目的提交，整组重新验收。"
     directions = [
         f"第{j}列" + ("双向偏差" if lo and hi else "偏低" if lo else "偏高") for j, lo, hi in affected[0][1]
     ]
@@ -110,7 +113,15 @@ def capture(state, plan):
     s["negative"] = [r["digest"] for r in plan["trials"] + plan["receipts"] if not r["passed"]]
     s["positive"] = [r["digest"] for r in plan["receipts"] if r["passed"] and plan["phase"] == "passed"]
     s["failures"], s["successes"] = len(s["negative"]), len(s["positive"])
-    s["guidance"] = _guidance(affected, s["successes"] > 0) + "".join(r + "。" for r in rules[:3])
+    verified = s["successes"] > 0
+    s["guidance"] = _guidance(affected, verified)
+    if len(affected) > 1:
+        s["by_project"] = {
+            p: _guidance([(p, signs)], verified) + "".join(r + "。" for r in rules[p][:3])
+            for p, signs in affected
+        }
+    else:
+        s["guidance"] += "".join(r + "。" for r in rules[:3])
 
 
 def view(state, plan):
@@ -120,9 +131,10 @@ def view(state, plan):
 
 
 def _seal(row):
-    return digest(
-        [row[k] for k in ("match", "id", "version", "guidance", "negative", "positive", "approved")]
-    )
+    fields = [row[k] for k in ("match", "id", "version", "guidance", "negative", "positive", "approved")]
+    if "by_project" in row:
+        fields.append(row["by_project"])
+    return digest(fields)
 
 
 def _live(db, state, row):
@@ -142,7 +154,7 @@ def select(db, state, plan):
         return
     for row in state.get(LEDGER, {}).values():
         if row["match"] == lesson[0] and _live(db, state, row):
-            return {k: row[k] for k in ("id", "version", "guidance")}
+            return {k: row[k] for k in ("id", "version", "guidance", "by_project") if k in row}
 
 
 def review(db, state, plan, actor, approve):

@@ -4,6 +4,7 @@ Run python3 -B -m tests.network_live. Projects, identities and sign-offs
 are disposable. Submitted commits, local model calls and RPCs are real.
 """
 from collections import Counter
+from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
@@ -86,30 +87,49 @@ EDITORS = [Actor(f"模拟需求{i}", "lab", "editor", f"network-editor-{i}") for
 TESTERS = [Actor(f"模拟测试{i}", "lab", "editor", f"network-qa-{i}") for i in range(4)]
 
 
-def _repository(path, i):
+@dataclass(frozen=True)
+class Scenario:
+    sources: list
+    candidates: list
+    fixes: dict
+    cases: list
+    expect: tuple
+    old: int
+    days: int
+    errors: set
+    driver: str
+
+
+V6 = Scenario(SOURCE,CANDIDATE,{3:FIXED},CASES,EXPECT,5,3,
+              {"partial","deadline","both","old","zero"},"NetworkOrders")
+
+
+def _repository(path, i, scenario):
     path.mkdir()
     GitWorkspace.git(path, "init", "--initial-branch=main", "--template=")
-    for name, body in SOURCE[i].items():
+    for name, body in scenario.sources[i].items():
         (path/name).write_text(body, encoding="utf-8")
     # Only exact rehearsed source trees may reach the Java compiler. Contract
     # checks below use runtime values from the actual Git objects.
-    approved = [CANDIDATE[i], FIXED] if i == 3 else [CANDIDATE[i]]
+    approved = [scenario.candidates[i]]
+    if i in scenario.fixes:
+        approved.append(scenario.fixes[i])
     hashes = [{k:sha256(v.encode()).hexdigest() for k,v in tree.items()} for tree in approved]
     check = ("from pathlib import Path\nimport hashlib\n"
              "actual = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in Path('.').glob('*.java')}\n"
              f"assert actual in {hashes!r}\n")
     (path/"check.py").write_text(check, encoding="utf-8")
     GitWorkspace.git(path, "add", ".")
-    GitWorkspace.git(path, "commit", "-m", "Five-day refund baseline")
+    GitWorkspace.git(path, "commit", "-m", f"{scenario.old}-day refund baseline")
     return RepoBinding(path, (sys.executable, "-B", "check.py"))
 
 
-def _text(i, days):
-    return f"# 业务规则\nBR-01 退款时限为{days}天。\n# 验收标准\n- {AC[i]} 按 BR-01 核对{TITLES[i]}。{EXPECT[i]}"
+def _text(i, days, scenario=V6):
+    return f"# 业务规则\nBR-01 退款时限为{days}天。\n# 验收标准\n- {AC[i]} 按 BR-01 核对{TITLES[i]}。{scenario.expect[i]}"
 
 
-def _setup(root):
-    bindings = {("lab", repo):_repository(root/repo, i) for i,repo in enumerate(REPOS)}
+def _setup(root, scenario=V6):
+    bindings = {("lab", repo):_repository(root/repo, i, scenario) for i,repo in enumerate(REPOS)}
     app = Platform(root/"state", bindings)
     maintenance.register_bootstrap(app.store, (*OWNERS, *EDITORS, *TESTERS))
     product = app.apply(OWNER, "register_product", dict(name="门店履约", purpose="门店售后与取消", projects=[]))
@@ -131,19 +151,21 @@ def _setup(root):
                       write_repos=[repo] if role == "业务系统开发" else [],
                       environments={"test":perms} if perms else {}))
         versions = ((30, 21, 14, 7, 5), (5,), (5,), (14, 7, 5))[i]
-        row = app.apply(EDITORS[i], "create_requirement", dict(project=pid, title=TITLES[i], source=_text(i, versions[0])))
+        if versions[-1] != scenario.old:
+            versions += (scenario.old,)
+        row = app.apply(EDITORS[i], "create_requirement", dict(project=pid, title=TITLES[i], source=_text(i, versions[0], scenario)))
         old = dict(requirement=row["id"], version=1)
         app.apply(EDITORS[i], "confirm", old)
         for days in versions[1:]:
-            old = pair._advance(app, EDITORS[i], old, _text(i, days))
+            old = pair._advance(app, EDITORS[i], old, _text(i, days, scenario))
         history.append(old)
     return app, product["id"], projects, history
 
 
-def _review(app, i, ref, roles, drafts):
+def _review(app, i, ref, roles, drafts, scenario):
     final = len(drafts) == 4
-    notes = dict(questions="核对取消资格、数量与截止日期。", rules="BR-01 退款时限为3天。",
-                 decisions=EXPECT[i], compatibility="保留既有调用接口，按已审时限调整。",
+    notes = dict(questions="核对取消资格、数量与截止日期。", rules=f"BR-01 退款时限为{scenario.days}天。",
+                 decisions=scenario.expect[i], compatibility="保留既有调用接口，按已审时限调整。",
                  risks="需复验截止时点、金额、重复请求和跨项目调用。",
                  commits="待提交后核验。", checks="等待测试复核。")
     for role in roles:
@@ -167,9 +189,9 @@ def _review(app, i, ref, roles, drafts):
         assert board["stages"][ROLES.index(role)]["history"][-1]["reviewed"]
 
 
-def _prepare(app, i, old, drafts):
-    ref = pair._advance(app, EDITORS[i], old, _text(i, 3))
-    _review(app, i, ref, ROLES[:2], drafts)
+def _prepare(app, i, old, drafts, scenario=V6):
+    ref = pair._advance(app, EDITORS[i], old, _text(i, scenario.days, scenario))
+    _review(app, i, ref, ROLES[:2], drafts, scenario)
     sheet = app.apply(EDITORS[i], "preview_requirement_design", ref)
     for item in sheet["items"]:
         sheet = app.apply(EDITORS[i], "review_requirement_item", dict(**ref, expected_revision=sheet["revision"],
@@ -186,8 +208,8 @@ def _prepare(app, i, old, drafts):
     assert audit["status"] == "repair", audit
     row, = audit["findings"]
     assert (row["kind"], row["repo"], row["method"], row["line"]) == ("refund", REPOS[i], CLASSES[i]+".refundDays", 6)
-    assert (row["actual"], row["expected"]) == ("5", "3")
-    _review(app, i, ref, ROLES[2:], drafts)
+    assert (row["actual"], row["expected"]) == (str(scenario.old), str(scenario.days))
+    _review(app, i, ref, ROLES[2:], drafts, scenario)
     return ref, plan, run["key"]
 
 
@@ -197,7 +219,8 @@ ROLLBACK = "rollback_network_skill"
 
 
 class _Board:
-    def __init__(self, app, refs, projects, runs):
+    def __init__(self, app, refs, projects, runs, scenario=V6):
+        self.scenario = scenario
         self.app, self.refs, self.projects, self.runs = app, refs, projects, runs
         self.views, self.workspaces, self.actions, self.denied = {}, {}, [], {}
         self.starts, self.races = [], []
@@ -244,7 +267,7 @@ class _Board:
         raise AssertionError(f"{label} unexpectedly succeeded")
 
     def start(self, i):
-        return dict(run=self.runs[i], development_model=models.QWEN_ID, source_paths="\n".join(sorted(SOURCE[i])))
+        return dict(run=self.runs[i], development_model=models.QWEN_ID, source_paths="\n".join(sorted(self.scenario.sources[i])))
 
     def authorize(self):
         row = self.capture(0,"ready")
@@ -318,7 +341,7 @@ class _Board:
         assert sum(attempts)==1 and len(records)==before+1, self.races
 
 
-def _observe(calls, revoke=None):
+def _observe(calls, revoke=None, scenario=V6):
     def observe(model, body, reply):
         assert models.is_local(model) and model["runtime"] == "managed-qwen" and model["id"] == models.QWEN_ID
         operation = body["response_format"]["json_schema"]["name"]
@@ -329,15 +352,18 @@ def _observe(calls, revoke=None):
             if operation == "source_edits":
                 data = json.loads(text)
                 if "failed_commit" in data:
-                    assert data["repository"] == REPOS[-1] and data["files"] == CANDIDATE[-1]
-                    assert data["paths"] == sorted(FIXED) and data["criterion"] == AC[-1]
-                    assert all(k not in text for k in (*FILES[:-1], *AC[:-1]))
-                    call.update(repo=REPOS[-1], failed_commit=data["failed_commit"], files=data["paths"],
+                    i = REPOS.index(data["repository"])
+                    assert i in scenario.fixes and data["files"] == scenario.candidates[i]
+                    assert data["paths"] == sorted(scenario.fixes[i]) and data["criterion"] == AC[i]
+                    for j, peer in enumerate(scenario.sources):
+                        if i != j:
+                            assert AC[j] not in text and not any(k in text for k in peer)
+                    call.update(repo=REPOS[i],max_tokens=body["max_tokens"], failed_commit=data["failed_commit"], files=data["paths"],
                                 examples=data["examples"], receipt=data["receipt_sha256"], skill=data["skill"])
                 else:
                     row, = data["requirement"]["rule_repairs"]
                     i = REPOS.index(row["repo"])
-                    assert row["commit"] == data["git_baseline"] and set(data["files"]) == set(SOURCE[i])
+                    assert row["commit"] == data["git_baseline"] and set(data["files"]) == set(scenario.sources[i])
                     assert row["path"] == FILES[i] and not data["requirement"].get("checked_dependencies")
                     call.update(repo=REPOS[i], files=list(data["files"]), base=row["commit"])
             if operation == "team_draft":
@@ -365,8 +391,8 @@ def _finish(board, i, drafts, record):
     result = app.apply(TESTERS[i],"retest_rule_code",dict(**ref, token=info["token"]))["implementation"]
     assert result["status"] == "verified"
     point, = result["corrections"]
-    assert point["commit"] == commit and point["actual"] == "3"
-    _review(app,i,ref,ROLES[2:],drafts)
+    assert point["commit"] == commit and point["actual"] == str(board.scenario.days)
+    _review(app,i,ref,ROLES[2:],drafts,board.scenario)
 
 
 def _commits(root):
@@ -384,7 +410,8 @@ def _interrupt(board, root, records, calls, grant):
         if not board.app.dispatch.tick():
             break
     assert board.capture(0,"revoked")["phase"] == "stale"
-    board.app.apply(OWNER,"set_access_grant",dict(**grant,repos=["reminders"],write_repos=["reminders"],
+    repo = REPOS[board.projects.index(grant["project"])]
+    board.app.apply(OWNER,"set_access_grant",dict(**grant,repos=[repo],write_repos=[repo],
                     environments={"test":["read"]}))
     for _ in range(8):
         if not board.app.dispatch.tick():
@@ -399,38 +426,45 @@ def _interrupt(board, root, records, calls, grant):
     return dict(before=before,after=after)
 
 
-def _assert_receipts(root, plans, records):
+def _assert_receipts(root, plans, records, scenario):
     assert len(records)==3
     first, second, formal = records
     assert [r["ticket"]["phase"] for r in records] == ["trial","trial","formal"]
     assert len({r["ticket"]["nonce"] for r in records})==3
-    assert len({v["trace"] for r in records for v in r["values"]}) == 3*len(CASES)
+    assert len({v["trace"] for r in records for v in r["values"]}) == 3*len(scenario.cases)
     assert second["ticket"]["nodes"] == formal["ticket"]["nodes"]
     diffs = {}
     for i,(before,after) in enumerate(zip(first["ticket"]["nodes"], second["ticket"]["nodes"],strict=True)):
         repo = REPOS[i]
         old,new = before["commits"][repo], after["commits"][repo]
-        assert (old != new) == (before["group"] != after["group"]) == (i == 3)
+        assert (old != new) == (before["group"] != after["group"]) == (i in scenario.fixes)
         base = plans[i]["tasks"][0]["baseline"]
         def changed(left,right):
             return GitWorkspace.git(root/repo,"diff","--name-only",left,right,local_only=True).stdout.splitlines()
         assert changed(base,old) == [FILES[i]]
         diffs[repo] = changed(old,new)
-        assert diffs[repo] == (sorted(FIXED) if i==3 else [])
+        assert diffs[repo] == sorted(scenario.fixes.get(i,{}))
     return diffs
 
 
 def _execute(board, root, drafts, plans, calls, records, mark, revoke):
+    scenario = board.scenario
     board.authorize()
     mark("authorization")
     board.develop()
     board.race("initial_trial",records)
     failed = board.capture(0,"failed")
     print("trial",failed["phase"],failed["reason"],file=sys.stderr)
-    assert failed["phase"]=="repairing" and failed["repair_project"]==board.projects[3]
+    assert failed["phase"]=="repairing"
+    if len(scenario.fixes)==1:
+        assert failed["repair_project"]==board.projects[3]
+    else:
+        assert failed["repair_projects"]==[board.projects[i] for i in scenario.fixes]
+        for i in scenario.fixes:
+            board.capture(i,"failed")
     assert not failed["receipts"] and failed["skill"]["failures"]==1 and not failed["skill"]["successes"]
     first, = failed["trials"]
-    assert {v["id"] for v in first["results"] if not v["passed"]}=={"partial","deadline","both","old","zero"}
+    assert {v["id"] for v in first["results"] if not v["passed"]}==scenario.errors
     board.capture(3,"failed")
     board.capture(3,"limited_failed",EDITORS[3])
     before = board.gate("failed")
@@ -443,10 +477,15 @@ def _execute(board, root, drafts, plans, calls, records, mark, revoke):
     retest = board.capture(0,"review")
     assert retest["phase"]=="review" and not retest["receipts"]
     assert retest["trials"][0] == first and retest["trials"][1]["passed"]
-    patch, = [c for c in calls if "failed_commit" in c]
-    assert patch["failed_commit"] == records[0]["ticket"]["nodes"][-1]["commits"][REPOS[-1]]
-    assert patch["examples"] == [dict(inputs=v["inputs"],actual=v["actual"][-1],expected=v["expected"][-1])
-                                  for v in first["results"]]
+    patches = [c for c in calls if "failed_commit" in c]
+    assert sorted(c["repo"] for c in patches)==sorted(REPOS[i] for i in scenario.fixes)
+    for patch in patches:
+        i = REPOS.index(patch["repo"])
+        assert patch["receipt"]==first["digest"]
+        assert patch["failed_commit"] == records[0]["ticket"]["nodes"][i]["commits"][REPOS[i]]
+        assert patch["examples"] == [dict(inputs=v["inputs"],actual=v["actual"][i],expected=v["expected"][i])
+                                     for v in first["results"]]
+        board.capture(i,"review")
     assert not board.app.dispatch.tick()
     board.gate("review")
     board.capture(3,"review")
@@ -477,7 +516,7 @@ def _execute(board, root, drafts, plans, calls, records, mark, revoke):
         board.deny("old_"+repo,OWNER,"complete_delivery",before[i])
         board.deny("pretrial_"+repo,OWNER,"complete_delivery",forms[i])
     mark("formal_verification")
-    return dict(diffs=_assert_receipts(root,plans,records))
+    return dict(diffs=_assert_receipts(root,plans,records,scenario))
 
 
 def _skill(board, grant, *, reuse=None):
@@ -494,22 +533,24 @@ def _skill(board, grant, *, reuse=None):
     board.app.apply(OWNER,"revoke_access_grant",grant)
     assert board.capture(0,"revoked")["phase"]=="stale"
     board.gate("revoked")
-    board.app.apply(OWNER,"set_access_grant",dict(**grant,repos=["reminders"],write_repos=["reminders"],
+    repo = REPOS[board.projects.index(grant["project"])]
+    board.app.apply(OWNER,"set_access_grant",dict(**grant,repos=[repo],write_repos=[repo],
                     environments={"test":["read"]}))
     assert board.capture(0,"regranted")["phase"]=="stale"
     board.gate("regranted")
 
 
-def _round(root, app, product, projects, history, *, revoke=False):
+def _round(root, app, product, projects, history, *, revoke=False, scenario=V6):
     from tests import network_rpc_live
     drafts,refs,plans,runs = [{} for _ in REPOS],[],[],[]
     calls,records,log,marks,phases = [],[],[],{},{}
     dev, = [w for w in app.apply(OWNER,"configure_employees",{}) if w["role"]=="业务系统开发"]
-    grant = dict(project=projects[-1],kind="employee",subject=access.employee_id(dev))
+    grant = dict(project=projects[max(scenario.fixes)],kind="employee",subject=access.employee_id(dev))
 
     def runner(ticket):
-        return network_rpc_live.measure(ticket,root,projects,records,repos=REPOS,sources=SOURCE,
-                                        initial=CANDIDATE,corrected=FIXED,frozen=CASES)
+        return network_rpc_live.measure(ticket,root,projects,records,repos=REPOS,sources=scenario.sources,
+                                        initial=scenario.candidates,corrected=scenario.fixes,
+                                        frozen=scenario.cases,driver=scenario.driver)
 
     def drop():
         app.apply(OWNER,"revoke_access_grant",grant)
@@ -523,17 +564,17 @@ def _round(root, app, product, projects, history, *, revoke=False):
         print(label,phases[label],file=sys.stderr,flush=True)
         start = monotonic()
 
-    with (measure() as timing, prior._operations(app,log), _observe(calls,drop if revoke else None)):
+    with (measure() as timing, prior._operations(app,log), _observe(calls,drop if revoke else None,scenario)):
         for i,repo in enumerate(REPOS):
-            ref,plan,key = _prepare(app,i,history[i],drafts[i])
+            ref,plan,key = _prepare(app,i,history[i],drafts[i],scenario)
             refs.append(ref)
             plans.append(plan)
             runs.append(key)
             mark(repo+"_review")
         nodes = [dict(**ref,project=projects[i],requires=[projects[k] for k in REQUIRES[i]],
-                      criterion=AC[i],paths={REPOS[i]:sorted(SOURCE[i])}) for i,ref in enumerate(refs)]
-        app.project_coordinator.network.register("lab",product,nodes,CASES,runner,parameters=PARAMETERS)
-        board = _Board(app,refs,projects,runs)
+                      criterion=AC[i],paths={REPOS[i]:sorted(scenario.sources[i])}) for i,ref in enumerate(refs)]
+        app.project_coordinator.network.register("lab",product,nodes,scenario.cases,runner,parameters=PARAMETERS)
+        board = _Board(app,refs,projects,runs,scenario)
         proof = _execute(board,root,drafts,plans,calls,records,mark,grant if revoke else None)
     data = dict(refs=refs,nodes=nodes,plans=plans,product=product,calls=calls,measurements=records,
                 actions=board.actions,views=board.views,workspaces=board.workspaces,denied=board.denied,
@@ -543,8 +584,8 @@ def _round(root, app, product, projects, history, *, revoke=False):
     if not revoke:
         counts = Counter(log)
         rounds = [board.workspaces["orders_passed"]["runs"][key]["workflow"]["round"] for key in runs]
-        assert rounds == [1,1,1,2] and marks["autofix_retest"]==marks["initial_failure"]
-        assert len(calls) == len({c["request"] for c in calls}) == 25
+        assert rounds == [1+int(i in scenario.fixes) for i in range(4)] and marks["autofix_retest"]==marks["initial_failure"]
+        assert len(calls) == len({c["request"] for c in calls}) == 24+len(scenario.fixes)
         reviews = {k:counts[k] for k in ("confirm","save_team_output","review_requirement_item",
                                         "approve_requirement_design",SIGN)}
         data["metrics"] = dict(simulated_reviews=reviews, review_count=sum(reviews.values()), real_human_reviews=None,
@@ -553,23 +594,23 @@ def _round(root, app, product, projects, history, *, revoke=False):
                                model_tokens=sum(c["tokens"] for c in calls),
                                model_ms=round(sum(t for k,t in timing["stage_ms"].items() if k.startswith("model.")),3),
                                elapsed_ms=round(sum(phases.values()),3),
-                               rpc_passes=[sum(v["actual"]==c["expected"] for v,c in zip(r["values"],CASES,strict=True))
+                               rpc_passes=[sum(v["actual"]==c["expected"] for v,c in zip(r["values"],scenario.cases,strict=True))
                                            for r in records])
-        assert data["metrics"]["rpc_passes"] == [4,9,9]
+        assert data["metrics"]["rpc_passes"] == [len(scenario.cases)-len(scenario.errors)]+[len(scenario.cases)]*2
     return data,board,grant
 
 
-def deliver(root, *, revoke=False):
+def deliver(root, *, revoke=False, scenario=V6):
     start = monotonic()
-    app,product,projects,history = _setup(root)
-    data,board,grant = _round(root,app,product,projects,history,revoke=revoke)
+    app,product,projects,history = _setup(root,scenario)
+    data,board,grant = _round(root,app,product,projects,history,revoke=revoke,scenario=scenario)
     if not revoke:
         _skill(board,grant)
     data["elapsed_ms"] = round((monotonic()-start)*1000,3)
     return data
 
 
-if __name__=="__main__":
+def main(scenario):
     import argparse
     if not __debug__:
         raise RuntimeError("enable assertions to run acceptance")
@@ -578,6 +619,10 @@ if __name__=="__main__":
     args = parser.parse_args()
     sandbox = tempfile.TemporaryDirectory()
     try:
-        print(json.dumps(deliver(Path(sandbox.name),revoke=args.revoke),ensure_ascii=False))
+        print(json.dumps(deliver(Path(sandbox.name),revoke=args.revoke,scenario=scenario),ensure_ascii=False))
     finally:
         cleanup_workspace(sandbox)
+
+
+if __name__=="__main__":
+    main(V6)

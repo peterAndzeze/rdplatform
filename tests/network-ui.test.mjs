@@ -247,3 +247,145 @@ test("交付页区分内置多文件返修策略与实际使用的 Skill 版本"
   assert.match(display(skill),/已引用 Skill v2/);
   assert.doesNotMatch(display(skill),/隐藏|hidden-skill|未引用 Skill/);
 });
+
+function multi(){
+  const f=fixture("passed");
+  f.row.repair_projects=["stock","notify"];
+  f.row.repair_project="";
+  f.nodes[1].paths.stock=["Policy.java","Hold.java"];
+  const first=f.row.trials[0];
+  first.groups.stock=group("e");
+  first.results[0].actual[1]=[7];
+  for(const i of [1,3]){
+    const n=f.nodes[i];
+    Object.assign(n,{repair_status:"passed",failed_cases:1,prior_group:first.groups[n.project]});
+  }
+  return f;
+}
+
+test("先定位两处责任仓，再按仓比较同一条失败样本、修复和正式回执",()=>{
+  const f=multi(),html=f.render();
+  assert.equal(f.command(approve).id,f.row.id);
+  assert.match(html,/联合通过/);
+  assert.equal((html.match(/data-pn-repair=/g)||[]).length,2);
+  assert.ok(html.indexOf("data-pn-repair=")<html.indexOf("data-pn-level="));
+  assert.match(html,/2 个责任仓/);
+  assert.match(html,/2\/2 已重新提交/);
+  for(const key of ["stock","notify"]){
+    const i=projects.indexOf(key);
+    const block=html.split('data-pn-repair="passed"')[i===1?1:2].split("</details>")[0];
+    for(const entry of [key,f.nodes[i].criterion,f.nodes[i].prior_group.slice(0,12),f.nodes[i].group.slice(0,12),
+      "within","原实测","返修后","正式核验","#delivery/"+key+"-run/section/workflow"]){
+      assert.ok(block.includes(entry),entry);
+    }
+    assert.ok(!block.includes(i===1?"AC-21":"AC-02"));
+  }
+  assert.equal(new Set(roles.map(r=>/data-pn-next[^>]*>([^<]+)/.exec(f.render(r.id))?.[1])).size,4);
+});
+
+test("多仓返修未全部提交时区分排队、执行中、已提交和阻塞，不误报全组通过",()=>{
+  const f=multi();
+  f.row.phase="repairing";
+  f.row.receipts=[]; f.row.trials.pop();
+  f.nodes[1].repair_status="submitted";
+  f.here.group=f.here.prior_group;
+  for(const phase of ["queued","running","blocked"]){
+    f.here.repair_status=phase;
+    const html=f.render();
+    assert.ok(html.includes('data-pn-repair="'+phase+'"'));
+    assert.match(html,/1\/2 已重新提交/);
+    assert.doesNotMatch(html,/联合通过|批准并启用/);
+    assert.equal(f.command(approve),undefined);
+  }
+});
+
+test("责任集合、旧提交、失败行数和样本必须一致，漏修和额外改仓均阻止审批",()=>{
+  for(const change of [f=>f.row.repair_projects=["notify"],f=>f.row.repair_projects=["stock","notify","stock"],
+    f=>f.row.repair_projects=["stock","notify","unknown"],f=>f.row.trials[0].groups.stock=f.nodes[1].group,
+    f=>f.row.trials[0].groups.orders=group("a"),f=>f.nodes[1].failed_cases=2,
+    f=>f.nodes[1].prior_group=group("a"),f=>f.nodes[1].repair_status="running",
+    f=>f.row.trials[0].results[0].inputs[0]++,f=>f.row.trials[0].results[0].expected[0][0]++,
+    f=>f.row.trials[0].results[0].actual[1]=[2],f=>f.row.trials[0].results[0].id="other"]){
+    const f=multi();
+    change(f);
+    assert.equal(f.command(approve),undefined,String(change));
+    assert.doesNotMatch(f.render(),/联合通过|批准并启用|data-pn-repair=/,String(change));
+  }
+});
+
+test("受限和过期视图不泄露跨仓返修数、其他项目失败样本、签署范围或提交",()=>{
+  for(const change of [f=>f.row.limited=true,f=>f.row.phase="stale"]){
+    const f=multi();
+    change(f);
+    const html=f.render();
+    assert.doesNotMatch(html,/责任仓|data-pn-repair=|库存|stock|AC-02|Hold.java|CG-eee|within|联合通过|批准并启用/);
+  }
+});
+
+test("同一项目的现场样本只展示本项目数值，异步消息的标识须按文本输出",()=>{
+  const f=multi();
+  for(const round of [...f.row.trials,...f.row.receipts])round.results[0].id="<img src=x onerror=1>";
+  const html=f.render();
+  assert.ok(html.includes("&lt;img"));
+  assert.doesNotMatch(html,/<img /);
+  const stock=html.split('data-pn-repair="passed"')[1].split("</details>")[0];
+  assert.match(stock,/&lt;img/);
+  assert.doesNotMatch(stock,/0、20|1、50|AC-21/);
+});
+
+test("按岗位突出原文、责任项目需求、可写文件或失败输入，避免全仓检索",()=>{
+  const f=multi();
+  f.row.parameters=["quantity","days"];
+  const part=id=>f.render(id).split('data-pn-repair="passed"')[1].split("</details>")[0];
+  assert.match(part("intake"),/AC-02 规则/);
+  assert.match(part("product"),/库存本期规则/);
+  assert.match(part("engineering"),/Hold.java/);
+  assert.match(part("qa"),/quantity = 2/);
+  assert.doesNotMatch(part("qa"),/Hold.java|Reminder.java/);
+  f.ws.requirements["r-stock"].revisions[0].source="AC-02 <script>库存规则</script>";
+  assert.doesNotMatch(part("intake"),/<script>/);
+});
+
+test("不同项目冒用同一责任仓库或返修集合类型异常时不得批准",()=>{
+  const f=multi();
+  f.ws.runs["stock-run"].tasks[0].repo="notify";
+  f.nodes[1].paths={notify:["Policy.java","Hold.java"]};
+  f.nodes[1].commits[0].repo="notify";
+  assert.equal(f.command(approve),undefined);
+  const one=fixture("passed");
+  one.row.repair_projects="notify";
+  assert.equal(one.command(approve),undefined);
+  const other=multi();
+  other.row.repair_projects=["stock","notify"];
+  other.row.repair_project="stock";
+  assert.equal(other.command(approve),undefined);
+});
+
+test("首轮全过只展示直接验收，旧失败痕迹或多出的未登记提交均使结果失效",()=>{
+  const clean=()=>{
+    const f=fixture("passed");
+    f.row.trials.shift();
+    f.row.repair_projects=[];
+    f.row.repair_project="";
+    f.row.skill=null;
+    return f;
+  };
+  const f=clean();
+  assert.match(f.render(),/联合通过/);
+  assert.doesNotMatch(f.render(),/责任仓|重新提交|返修项目/);
+  for(const change of [x=>x.row.repair_project="stock",x=>x.nodes[1].repair_status="blocked",
+    x=>x.row.trials[0].groups.unknown=group("a"),x=>x.row.receipts[0].groups.unknown=group("b")]){
+    const q=clean();
+    change(q);
+    assert.doesNotMatch(q.render(),/联合通过/,String(change));
+  }
+});
+
+test("失效范围内的缺失字段不能被当作旧单仓格式放行",()=>{
+  const f=fixture("passed");
+  f.here.repair_status="submitted";
+  f.here.prior_group=group("f");
+  f.here.failed_cases=1;
+  assert.equal(f.command(approve),undefined);
+  assert.doesNotMatch(f.render(),/联合通过/);
+});

@@ -148,9 +148,29 @@ def _scope(config, group, failure):
 
 
 def queue(db, state, run, failure):
-    """The coordinator calls this inside the transaction that consumes a trusted measurement."""
+    return queue_batch(db, state, [(run, failure)])
+
+
+def queue_batch(db, state, jobs):
+    """Prepare all siblings against one snapshot before mutating any workflow."""
+    from . import workflow
+    from .domain import activity
+
+    _require(jobs and len({run["key"] for run, _ in jobs}) == len(jobs))
+    ready = [(run, *_prepare(db, state, run, failure)) for run, failure in jobs]
+    for run, repair, actor in ready:
+        flow = run["workflow"]
+        flow.update(repair_authority=deepcopy(flow["initiator"]), repairs=[repair])
+        workflow._new_round(flow)
+        flow["code_revision"] = run["code_revision"]
+        workflow._reset_validation(run)
+        activity(state, "跨服务验收失败，已交回原开发岗", repair["failure"]["criterion"], run["key"], actor=actor)
+    return True
+
+
+def _prepare(db, state, run, failure):
     from . import access, project_repair, rule_code, workflow
-    from .domain import activity, now
+    from .domain import now
 
     flow = run.get("workflow") or {}
     network = failure.get("failure_kind") == network_patch.KIND
@@ -183,12 +203,7 @@ def queue(db, state, run, failure):
     # Only this component's observations may enter the project's delivery, handoff and model.
     repair = dict(number=1, status="queued", stage="test", prior_group=group, failure=deepcopy(failure),
                   skill=skill, authorization=authority, created_at=now())
-    flow.update(repair_authority=deepcopy(flow["initiator"]), repairs=[repair])
-    workflow._new_round(flow)
-    flow["code_revision"] = run["code_revision"]
-    workflow._reset_validation(run)
-    activity(state, "跨服务验收失败，已交回原开发岗", failure["criterion"], run["key"], actor=actor)
-    return True
+    return repair, actor
 
 
 class _RPCRepair(development.Development):
