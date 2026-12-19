@@ -174,7 +174,10 @@ def inspect(tracked, workspace, run, *, candidate=False, policies=None, traces=N
         if limited:
             return dict(java=True, rows=[], checked=len(java), limited=True, reason="Git 源码超出核对范围或编码不可读")
         values = {k: p["value"] for k, p in policies.items()}
-        result = rule_java.inspect(java, values, traces=traces) if traces else rule_java.inspect(java, values)
+        if not traces and len(run["tasks"]) == 1 and run["tasks"][0]["repo"] == java[0]["repo"]:
+            result = rule_java.inspect(java, values, single_repo=True)
+        else:
+            result = rule_java.inspect(java, values, traces=traces) if traces else rule_java.inspect(java, values)
         if len(result["rows"]) > MAX_FINDINGS:
             raise PlatformError("可核对的位置过多，请缩小本次交付范围", 409)
         return dict(result, java=True, checked=len(java))

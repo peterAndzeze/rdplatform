@@ -4,7 +4,7 @@ from collections import Counter
 from copy import deepcopy
 from uuid import uuid4
 
-from . import access, decision_graph, document_review, impact_neighbors, rule_code, rule_conflicts, rule_semantics, team_evidence, team_memory, team_rules, workflow
+from . import access, decision_graph, document_review, impact_neighbors, project_repair, rule_code, rule_conflicts, rule_semantics, team_evidence, team_memory, team_rules, workflow
 from .domain import PlatformError, activity, entity, now, text
 
 REGISTER = "register_product"
@@ -114,6 +114,8 @@ def workspace(db, state, actor):
                        if r["source"] in team["projects"] and r["target"] in team["projects"]]
             team["memory_revision"] = team_memory.digest([[(r["digest"], r["current"]) for r in memory.items],
                                                           [(r["id"], memory.publication_status.get(r["id"])) for r in visible]])
+            if revision := project_repair.revision(db, state, actor, team):
+                team["repair_revision"] = revision
             teams.append(team)
     return {"product_teams": teams, "team_roles": deepcopy(team_evidence.ROLES)}
 
@@ -287,7 +289,9 @@ def _preview(db, state, actor, payload, *, scopes=None):
     impact = decision_graph.preview(db, state, actor, req, version, stages, conflicts,
                                     implementation=implementation, all_conflicts=library.conflicts)
     incoming = impact_neighbors.incoming(db, state, actor, req, version, library)
+    repairs = project_repair.preview(db, state, actor, req, version, product, library)
     return dict(product=product["id"], project=project, requirement=req["id"], version=number,
+                **({"repairs": repairs} if repairs else {}),
                 **({"incoming": incoming} if incoming else {}),
                 **({"impact": impact} if impact else {}),
                 latest=latest, editable=editable, stages=stages, governance=governance,

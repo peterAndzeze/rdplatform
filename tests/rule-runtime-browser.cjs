@@ -157,7 +157,7 @@ async function exercise(browser,width,asyncMode=false,streamMode=false,recoveryM
     const url=route.request().url();
     if (url===origin+"/") return route.fulfill({contentType:"text/html",body:'<!doctype html><html lang="zh-CN">'+
       '<meta charset="utf-8"><main class="content"></main></html>'});
-    const asset=["teams.js","decision-graph.js","business-gate.js","assistance.js","acceptance-review.js"]
+    const asset=["teams.js","decision-graph.js","project-repair.js","business-gate.js","assistance.js","acceptance-review.js"]
       .find(name=>url===origin+"/"+name);
     if (asset) return route.fulfill({contentType:"text/javascript",path:path.join(__dirname,"../web",asset)});
     return route.abort();

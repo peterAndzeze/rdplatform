@@ -84,6 +84,7 @@ STATIC = {
     "/manual-completion.css": ("manual-completion.css", "text/css; charset=utf-8"),
     "/recovery.js": ("recovery.js", "text/javascript; charset=utf-8"),
     "/access.js": ("access.js", "text/javascript; charset=utf-8"),
+    "/project-repair.js": ("project-repair.js", "text/javascript; charset=utf-8"),
     "/decision-graph.js": ("decision-graph.js", "text/javascript; charset=utf-8"),
     "/teams.js": ("teams.js", "text/javascript; charset=utf-8"),
     "/teams.css": ("teams.css", "text/css; charset=utf-8"),

@@ -44,7 +44,7 @@ def _limited(reason, rows=None):
     return dict(rows=rows or [], limited=True, reason=reason)
 
 
-def inspect(files, expected, *, traces=None):
+def inspect(files, expected, *, traces=None, single_repo=False):
     """Only emit a decision reachable through resolved calls from an order cancellation entry point."""
     if not expected or any(k not in _VALUES or not re.fullmatch(_VALUES[k], str(v)) for k, v in expected.items()):
         return _limited("Java 规则值缺失或超出支持范围，请人工复核。")
@@ -76,7 +76,7 @@ def inspect(files, expected, *, traces=None):
             return _limited("Java 编译分析未通过，请核对授权仓库、缺失依赖、重载歧义及语法。")
         if result.returncode:
             return _limited("本机 JDK 静态分析失败，请核对 JDK 版本与源码规模。")
-        return _trace(files, expected, result.stdout.decode("utf-8"), traces)
+        return _trace(files, expected, result.stdout.decode("utf-8"), traces, single_repo=single_repo)
     except subprocess.TimeoutExpired:
         return _limited("本机 JDK 静态分析超时，请缩小核对范围。")
     except (OSError, KeyError, IndexError, ValueError):
@@ -85,7 +85,8 @@ def inspect(files, expected, *, traces=None):
         return _limited("本机 Java 分析结果不完整，请核对 JDK 和解析器。")
 
 
-def _trace(files, expected, report, traces=None):
+def _trace(files, expected, report, traces=None, *, single_repo=False):
+    local = single_repo and not traces and len({item["repo"] for item in files}) == 1
     sites, targets = defaultdict(list), defaultdict(set)
     methods, decisions = {}, {}
     calls = defaultdict(list)
@@ -133,7 +134,9 @@ def _trace(files, expected, report, traces=None):
         for callee, line in calls[signature]:
             if callee in methods:
                 queue.append((callee, [*chain, dict(ref, line=line)]))
-        if signature not in decisions or not any(h["repo"] != item["repo"] for h in chain):
+        if signature not in decisions or not chain:
+            continue
+        if not local and not any(h["repo"] != item["repo"] for h in chain):
             continue
         kind, operator, line, column, actual = decisions[signature]
         original = item["source"].replace("\r\n", "\n").replace("\r", "\n").split("\n")[line-1]

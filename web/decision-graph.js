@@ -85,6 +85,7 @@ export function incomingPanel(view,ctx,{esc}){
       <div><b>${esc(row.topic)}</b> ${diff(row,esc)}</div>
       <a href="${source}">来源第 ${esc(row.line)} 行 ${esc(list(row.criteria).join("、"))} ↗</a>
       <a href="${target}">本项目第 ${esc(row.target_line)} 行 ${esc(list(row.target_criteria).join("、"))} ↗</a>
+      ${view.editable?`<a href="${route("requirements",view.requirement,view.version)}">前往本项目修订 →</a>`:""}
       <a class="dg-peer" href="${role}">进入来源项目 · ${esc(ctx.role.name)}复核 →</a>
     </div>`];
   });
@@ -115,9 +116,23 @@ function bound(rows,impl,commits,current){
     [row,...row.chain].every(h=>h.commit && commits.some(c=>c.repo===h.repo && c[key]===h.commit)));
 }
 
+// Single-repository delivery may have a signed group only on the review.
+// Match it to the registered task, checked commit and any completion receipt.
+export function deliveryGroup(run,id){
+  if(run?.commit_group)return run.commit_group;
+  if(!id || list(run?.tasks).length!==1 || list(run.validation).length!==1)return;
+  const [task]=run.tasks,[check]=run.validation;
+  const {repo,base,change}=task,commit=change?.commit;
+  const closed=run.completion?.current?.group?.id;
+  if(!repo || !base || !commit || (closed && closed!==id) || (change.repo && change.repo!==repo) ||
+    (change.base && change.base!==base) || check.repo!==repo || check.commit!==commit ||
+    check.passed!==true || check.returncode!==0)return;
+  return {id,commits:[{repo,base,commit}]};
+}
+
 // Java review and a scenario-by-scenario business gate have different receipts.
 export function javaEvidence(g,run,impl){
-  const group=run?.commit_group, commits=list(group?.commits);
+  const group=deliveryGroup(run,g.feedback?.group), commits=list(group?.commits);
   const f=g.feedback;
   const sameSet=rows=>list(rows).length===commits.length && commits.every((c,i)=>
     ["repo","commit","base"].every(k=>c[k] && rows[i]?.[k]===c[k]));

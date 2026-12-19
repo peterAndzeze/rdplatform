@@ -22,7 +22,7 @@ from . import access, deployments, development, dispatch_maintenance, handoff, m
 from . import model_approvals, model_handoff_context, precheck_exploration, precheck_skills, remote_git, remote_pr, repair_exploration, repair_skills
 from . import acceptance_reviews, assistance, assistance_memory, business_gates, github_subscriptions, issue_workflow, native_recovery, quality_gates, quality_gate_skills, recovery_improvements, requirement_design, requirement_intake
 from . import alert_delivery, subscription_monitor, documents, manual_completion, document_review
-from . import decision_graph, product_teams, team_rules, rule_code, rule_conflicts, cross_retest, delivery_metrics, iteration, release_evidence, service_catalog, service_map, service_rollout, workbench
+from . import decision_graph, product_teams, project_repair, team_rules, rule_code, rule_conflicts, cross_retest, delivery_metrics, iteration, release_evidence, service_catalog, service_map, service_rollout, workbench
 from .coordination import repository_order
 from . import conversation_events, conversation_semantics, conversation_turns, delivery_friction, delivery_knowledge, delivery_trace, improvement_events, pr_review_automation, template_improvements
 from .models import QWEN_ID, QWEN_MODEL, configured_models, is_local, is_remote, probe_model
@@ -31,7 +31,7 @@ from .tracked import RepoBinding, TrackedDelivery, configured_integrations, defa
 
 
 EDITOR = {
-    *rule_code.ACTIONS, *acceptance_reviews.ACTIONS, product_teams.PREVIEW, product_teams.LIBRARY, product_teams.SAVE, product_teams.DRAFT,
+    *project_repair.ACTIONS, *rule_code.ACTIONS, *acceptance_reviews.ACTIONS, product_teams.PREVIEW, product_teams.LIBRARY, product_teams.SAVE, product_teams.DRAFT,
     team_rules.RESOLVE, team_rules.PROPOSE,
     manual_completion.COMPLETE,
     alert_delivery.ACK,
@@ -545,6 +545,8 @@ class Platform:
             return self._sync_git_repository(actor, payload)
         if action in cross_retest.ACTIONS:
             return cross_retest.apply(self, actor, action, payload)
+        if action in project_repair.ACTIONS:
+            return project_repair.apply(self, actor, action, payload)
         if action in rule_code.ACTIONS:
             return rule_code.apply(self, actor, action, payload)
         if action == assistance.ANSWER:
@@ -633,6 +635,8 @@ class Platform:
             actor = maintenance.check_actor(db, actor, owner=action in OWNER | maintenance.ACTIONS | access.ACTIONS)
             state = self.store.load(db, actor.workspace) or seed(actor.workspace)
             employee = authorize_action(state, actor, action, payload)
+            if action in {"start_workflow", "retry_workflow", "tracked_commit", "switch_development_model"}:
+                project_repair.guard(db, state, state["runs"][payload["run"]], action, payload)
             if action in {"start_workflow", "retry_workflow", "tracked_commit"}:
                 run = state["runs"][payload["run"]]
                 rule_code.guard_delivery(db, state, run)
@@ -794,6 +798,8 @@ class Platform:
                                 frozen, False if payload.get("deploy_to_test") is None else payload["deploy_to_test"], eligible=bool(options and options.get("integration")),
                                 versioned="template_version" in payload and "template_project_revision" in payload,
                             )
+                            if automatic and project_repair.linked(state, run):
+                                raise PlatformError("协同任务须先完成两项目联调复验，请取消自动部署", 409)
                             result = workflow.start(run, state, actor, options, test_deploy=automatic, template=frozen,
                                                     repair_authority=access.subject(db, state, actor, project))
                             if staged:
@@ -977,7 +983,10 @@ class Platform:
             payload = {**payload, "dependencies": requirement_design.dependency_text(design)}
         configuration = self.development.configure(state["workspace"], run, payload)
         policy = run.get(business_gates.POLICY, {})
-        if configuration and policy.get("plan", {}).get("review_sha256"):
+        linked = project_repair.linked(state, run)
+        if linked and not configuration:
+            raise PlatformError("协同修复须配置本机 Qwen 和本项目开发文件", 409)
+        if configuration and (linked or policy.get("plan", {}).get("review_sha256")):
             model = configuration["model"]
             if (model.get("id") != QWEN_ID or model.get("destination") != "local"
                     or model.get("transport") != "managed-qwen" or model.get("model") != QWEN_MODEL):

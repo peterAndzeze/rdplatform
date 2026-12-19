@@ -1,3 +1,4 @@
+import {repairCards,repairCommand,collectionSheet} from "./project-repair.js";
 import {impactPanel,incomingPanel,javaEvidence} from "./decision-graph.js";
 
 // Keep all selections scoped to an access-filtered product and a concrete requirement revision.
@@ -22,8 +23,9 @@ export function teamContext(data, [,product,req,v,position]) {
   const role=position ? roles.find(r=>r.id===position) : roles[0];
   if ((req && !requirement) || (v && !revision) || !role) return {invalid:true};
   const project=projects.find(p=>p.id===requirement?.project) ?? projects[0];
-  const run=Object.values(data.runs??{}).find(r=>r.requirement===requirement?.id && r.version===revision?.number);
-  return {team,projects,project,requirements,requirement,revision,role,roles,run};
+  const runs=Object.values(data.runs??{}).filter(r=>team.projects.includes(data.requirements[r.requirement]?.project));
+  const run=runs.find(r=>r.requirement===requirement?.id && r.version===revision?.number);
+  return {team,projects,project,requirements,requirement,revision,role,roles,run,runs,workspace:data.workspace};
 }
 
 const option=(id,label,active,esc)=>`<option value="${esc(id)}"${id===active?" selected":""}>${esc(label)}</option>`;
@@ -1012,7 +1014,7 @@ export function teamOutput(view,ctx,ui) {
   if(impl!==view.implementation)view={...view,implementation:impl};
   const gate=!restricted && ui.businessPanel?.(ctx.requirement,ctx.revision,role.id);
   const tools=roleTools(view,ctx,ui,editable?btn(label,"ui:team_edit",{},"primary small"):"");
-  return positions(ctx,esc,view)+tools+incomingPanel(view,ctx,ui)+impactPanel(view,ctx,ui)+(gate||"")+active+rulePanel(view,ctx,ui)+implementationPanel(view,ui,stream);
+  return positions(ctx,esc,view)+tools+repairCards(view,ctx,ui)+incomingPanel(view,ctx,ui)+impactPanel(view,ctx,ui)+(gate||"")+active+rulePanel(view,ctx,ui)+implementationPanel(view,ui,stream);
 }
 
 export function teamEditBody(view,ctx,stage,ui) {
@@ -1082,6 +1084,65 @@ export async function mountTeam(root,ctx,ui) {
       root.innerHTML=`<p class="tm-tip" role="alert">${ui.esc(error.message)}</p>`;
     }
   }
+  const listIndex=(items,id)=>items?.findIndex(item=>item.id===id)??-1;
+  async function coordinate(button){
+    const panel=button.closest("[data-project-repair]");
+    const action=button.dataset.repairAction;
+    const copy=button.hasAttribute("data-repair-copy");
+    const index=Number(panel.dataset.projectRepair), snapshot=view;
+    const payload=repairCommand(snapshot,ctx,index,copy?"verify_project_repair":action);
+    if(!payload || !root.isConnected || root.querySelector('[data-project-repair][aria-busy]'))return;
+    const request=++pending;
+    const valid=()=>root.isConnected && request===pending && view===snapshot;
+    const note=panel.querySelector("footer p");
+    const controls=[...root.querySelectorAll("[data-project-repair] button:enabled")];
+    controls.forEach(b=>b.disabled=true);
+    panel.setAttribute("aria-busy","true");
+    note.textContent=copy?"正在复核采集权限…":"正在核对项目授权与提交…";
+    try {
+      const result=await ui.request(copy?"preview_team_outputs":action,copy?key:payload);
+      if(!valid())return;
+      if(result?.product!==team.id || result.requirement!==key.requirement || result.version!==key.version ||
+        result.project!==ctx.project.id)return read();
+      if(copy){
+        const ticket=collectionSheet(result,ctx,index);
+        if(ticket && result.repairs[index].id===payload.id && ticket===collectionSheet(snapshot,ctx,index)){
+          try {
+            await navigator.clipboard.writeText(ticket);
+            if(valid())note.textContent="采集单已复制。请在授权环境执行，再核验回执。";
+          } catch {
+            if(valid())note.textContent="无法写入剪贴板，允许复制后可重试。";
+          }
+          return;
+        }
+      }
+      view=result;
+      root.innerHTML=teamOutput(view,ctx,ui);
+      const pos=listIndex(result.repairs,payload.id);
+      const current=root.querySelector(`[data-project-repair="${pos}"]`);
+      current?.focus({preventScroll:true});
+      current?.scrollIntoView({block:"nearest"});
+      ui.notify(copy?"依据已变化，请重新核对采集范围。":"协同状态已更新。",copy);
+    } catch(error){
+      if(!valid())return;
+      if([401,403,404].includes(error.status))return clearDenied(error.status);
+      const conflict=error.status===409;
+      root.replaceChildren();
+      await read();
+      if(!root.isConnected || pending!==request+1)return;
+      const pos=listIndex(view?.repairs,payload.id);
+      const warning=root.querySelector(`[data-project-repair="${pos}"] footer p`);
+      const message=conflict?"回执或授权已变化，请核对两边进展与采集状态。":"操作结果未确认，请核对最新状态后再试。";
+      if(warning){
+        warning.setAttribute("role","alert");
+        warning.textContent=message;
+      }
+      ui.notify(message,true);
+    } finally {
+      controls.forEach(b=>b.disabled=false);
+      panel.removeAttribute("aria-busy");
+    }
+  }
   async function checkImplementation(action,reason) {
     const snapshot=view;
     if (!canCheck(snapshot,action) || root.querySelector(".tm-code[aria-busy=true]")) return;
@@ -1139,6 +1200,8 @@ export async function mountTeam(root,ctx,ui) {
     if (view) void checkImplementation("resolve",reason);
   });
   root.addEventListener("click",event=>{
+    const repair=event.target.closest("[data-repair-action],[data-repair-copy]");
+    if(view && repair)return coordinate(repair);
     if (event.target.closest("[data-runtime=copy]")) {
       const panel=event.target.closest(".tm-collector");
       const input=panel.querySelector("textarea"), note=panel.querySelector("[role=status]");

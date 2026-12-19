@@ -572,3 +572,75 @@ a.tm-role:hover {border-color:#adc1ed}
 @container roleboard (max-width:760px) {
   .dg-peer-row .dg-peer {margin-left:0}
 }
+
+/* One rule, two independently scoped handoffs. */
+.pr-pair {color:#3c506e;font-size:13px;line-height:1.55;margin-bottom:14px;scroll-margin-block:84px;overflow-wrap:anywhere}
+.pr-pair>header,.pr-project>div,.pr-change,.pr-pair>footer,.pr-actions,.pr-attempt {display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap}
+.pr-pair>header {gap:7px}
+.pr-pair h3 {color:var(--ink);font-size:16px;font-weight:650}
+.pr-pair>header svg {color:#405abe;fill:none;stroke:currentColor;stroke-width:1.6}
+.pr-pair>header>b,.pr-side {border-radius:6px;padding:2px 7px;font-size:12px;background:#eaf0fe;color:#354faf}
+.pr-pair>header>b {margin-left:auto}
+.pr-pair[data-pr-status=passed]>header>b {background:#ddf6ed;color:#086451}
+.pr-pair:is([data-pr-status=failed],[data-pr-status=stale])>header>b {background:#ffebe4;color:#943321}
+.pr-change {margin:10px 0 0;color:#384970;gap:4px 8px}
+.pr-change del {color:#775360}
+.pr-change b {color:#0a715e}
+.pr-projects {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:10px}
+.pr-project,.pr-private {border:1px solid #dae3f0;border-radius:10px;padding:10px 12px}
+.pr-projects .pr-project>div {gap:4px 8px}
+.pr-project>div strong {font-size:14px;color:#172e50}
+.pr-state {font-size:12px;color:#435a74;margin-left:auto}
+.pr-project[data-pr-side=target] .pr-side {background:#e3f6f1;color:#136451}
+.pr-project .pr-meta,.pr-private {color:#576b86;font-size:12px}
+.pr-project .pr-meta {margin-top:3px}
+.pr-title {display:inline-block;margin-top:5px;font-weight:600}
+.pr-pair a:hover,.pr-pair summary:hover {text-decoration:underline;text-underline-offset:3px}
+.pr-pair a,.pr-pair summary {color:#314fae}
+.pr-pair :is(a,summary):focus-visible,.pr-pair:focus-visible {outline:3px solid #887ae4;outline-offset:1px;border-radius:6px}
+.pr-pair .pr-links {margin-top:6px}
+.pr-pair .pr-links:empty {display:none}
+.pr-private {display:grid;align-content:center;text-align:center;border-style:dashed}
+.pr-pair details {margin-top:6px}
+.pr-pair code {display:block;overflow-wrap:anywhere;user-select:all;font-size:12px;padding:4px 6px;border-radius:6px;
+  background:#f5f8fd;color:#435575}
+.pr-commit {margin-top:5px;display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:4px 7px;font-size:12px}
+.pr-commit b {grid-column:1/-1}
+.pr-pair .pr-history {margin:10px 0 0}
+.pr-history>summary {font-weight:600;padding:4px 0}
+.pr-history>summary span {margin-left:10px;color:#5b6d85;font-weight:400}
+.pr-history section {border:1px solid var(--edge);border-radius:10px;margin-top:8px;padding:10px 12px}
+.pr-attempt {justify-content:space-between;margin-bottom:7px}
+.pr-attempt span {font-size:12px}
+.pr-row {display:grid;grid-template-columns:1.35fr 1.05fr repeat(3,minmax(0,1fr));gap:4px 10px;align-items:center;
+  border-top:1px solid #e6eaf1;padding:7px 0;font-variant-numeric:tabular-nums}
+.pr-row b {margin-left:7px;color:#086451}
+.pr-row[data-pr-result=fail] b,.pr-row[data-pr-result=fail]>span:last-child,.pr-pair [role=alert] {color:#aa3924;font-weight:650}
+.pr-pair>footer {margin-top:9px;justify-content:space-between;align-items:start}
+.pr-pair>footer>p {flex:1 1 22em;padding-block:5px}
+.pr-actions {align-items:start;justify-content:flex-end;max-width:100%}
+.pr-actions details {margin:0}
+.pr-actions details[open] {flex-basis:100%;background:#f5f8ff;padding:10px;border-radius:10px;max-width:330px}
+.pr-actions details p {margin:8px 0}
+.pr-pair .pr-actions details[open] summary.btn {background:none;box-shadow:none;border:none;color:#344a78;font-weight:650;min-height:auto;padding:0}
+.pr-pair .pr-actions details[open] summary.btn:after {content:"收起";font-weight:450;font-size:11px;color:#495c7a}
+.pr-actions summary::-webkit-details-marker {display:none}
+.pr-pair .btn {white-space:normal;color:#31465e}
+.pr-pair .btn.primary {color:white}
+@container roleboard (max-width:760px) {
+  .pr-projects {grid-template-columns:minmax(0,1fr);gap:8px}
+  .pr-project {padding:8px 10px}
+  .pr-project .pr-state {margin-left:0}
+  .pr-pair .pr-links {margin-top:0}
+  .pr-pair :is(a,summary) {padding-block:5px}
+  .pr-pair .pr-meta {margin-top:0}
+  .pr-private {text-align:left;padding:7px 10px;display:flex;gap:5px;flex-wrap:wrap}
+  .pr-pair>footer,.pr-actions {gap:6px}
+  .pr-actions {width:100%;justify-content:start}
+  .pr-actions .btn,.pr-actions details {flex:1 1 auto}
+  .pr-actions .btn {min-height:38px;width:100%}
+  .pr-actions details[open] {max-width:none}
+  .pr-row {grid-template-columns:repeat(3,minmax(0,1fr));font-size:12px;gap:3px 4px}
+  .pr-row>div,.pr-row>span:first-of-type {grid-column:1/-1}
+  .pr-row>div {font-size:13px}
+}

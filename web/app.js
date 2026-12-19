@@ -3419,8 +3419,9 @@ function visibleWorkflowRuns(workspace) {
         scope.rows?.map(r=>workspace.document_links?.[r.req.id+"/"+r.rev.number])];
     }
     const ctx=teamContext(workspace,path);
-    const run=Object.values(workspace.runs).find(r=>r.requirement===ctx.requirement?.id && r.version===ctx.revision?.number);
-    return [run,ctx.revision?.acceptance_review,workspace.product_teams, Object.values(workspace.requirements)
+    const linked=ctx.team?.repair_revision && ctx.runs.map(r=>[r.key,r.status,r.workflow?.status,
+      r.code_revision,r.evidence_revision,r.commit_group?.id,r.completion?.confirmation]);
+    return [ctx.run,linked,ctx.revision?.acceptance_review,workspace.product_teams, Object.values(workspace.requirements)
     .map(r=>[r.id,r.revisions.length,r.revisions.at(-1)?.status])];
   }
   if (page === "projects" || page === "requirements") {

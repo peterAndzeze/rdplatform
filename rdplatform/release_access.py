@@ -25,6 +25,7 @@ def set_test_policy(state, actor, payload):
 
 
 def _target(state, run):
+    from . import project_repair
     requirement = state["requirements"][run["requirement"]]
     if run["version"] != requirement["active"] or not run["tasks"]:
         return None
@@ -41,6 +42,8 @@ def _target(state, run):
         group = commit_group(state["workspace"], run["key"], run["tasks"])
         if group != run["commit_group"] or not release_evidence.eligible(run):
             return None
+        if pin := project_repair.completion_pin(state, run):
+            target["project_repair_pin"] = pin
         if gate := release_evidence.gate(run):
             target["release_gate_sha256"] = gate["sha256"]
         try:
@@ -59,6 +62,7 @@ def _target(state, run):
 def _matches(record, target):
     return (target is not None and record.get("remote_evidence_sha256") == target.get("remote_evidence_sha256")
             and record.get("release_gate_sha256") == target.get("release_gate_sha256")
+            and record.get("project_repair_pin") == target.get("project_repair_pin")
             and all(record.get(key) == value for key, value in target.items()))
 
 
@@ -73,6 +77,12 @@ def subject(db, state, actor, project, *, kind="member"):
 
 def delivery_authorized(db, state, run):
     """Bind downstream operations to the people and grant generations that produced the group."""
+    from . import project_repair
+    return project_repair.authorized(db, state, run) and local_authorized(db, state, run)
+
+
+def local_authorized(db, state, run):
+    """Validate one project's own frozen grants without following a collaboration edge."""
     from . import assistance_memory, decision_graph
     if not decision_graph.authorized(db, state, run) or not assistance_memory.authorized(db, state, run):
         return False
@@ -106,7 +116,8 @@ def test_executor_authorized(db, state, run, executor):
 
 
 def test_source_authorized(db, state, run, release):
-    if not delivery_authorized(db, state, run):
+    from . import project_repair
+    if not delivery_authorized(db, state, run) or not project_repair.completion_allowed(db, state, run):
         return False
     if ("executor" in release or (run.get("workflow") or {}).get("started_by")) and not test_executor_authorized(
         db, state, run, release.get("executor", {}),
@@ -146,6 +157,7 @@ def request_test(state, run, actor, *, db, kind="member"):
         raise PlatformError("测试发布申请需要具有当前授权的人员", 403)
     project = access.project_for_run(state, run)
     requested = _test_member(db, state, actor, project, access.repositories(run), "request")
+    _require_joint(db, state, run)
     target = _target(state, run)
     if target is None:
         raise PlatformError("测试审批要求当前需求版本的完整提交已通过验证")
@@ -173,6 +185,8 @@ def decide_test(state, run, payload, actor, *, db, approve):
     if record is None:
         raise PlatformError("找不到该交付的测试环境审批申请", 404)
     require_distinct(actor, record["requested"])
+    if approve:
+        _require_joint(db, state, run)
     decision = "approved" if approve else "rejected"
     if record["status"] == decision:
         return record
@@ -205,7 +219,14 @@ def expire_test(state, run):
             _expire(state, run, record)
 
 
+def _require_joint(db, state, run):
+    from . import project_repair
+    if not project_repair.completion_allowed(db, state, run):
+        raise PlatformError("跨项目协同修复须先核对双方提交并通过联调", 409)
+
+
 def require_test(db, state, run, approval_id=None):
+    _require_joint(db, state, run)
     project = access.project_for_run(state, run)
     if approval_id is None:
         if access.test_approval_required(state, project):
