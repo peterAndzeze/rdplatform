@@ -4,7 +4,7 @@ from collections import Counter
 from copy import deepcopy
 from uuid import uuid4
 
-from . import access, decision_graph, document_review, impact_neighbors, project_repair, rule_code, rule_conflicts, rule_semantics, team_evidence, team_memory, team_rules, workflow
+from . import access, decision_graph, document_review, impact_neighbors, project_network, project_repair, rule_code, rule_conflicts, rule_semantics, team_evidence, team_memory, team_rules, workflow
 from .domain import PlatformError, activity, entity, now, text
 
 REGISTER = "register_product"
@@ -290,8 +290,10 @@ def _preview(db, state, actor, payload, *, scopes=None):
                                     implementation=implementation, all_conflicts=library.conflicts)
     incoming = impact_neighbors.incoming(db, state, actor, req, version, library)
     repairs = project_repair.preview(db, state, actor, req, version, product, library)
+    networks = project_network.preview(db, state, actor, req, version, product)
     return dict(product=product["id"], project=project, requirement=req["id"], version=number,
                 **({"repairs": repairs} if repairs else {}),
+                **({"networks": networks} if networks else {}),
                 **({"incoming": incoming} if incoming else {}),
                 **({"impact": impact} if impact else {}),
                 latest=latest, editable=editable, stages=stages, governance=governance,

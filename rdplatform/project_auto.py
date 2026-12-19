@@ -147,12 +147,19 @@ def _adapter(entry):
     if (not isinstance(entry, dict) or set(entry) != fields
             or not all(isinstance(v, str) for v in entry.values())):
         raise ValueError("自动采集器配置字段无效")
-    path = Path(entry["script"])
+    return script_runner(entry["script"], entry["sha256"])
+
+
+def script_runner(script_path, expected):
+    """Freeze reviewed local code for either a pair or an entire network."""
+    if not isinstance(script_path, str) or not isinstance(expected, str):
+        raise ValueError("采集器路径和摘要无效")
+    path = Path(script_path)
     if not path.is_absolute() or path.suffix != ".py" or path.is_symlink() or not path.is_file():
         raise ValueError("请指定受信本机采集器的绝对路径")
     with path.open("rb") as stream:
         script = stream.read(64001)
-    if not script or len(script) > 64000 or sha256(script).hexdigest() != entry["sha256"]:
+    if not script or len(script) > 64000 or sha256(script).hexdigest() != expected:
         raise ValueError("采集器文件与已审摘要不匹配")
 
     def measure(ticket):
@@ -174,6 +181,8 @@ def _adapter(entry):
 
 class Coordinator:
     def __init__(self, platform):
+        from .project_network import Network
+        self.network = Network(platform)
         self.store = platform.store
         self.runners = {}
 
@@ -257,6 +266,8 @@ class Coordinator:
                     return workspace, key, auto["lease"], ticket, self.runners[binding["id"]][2]
 
     def tick(self, *, client_id=None):
+        if self.network.tick(client_id=client_id):
+            return True
         if not self.runners or not (job := self._claim(client_id)):
             return False
         workspace, key, lease, ticket, runner = job

@@ -944,7 +944,7 @@ function repairCard(run) {
     const {failure, skill: frozenSkill, prior_group: prior, fixed_group: fixed} = attempt;
     const outcome = attempt.error ?? attempt.detail;
     const business=failure?.failure_kind==="business";
-    const rpc=failure?.failure_kind==="project_rpc";
+    const rpc=["project_rpc","network_rpc"].includes(failure?.failure_kind);
     const stage=rpc?"跨服务预验":business?"业务验收":repairStages[attempt.stage] ?? "跨仓联调";
     return `<details class="details"${index === 0 ? " open" : ""}>
       <summary>第 ${esc(attempt.number)} 次修复 · ${badge("repair_" + attempt.status)}</summary>
@@ -953,13 +953,13 @@ function repairCard(run) {
           ${failure.at ? ` · ${esc(time(failure.at))}` : ""}</p>
           ${failure.script_sha256 ? `<p class="micro">固定联调脚本 SHA-256 · <span class="mono">${esc(failure.script_sha256)}</span></p>` : ""}
           ${pre(failure.output || "联调检查未产生文本输出。")}` : ""}
-        ${frozenSkill?.version ? `<p class="micro">使用修复 Skill · <span class="mono">${esc(frozenSkill.version)}</span></p>` : ""}
+        ${frozenSkill?.version && failure?.failure_kind!=="network_rpc" ? `<p class="micro">${rpc?"返修策略":"使用修复 Skill"} · <span class="mono">${esc(frozenSkill.version)}</span></p>` : ""}
         ${outcome ? `<p class="body-text">${esc(outcome)}</p>` : ""}</div>
       ${repairGroup(prior, "失败提交组")}
       ${repairGroup(fixed, "修复提交组")}</details>`;
   }).join("");
   const business=latest?.failure?.failure_kind==="business";
-  const rpc=latest?.failure?.failure_kind==="project_rpc";
+  const rpc=["project_rpc","network_rpc"].includes(latest?.failure?.failure_kind);
   const team=rpc && data.product_teams?.find(t=>t.projects.includes(project));
   return card(rpc?"跨服务自动返修":business?"业务验收自动修复":"联调自动修复",
     (skill ? `<p>需求 v${esc(run.version)} · 修复 Skill <span class="mono">${esc(business?latest.skill?.version:skill.version)}</span> ·

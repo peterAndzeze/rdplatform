@@ -1,4 +1,4 @@
-import {repairCards,repairCommand,collectionSheet} from "./project-repair.js";
+import {repairCards,repairCommand,networkCommand,collectionSheet} from "./project-repair.js";
 import {impactPanel,incomingPanel,javaEvidence} from "./decision-graph.js";
 
 // Keep all selections scoped to an access-filtered product and a concrete requirement revision.
@@ -1086,16 +1086,20 @@ export async function mountTeam(root,ctx,ui) {
   }
   const listIndex=(items,id)=>items?.findIndex(item=>item.id===id)??-1;
   async function coordinate(button){
-    const panel=button.closest("[data-project-repair]");
-    const action=button.dataset.repairAction;
+    const network=button.hasAttribute("data-network-action");
+    const attr=network?"data-project-network":"data-project-repair";
+    const field=network?"networks":"repairs";
+    const panel=button.closest(`[${attr}]`);
+    const action=network?button.dataset.networkAction:button.dataset.repairAction;
     const copy=button.hasAttribute("data-repair-copy");
-    const index=Number(panel.dataset.projectRepair), snapshot=view;
-    const payload=repairCommand(snapshot,ctx,index,copy?"verify_project_repair":action);
-    if(!payload || !root.isConnected || root.querySelector('[data-project-repair][aria-busy]'))return;
+    const index=Number(panel.getAttribute(attr)), snapshot=view;
+    const payload=network?networkCommand(snapshot,ctx,index,action):
+      repairCommand(snapshot,ctx,index,copy?"verify_project_repair":action);
+    if(!payload || !root.isConnected || root.querySelector('.pr-pair[aria-busy]'))return;
     const request=++pending;
     const valid=()=>root.isConnected && request===pending && view===snapshot;
     const note=panel.querySelector("footer p");
-    const controls=[...root.querySelectorAll("[data-project-repair] button:enabled")];
+    const controls=[...root.querySelectorAll(".pr-pair button:enabled")];
     controls.forEach(b=>b.disabled=true);
     panel.setAttribute("aria-busy","true");
     note.textContent=copy?"正在复核采集权限…":"正在核对项目授权与提交…";
@@ -1118,8 +1122,8 @@ export async function mountTeam(root,ctx,ui) {
       }
       view=result;
       root.innerHTML=teamOutput(view,ctx,ui);
-      const pos=listIndex(result.repairs,payload.id);
-      const current=root.querySelector(`[data-project-repair="${pos}"]`);
+      const pos=listIndex(result[field],payload.id);
+      const current=root.querySelector(`[${attr}="${pos}"]`);
       current?.focus({preventScroll:true});
       current?.scrollIntoView({block:"nearest"});
       ui.notify(copy?"依据已变化，请重新核对采集范围。":"协同状态已更新。",copy);
@@ -1130,9 +1134,9 @@ export async function mountTeam(root,ctx,ui) {
       root.replaceChildren();
       await read();
       if(!root.isConnected || pending!==request+1)return;
-      const pos=listIndex(view?.repairs,payload.id);
-      const warning=root.querySelector(`[data-project-repair="${pos}"] footer p`);
-      const message=conflict?"回执或授权已变化，请核对两边进展与采集状态。":"操作结果未确认，请核对最新状态后再试。";
+      const pos=listIndex(view?.[field],payload.id);
+      const warning=root.querySelector(`[${attr}="${pos}"] footer p`);
+      const message=conflict?"回执或授权已变化，请核对项目进展与采集状态。":"操作结果未确认，请核对最新状态后再试。";
       if(warning){
         warning.setAttribute("role","alert");
         warning.textContent=message;
@@ -1200,7 +1204,7 @@ export async function mountTeam(root,ctx,ui) {
     if (view) void checkImplementation("resolve",reason);
   });
   root.addEventListener("click",event=>{
-    const repair=event.target.closest("[data-repair-action],[data-repair-copy]");
+    const repair=event.target.closest("[data-repair-action],[data-repair-copy],[data-network-action]");
     if(view && repair)return coordinate(repair);
     if (event.target.closest("[data-runtime=copy]")) {
       const panel=event.target.closest(".tm-collector");

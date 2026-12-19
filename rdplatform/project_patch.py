@@ -1,9 +1,9 @@
-"""One narrowly attributed RPC boundary repair, confined to the original delivery."""
+"""One scoped RPC repair, confined to the original delivery and failed Git candidate."""
 
 import re
 from copy import deepcopy
 
-from . import business_repair, development, manual_completion, models, team_memory
+from . import business_repair, development, manual_completion, models, network_patch, team_memory
 from .domain import PlatformError
 
 SUITE = "project-rpc/v1"
@@ -80,6 +80,8 @@ def bound(db, state, run, failure, *, queuing=False):
     """Bind a repair to the unchanged peer group, signed trial and component-specific observations."""
     from . import project_repair
 
+    if failure.get("failure_kind") == network_patch.KIND:
+        return network_patch.bound(db, state, run, failure, queuing=queuing)
     pair = project_repair._link(state, run)
     plan = (pair or {}).get("automation", {})
     sides = project_repair.SIDES
@@ -120,10 +122,12 @@ def matches_lease(flow, snapshot):
 
 
 def is_rpc(repair):
-    return bool(repair and repair.get("failure", {}).get("failure_kind") == "project_rpc")
+    return bool(repair and repair.get("failure", {}).get("failure_kind") in ("project_rpc", network_patch.KIND))
 
 
 def _scope(config, group, failure):
+    if isinstance(failure, dict) and failure.get("failure_kind") == network_patch.KIND:
+        return network_patch.scope(config, group, failure)
     _require(group and len(group["commits"]) == 1 and isinstance(failure, dict)
              and failure.keys() == {"repo", "path", "criterion", "commits", "group", "examples",
                                     "suite", "failure_kind", "digest", "script_sha256", "returncode"}
@@ -149,9 +153,9 @@ def queue(db, state, run, failure):
     from .domain import activity, now
 
     flow = run.get("workflow") or {}
-    pair = project_repair._link(state, run)
+    network = failure.get("failure_kind") == network_patch.KIND
     group = manual_completion._registered_group(state, run)
-    _require(pair and pair.get("accepted") and flow.get("status") == "completed"
+    _require(flow.get("status") == "completed"
              and run.get("status") == "tracked_verified" and not run.get("commit_group")
              and not flow.get("repairs") and not flow.get("deploy_to_test") and not flow.get("quality_retry")
              and flow.get("initiator") and flow.get("code_revision") == run.get("code_revision")
@@ -160,18 +164,25 @@ def queue(db, state, run, failure):
         raise PlatformError("协同授权或原岗位资格已变化", 403)
     _scope(flow["development"], group, failure)
     _require(bound(db, state, run, failure, queuing=True))
-    part, = [pair[s] for s in project_repair.SIDES if pair[s]["run"] == run["key"]]
-    _require(failure["criterion"] in part["criteria"] and run["tasks"][0]["change"].get("candidate_ref"))
+    if network:
+        project = access.project_for_run(state, run)
+        skill = dict(version=network_patch.SUITE, strategy="java-multi-output", max_attempts=1)
+    else:
+        pair = project_repair._link(state, run)
+        part, = [pair[s] for s in project_repair.SIDES if pair[s]["run"] == run["key"]]
+        _require(failure["criterion"] in part["criteria"])
+        project = part["project"]
+        skill = dict(version=SUITE, strategy="java-boundary", max_attempts=1)
+    _require(run["tasks"][0]["change"].get("candidate_ref"))
     developer = flow["stages"][1].get("assignee")
     _require(workflow._stage_allowed(state, run, flow["stages"][1], developer))
     actor = workflow._actor(developer, state["workspace"])
-    authority = access.subject(db, state, actor, part["project"], kind="employee")
+    authority = access.subject(db, state, actor, project, kind="employee")
     authority["role"] = developer["role"]
     _require(all((flow.get("committer") or {}).get(k) == authority[k] for k in ("id", "generation")))
     # Only this component's observations may enter the project's delivery, handoff and model.
     repair = dict(number=1, status="queued", stage="test", prior_group=group, failure=deepcopy(failure),
-                  skill=dict(version=SUITE, strategy="java-boundary", max_attempts=1),
-                  authorization=authority, created_at=now())
+                  skill=skill, authorization=authority, created_at=now())
     flow.update(repair_authority=deepcopy(flow["initiator"]), repairs=[repair])
     workflow._new_round(flow)
     flow["code_revision"] = run["code_revision"]
@@ -180,12 +191,14 @@ def queue(db, state, run, failure):
     return True
 
 
-class _BoundaryRepair(development.Development):
+class _RPCRepair(development.Development):
     """Use existing candidate Git, isolation and checks without enabling generic single-repo retries."""
 
     def _local_repair_proposal(self, model, requirement, base, files, original, require_current, authorize):
         require_current()
         failure = requirement["repair"]
+        if failure["failure_kind"] == network_patch.KIND:
+            return network_patch.propose(model, failure, files, authorize)
         return propose(model, failure, files[failure["path"]], authorize)
 
 
@@ -207,7 +220,7 @@ def execute(engine, workspace, snapshot, lock_fds, is_current, candidate_write):
     paths = config["paths"]
     binding = engine._check_scope(workspace, task["repo"], paths)
     engine.tracked._require_test_input(binding, task)
-    worker = _BoundaryRepair(engine.tracked, engine.models)
+    worker = _RPCRepair(engine.tracked, engine.models)
     try:
         receipt, _ = worker._develop_repository(workspace, snapshot["key"], model, {"repair": deepcopy(failure)},
                                                 task, paths, {}, lock_fds, require_current, candidate_write,
@@ -215,5 +228,7 @@ def execute(engine, workspace, snapshot, lock_fds, is_current, candidate_write):
     except development.RepairPatchError as error:
         return {"repositories": [], "error": str(error),
                 "model_receipt": {**(error.model_receipt or {}), "repo": task["repo"]}}
-    receipt.update(patch_mode="project_rpc", failure_sha256=failure["digest"])
+    receipt.update(patch_mode=failure["failure_kind"], failure_sha256=failure["digest"])
+    if skill := failure.get("skill"):
+        receipt["network_skill"] = {k:skill[k] for k in ("id", "version")}
     return receipt

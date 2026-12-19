@@ -509,6 +509,7 @@ def _run(args):
                          ensure_ascii=False))
         return
     platform.project_coordinator.configure(os.environ.get("AI_RD_PROJECT_PROBES_JSON", "[]"))
+    platform.project_coordinator.network.configure(os.environ.get("AI_RD_PROJECT_NETWORKS_JSON", "[]"))
     actors = _configured_actors()
     token = secrets.token_urlsafe(36) if not args.no_demo_login and not actors and "AI_RD_ENTERPRISE_JSON" not in os.environ else None
     if token:

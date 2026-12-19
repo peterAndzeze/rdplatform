@@ -318,7 +318,8 @@ function automation(item,ctx,esc){
 
 export function repairCards(view,ctx,ui){
   const {esc}=ui;
-  return list(view.repairs).map((_,index)=>{
+  const networks=list(view.networks).map((_,i)=>networkCard(view,ctx,i,esc)).join("");
+  return networks+list(view.repairs).map((_,index)=>{
     const item=projection(view,ctx,index);
     if(!item)return "";
     const {row,status,auto}=item;
@@ -343,7 +344,23 @@ export function repairCards(view,ctx,ui){
 export function projectFailure(run,attempt,{esc}){
   const {failure:f,prior_group:g}=attempt;
   const task=list(run.tasks)[0],first=list(g?.commits)[0],claim=list(f?.commits)[0];
-  const rows=list(f?.examples),bad=rows.filter(r=>r?.expected!==r?.actual);
+  const rows=list(f?.examples),bad=rows.filter(r=>!same(r?.expected,r?.actual));
+  if(f?.failure_kind==="network_rpc"){
+    const files=list(run.workflow?.development?.paths);
+    if(f.suite!=="project-network/v1" || !digest(f.digest) || !first || !claim || !task ||
+      run.tasks.length!==1 || g.commits.length!==1 || f.commits.length!==1 ||
+      !/^CG-[a-f0-9]{64}$/.test(g.id) || f.group!==g.id || !sha(first.commit) || !sha(first.base) ||
+      !["repo","commit","base"].every(k=>first[k]===claim[k]) || first.repo!==f.repo ||
+      first.repo!==task.repo || first.base!==task.base || !/^AC-L?\d{1,8}$/.test(f.criterion) ||
+      !validPaths(f.paths) || f.paths.length<2 || !same([...files].sort(),[...f.paths].sort()) || !bad.length ||
+      !rows.every(r=>integers(r?.inputs) && integers([].concat(r.expected)) && integers([].concat(r.actual)) &&
+        [].concat(r.expected).length===[].concat(r.actual).length))return "<p>本项目返修依据需重新核对。</p>";
+    const guidance=Number.isSafeInteger(f.skill?.version) && f.skill.version>0 ? `已引用 Skill v${f.skill.version}` : "未引用 Skill";
+    return `<div data-pn-sample><p class="micro">多文件返修策略 · ${guidance}</p><p>${esc(f.criterion)} · ${esc(f.repo)} · ${f.paths.length} 个文件</p>
+      ${f.paths.map(p=>`<p class="mono">${esc(p)}</p>`).join("")}
+      ${bad.map(r=>`<p>输入 ${r.inputs.join("、")} · 预期 ${[].concat(r.expected).join("、")} · <b>实际 ${[].concat(r.actual).join("、")}</b></p>`).join("")}
+      <p class="micro">本项目返修后，所有项目仍须复核与正式验收。</p></div>`;
+  }
   if(!f || f.suite!=="project-rpc/v1" || f.failure_kind!=="project_rpc" || !digest(f.digest) ||
     !first || !claim || !task || run.tasks.length!==1 || g.commits.length!==1 || f.commits.length!==1 ||
     !/^CG-[a-f0-9]{64}$/.test(g.id) || f.group!==g.id || !sha(first.commit) || !sha(first.base) ||
@@ -356,4 +373,192 @@ export function projectFailure(run,attempt,{esc}){
   return `<div data-pr-sample><p>${esc(f.criterion)} · ${esc(f.repo)} / ${esc(f.path)}</p>
     <p>输入 ${sample.inputs[0]} · 预期 ${sample.expected} · <b>实际 ${sample.actual}</b></p>
     <p class="micro">本项目提交通过后，仍须在产品团队核对两边的组合回执。</p></div>`;
+}
+
+// Keep the server's project order for receipt columns. Levels only affect layout.
+const networkPhases={...phases,available:"待授权",authorizing:"收集授权",running:"依赖调度中",review:"项目复核中",
+  passed:"联合通过",stale:"依据已失效",limited:"仅本项目"};
+const networkActions={
+  authorize_project_network:["核对执行范围","授权本项目","各项目独立确认后，数字员工按依赖执行。仅允许修改本项目列出的文件。"],
+  cancel_project_network:["撤销授权","确认撤销","撤销本项目本次授权，已开始的协同不能撤销。"],
+  approve_network_skill:["审核 Skill","批准并启用","已核对失败样本、适用条件与修复结果。后续任务仍需按原权限执行和验收。"],
+  rollback_network_skill:["回退 Skill","确认回退","停止在后续任务中使用本版 Skill，保留既有提交和核验记录。"]
+};
+const unique=items=>new Set(items).size===items.length;
+const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+const integers=v=>Array.isArray(v) && v.length>0 && v.every(Number.isSafeInteger);
+const javaFile=p=>typeof p==="string" && p.endsWith(".java") && !p.includes("\\") &&
+  !p.endsWith("IT.java") && !/Tests?\.java$|(?:^|\/)(?:tests?|fixtures?)\//i.test(p) &&
+  p.split("/").every(s=>s && s!=="." && s!=="..");
+const validPaths=files=>list(files).length>0 && unique(files) && files.every(javaFile);
+function validNetwork(nodes,parts){
+  if(nodes.length<3 || !unique(nodes.map(n=>n.project)))return false;
+  const levels=new Map(nodes.map(n=>[n.project,n.level]));
+  return nodes.every((n,i)=>{
+    const repos=list(parts[i].run.tasks).map(t=>t.repo);
+    return /^AC-L?\d{1,8}$/.test(n.criterion) && repos.length>0 && n.paths && Object.keys(n.paths).length===repos.length &&
+      unique(repos) && repos.every(k=>validPaths(n.paths[k])) &&
+      Array.isArray(n.requires) && unique(n.requires) && n.level===1+Math.max(0,...n.requires.map(k=>levels.get(k)));
+  });
+}
+function validRound(round,nodes){
+  const rows=list(round?.results);
+  return digest(round?.digest) && rows.length && unique(rows.map(r=>r?.id)) &&
+    nodes.every(n=>/^CG-[a-f0-9]{64}$/.test(round.groups?.[n.project])) &&
+    rows.every(r=>r?.id && integers(r.inputs) && list(r.expected).length===nodes.length && list(r.actual).length===nodes.length &&
+      r.expected.every((v,i)=>integers(v) && integers(r.actual[i]) && v.length===r.actual[i].length) &&
+      r.passed===same(r.expected,r.actual)) && round.passed===rows.every(r=>r.passed);
+}
+function verifiedNetwork(row,parts){
+  const trials=list(row.trials),official=list(row.receipts),last=trials.at(-1),final=official.at(-1);
+  const log=[...trials,...official];
+  return last?.passed && final?.passed && unique(log.map(r=>r?.digest)) && log.every(r=>validRound(r,row.nodes)) &&
+    parts.every(p=>p.row.approved && currentGroup(p) && [last,final].every(r=>r.groups[p.row.project]===p.row.group)) &&
+    final.results.length===last.results.length && final.results.every((r,i)=>
+      ["id","inputs","expected"].every(k=>same(r[k],last.results[i][k])));
+}
+function networkProjection(view,ctx,index){
+  const row=list(view?.networks)[index];
+  if(!row || view.latest!==true || view.product!==ctx.team?.id || row.side!==ctx.project?.id ||
+    view.project!==row.side || view.requirement!==ctx.requirement?.id || view.version!==ctx.revision?.number ||
+    view.stages.some(s=>s.status==="restricted"))return;
+  const nodes=list(row.nodes).filter(n=>!row.limited || n?.project===row.side);
+  const parts=nodes.map(n=>projectEnd(n,ctx));
+  const local=parts.find(p=>p?.project.id===row.side);
+  if(!local || local.req.id!==view.requirement || parts.some(p=>!p?.run))return;
+  let phase=row.limited?"limited":row.phase;
+  if(!row.limited && (!Object.hasOwn(networkPhases,phase) || !validNetwork(nodes,parts) ||
+      phase==="passed" && !verifiedNetwork(row,parts)))phase="stale";
+  const can=verb=>{
+    if(row.limited || !view.editable || !ctx.owner || !row.token || !row.id || !list(row.actions).includes(verb))return false;
+    if(["available","authorizing"].includes(phase) && parts.every(p=>!p.run.workflow)){
+      return verb==="authorize_project_network" && local.row.approved===false ||
+        verb==="cancel_project_network" && local.row.approved===true;
+    }
+    if(verb==="rollback_network_skill")return row.skill?.status==="active" && validNetwork(nodes,parts);
+    return phase==="passed" && verb==="approve_network_skill" && row.skill?.status==="review" &&
+      row.skill.successes>0 && !!row.skill.guidance;
+  };
+  return {row,parts,local,phase,can};
+}
+
+export function networkCommand(view,ctx,index,verb){
+  const item=networkProjection(view,ctx,index);
+  if(item?.can(verb))return {requirement:view.requirement,version:view.version,id:item.row.id,token:item.row.token};
+}
+
+function networkNode(part,item,ctx,esc){
+  const {row:n,project,req,run}=part;
+  const {local,phase,parts}=item;
+  const repair=phase!=="limited" && item.row.repair_project===project.id;
+  const early=["available","authorizing"].includes(phase);
+  const status=early?n.approved?"已授权":"待授权":n.status==="pending"?"待调度":progress[n.status] || "待核对";
+  const tone=repair && phase==="repairing" || n.status==="blocked"?"warning":
+    early && n.approved || n.status==="verified"?"ok":"neutral";
+  const deps=phase==="limited"?[]:n.requires.map(id=>parts.find(p=>p.project.id===id).project.name);
+  const scope=Object.entries(n.paths??{}).filter(([,files])=>validPaths(files));
+  const group=currentGroup(part);
+  const details=scope.map(([repo,paths])=>`<li><b>${esc(repo)}</b>${paths.map(p=>`<span>${esc(p)}</span>`).join("")}</li>`).join("");
+  const role=route("teams",ctx.team.id,req.id,n.version,ctx.role.id);
+  return `<article class="pn-node" data-pn-tone="${tone}"${local===part?' data-pn-own':""}>
+    <div><b>${esc(project.name)}</b><span>${status}</span></div>
+    ${deps.length?`<p>依赖 ${esc(deps.join("、"))}</p>`:""}
+    <a class="pr-title" href="${route("requirements",req.id,n.version)}">${esc(req.title)} · v${esc(n.version)} ↗</a>
+    <div class="pn-links">${criterionLink(req,n,run,n.criterion,esc)}${repair?"<strong>返修项目</strong>":""}
+    ${local===part?"<span>当前项目</span>":`<a href="${role}">${esc(ctx.role.name)}复核 →</a>`}</div>
+    ${details?`<details class="pr-plan">
+      <summary>执行范围 · ${scope.reduce((n,[,files])=>n+files.length,0)} 个文件</summary><ul>${details}</ul></details>`:""}
+    ${group?`<details><summary>提交组 · ${esc(n.group.slice(0,12))}</summary>
+      <code>${esc(n.group)}</code>${n.commits.map(c=>`<div class="pr-commit"><b>${esc(c.repo)}</b>
+      <span>基线</span><code>${esc(c.base)}</code><span>提交</span><code>${esc(c.commit)}</code></div>`).join("")}</details>`:""}
+    ${run.workflow?`<a class="pn-run" href="${route("delivery",run.key,"section","workflow")}">${repair?"查看返修与联调":"查看交付"} →</a>`:""}
+  </article>`;
+}
+
+function networkGraph(item,ctx,esc){
+  const {parts,phase}=item;
+  if(phase==="limited")return networkNode(item.local,item,ctx,esc);
+  const levels=[...new Set(parts.map(p=>p.row.level))].sort((a,b)=>a-b);
+  const fork=levels.length===3 && parts.length===4 && parts.filter(p=>p.row.level===2).length===2;
+  return `<ol class="pn-layers${fork?" pn-fork":""}" aria-label="项目执行顺序">${levels.map(level=>{
+    const group=parts.filter(p=>p.row.level===level);
+    return `<li data-pn-level="${level}"><div class="pn-level">第 ${level} 层${group.length>1?` · ${group.length} 项目可并行`:""}</div>
+      ${group.map(p=>networkNode(p,item,ctx,esc)).join("")}</li>`;
+  }).join("")}</ol>`;
+}
+
+function networkLog(item,esc,trial){
+  const {row,parts}=item;
+  const history=list(trial?row.trials:row.receipts);
+  if(!history.length)return "";
+  if(!history.every(r=>validRound(r,row.nodes)))return '<p role="alert">回执与项目范围不一致，请刷新核对。</p>';
+  const latest=history.at(-1);
+  const label=trial?"预验":"正式核验";
+  return `<details class="pr-history" data-pn-log="${trial?"trial":"official"}"${latest.passed?"":" open"}>
+    <summary>${label} · ${history.length} 次<span>最近 ${latest.results.filter(r=>r.passed).length}/${latest.results.length} 通过</span></summary>
+    ${history.map((record,i)=>{
+      const prior=history[i-1] || (!trial && list(row.trials).at(-1));
+      const groups=parts.map(({project:p})=>{
+        const id=record.groups[p.id],old=prior?.groups?.[p.id];
+        return `<span>${esc(p.name)} ${old?old===id?"沿用":"重新提交":""}<code>${esc(id.slice(0,12))}</code></span>`;
+      }).join("");
+      const rows=record.results.map(r=>`<details class="pn-case"${r.passed?"":" open"}>
+        <summary>${esc(r.id)} · ${r.passed?"通过":"未通过"} · 输入 ${esc(r.inputs.join("、"))}</summary>
+        ${list(row.parameters).length===r.inputs.length?`<p>${esc(row.parameters.map((v,k)=>v+" = "+r.inputs[k]).join(" · "))}</p>`:""}
+        ${parts.map(({project,row:n},j)=>`<div class="pn-result" data-matched="${same(r.expected[j],r.actual[j])}">
+          <b>${esc(project.name)} · ${esc(n.criterion)}</b><span>预期 ${esc(r.expected[j].join("、"))}</span>
+          <span>实际 ${esc(r.actual[j].join("、"))}</span></div>`).join("")}
+        ${/^[a-f0-9]{32}$/.test(r.trace)?`<code>链路 ${esc(r.trace)}</code>`:""}
+        </details>`).join("");
+      return `<section><div class="pr-attempt"><b>第 ${i+1} 次 · ${record.passed?"通过":"未通过"}</b></div>
+        <div class="pr-delta">${groups}</div>${rows}
+        <details><summary>回执摘要 · ${esc(record.digest.slice(0,12))}</summary><code>${esc(record.digest)}</code></details>
+      </section>`;
+    }).reverse().join("")}</details>`;
+}
+function networkButton(verb,local,esc){
+  const [title,label,guide]=networkActions[verb];
+  const scope=verb==="authorize_project_network"?Object.entries(local.row.paths)
+    .map(([name,paths])=>`<code>${esc(name)} / ${esc(paths.join("、"))}</code>`).join(""):"";
+  return `<details><summary class="btn small${["authorize_project_network","approve_network_skill"].includes(verb)?" primary":""}">${title}</summary>
+    <div class="pn-confirm"><div><b>${esc(local.project.name)} · v${esc(local.row.version)}</b>${scope}</div>
+    <p>${esc(guide)}</p><button type="button" class="btn small primary" data-network-action="${verb}">${label}</button></div></details>`;
+}
+function networkCard(view,ctx,index,esc){
+  const item=networkProjection(view,ctx,index);
+  if(!item)return "";
+  const {row,parts,phase,can}=item;
+  const active=!["stale","limited"].includes(phase);
+  const guide={
+    intake:"从验收编号查看原文，核对每个项目的生效条件。",
+    product:"核对各项目授权范围与用户影响，评审可复用的经验。",
+    engineering:"按依赖查看提交与文件，核对返修只涉及责任项目。",
+    qa:"比较失败输入与各项目实测结果，预验通过后仍须正式核验。"
+  };
+  const actions=Object.keys(networkActions).filter(can);
+  const skills={review:"待审批",active:"已启用",rolled_back:"已回退"};
+  const s=(active || can("rollback_network_skill")) && row.skill;
+  const skill=s && Object.hasOwn(skills,s.status)?`<div class="pn-skill">
+    <div><b>返修 Skill · v${esc(s.version)}</b><strong>${skills[s.status]}</strong></div>
+    <p>${esc(s.guidance)}</p>
+    <span>失败 ${esc(s.failures)} · 成功 ${esc(s.successes)} · 复用 ${esc(s.uses)} 次</span></div>`:"";
+  const signing=can("authorize_project_network");
+  const ready=phase==="review" && parts.every(currentGroup);
+  const headline=signing?"待本项目授权":ready?"待正式核验":networkPhases[phase];
+  const note=signing?item.local.project.name+"待授权。请先核对本项目可修改的文件。":
+    ready?"各项目已完成复核，等待自动核验当前提交。":
+    phase==="stale"?"授权、版本或回执已变化，请刷新核对。":phase==="limited"?"仅展示本项目。":
+    row.reason || ({available:"各项目分别确认执行范围，全部授权后开始。",authorizing:"等待其余项目授权后开始。",
+      review:"预验通过。等待各项目完成研发和测试复核。",blocked:"自动执行暂停，需人工复核。",
+      passed:"正式核验已通过，上线仍需各项目确认。"}[phase] ?? "数字员工按授权执行，进度会自动更新。");
+  return `<section class="card pr-pair pn-card" data-project-network="${index}" data-pn-phase="${phase}" tabindex="-1" aria-label="多项目协同">
+    <header>${peerIcon}<h3>多项目协同</h3><b role="status">${headline}</b></header>
+    ${active?`<div class="pn-guide"><b>${parts.length} 个项目 · ${parts.filter(p=>p.row.approved).length} 已授权 · 本机 Qwen</b>
+      <p data-pn-guide>${guide[ctx.role.id] || ""}</p></div>`:""}
+    ${skill}
+    <footer><p role="status" aria-live="polite">${esc(note)}</p><div class="pr-actions">
+    ${actions.map(a=>networkButton(a,item.local,esc)).join("")}</div></footer>
+    ${phase==="stale"?"":networkGraph(item,ctx,esc)}
+    ${active?networkLog(item,esc,true)+networkLog(item,esc,false):""}
+  </section>`;
 }

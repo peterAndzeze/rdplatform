@@ -141,10 +141,16 @@ def _valid(db, state, pair):
 def authorized(db, state, run):
     """Called at lease, model, commit, integration and completion boundaries."""
     pair = _link(state, run)
-    return pair is None or bool(pair.get("accepted") and _valid(db, state, pair))
+    from . import project_network
+    return (pair is None or bool(pair.get("accepted") and _valid(db, state, pair))) and project_network.authorized(db, state, run)
 
 
 def guard(db, state, run, action, payload):
+    from . import project_network
+    if project_network.linked(state, run):
+        if not project_network.authorized(db, state, run):
+            raise PlatformError("多项目授权未齐全或已失效", 403)
+        raise PlatformError("已关联多项目计划，不能单独派发或修改", 409)
     pair = _link(state, run)
     if not pair:
         return
@@ -161,7 +167,8 @@ def guard(db, state, run, action, payload):
 
 
 def linked(state, run):
-    return _link(state, run) is not None
+    from . import project_network
+    return _link(state, run) is not None or project_network.linked(state, run) is not None
 
 
 def _unstarted(run):
@@ -224,6 +231,9 @@ def _passed(db, state, pair, material):
 
 
 def completion_pin(state, run):
+    from . import project_network
+    if graph := project_network.linked(state, run):
+        return project_network.completion_pin(graph)
     pair = _link(state, run)
     if pair:
         last = pair["receipts"][-1] if pair["receipts"] else {}
@@ -231,6 +241,9 @@ def completion_pin(state, run):
 
 
 def completion_allowed(db, state, run):
+    from . import project_network
+    if graph := project_network.linked(state, run):
+        return project_network.completion_allowed(db, state, graph)
     pair = _link(state, run)
     return not pair or _passed(db, state, pair, _material(db, state, pair))
 
@@ -241,7 +254,7 @@ def _available(db, state, actor, req, rev, product, library):
             or not impact_neighbors._confirmed(req) or not impact_neighbors._source_pin(db, state, actor, req)):
         return
     current = decision_graph._receipt(state, req, rev)
-    if not decision_graph.java_binding(state, current) or not _unstarted(current) or _link(state, current):
+    if not decision_graph.java_binding(state, current) or not _unstarted(current) or linked(state, current):
         return
     changes = decision_graph._adopted(req, rev, library.conflicts.get((req["id"], rev["number"]), []))
     for other in library.requests.values():
@@ -265,7 +278,7 @@ def _available(db, state, actor, req, rev, product, library):
                 if not left or not right:
                     continue
                 target = state["runs"][right["run"]]
-                if not _unstarted(target) or _link(state, target):
+                if not _unstarted(target) or linked(state, target):
                     continue
                 pair = dict(source=left, target=right, product=product["id"], collector=collector["id"],
                             topic=change["topic"], before=change["before"], value=change["value"],
@@ -363,7 +376,8 @@ def preview(db, state, actor, req, rev, product, library):
 
 def revision(db, state, actor, team):
     """Refresh the card and route an invitation to an eligible target reviewer only."""
-    markers = []
+    from . import project_network
+    markers = project_network.revision(db, state, actor, team)
     for row in state.get(LEDGER, {}).values():
         if row["product"] == team["id"] and not row.get("cancelled"):
             valid = None
