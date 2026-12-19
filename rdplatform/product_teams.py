@@ -4,7 +4,7 @@ from collections import Counter
 from copy import deepcopy
 from uuid import uuid4
 
-from . import access, decision_graph, document_review, rule_code, rule_conflicts, rule_semantics, team_evidence, team_memory, team_rules, workflow
+from . import access, decision_graph, document_review, impact_neighbors, rule_code, rule_conflicts, rule_semantics, team_evidence, team_memory, team_rules, workflow
 from .domain import PlatformError, activity, entity, now, text
 
 REGISTER = "register_product"
@@ -283,11 +283,15 @@ def _preview(db, state, actor, payload, *, scopes=None):
         if status != "shared" and not missing:
             missing = template["output"]
         upstream.append(dict(role=role, revision=revision))
-    impact = decision_graph.preview(db, state, actor, req, version, stages, conflicts)
+    implementation = rule_code.view(db, state, actor, req, version, library.conflicts.get((req["id"], number), []))
+    impact = decision_graph.preview(db, state, actor, req, version, stages, conflicts,
+                                    implementation=implementation, all_conflicts=library.conflicts)
+    incoming = impact_neighbors.incoming(db, state, actor, req, version, library)
     return dict(product=product["id"], project=project, requirement=req["id"], version=number,
+                **({"incoming": incoming} if incoming else {}),
                 **({"impact": impact} if impact else {}),
                 latest=latest, editable=editable, stages=stages, governance=governance,
-                implementation=rule_code.view(db, state, actor, req, version, library.conflicts.get((req["id"], number), [])),
+                implementation=implementation,
                 memory=dict(items=library.items, reviews=library.reviews))
 
 

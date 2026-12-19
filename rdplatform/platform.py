@@ -634,7 +634,10 @@ class Platform:
             state = self.store.load(db, actor.workspace) or seed(actor.workspace)
             employee = authorize_action(state, actor, action, payload)
             if action in {"start_workflow", "retry_workflow", "tracked_commit"}:
-                rule_code.guard_delivery(db, state, state["runs"][payload["run"]])
+                run = state["runs"][payload["run"]]
+                rule_code.guard_delivery(db, state, run)
+                if action == "tracked_commit":
+                    decision_graph.require_manual_commit(db, state, actor, run)
             try:
                 if action in access.ACTIONS:
                     result = access.apply(db, state, actor, action, payload)

@@ -3,7 +3,7 @@ import {caseDelivery, caseRelease, caseReleaseControls, caseTask} from "./case-d
 import {conversationOutcomeDialog, conversationSourcesCard, conversationTurnsCard, improvementCard, improvementDialog, nativeRecoveryDialog,
   prReviewPolicyCard, prReviewPolicyDialog, qualityGateCard, qualityGateReviewDialog, qualityGateSkillActions,
   qualityGateSkillCard, qualityGateSkillDialog, qualityGateSkillSource, subscriptionMonitorCard, templateFollowupReviewDialog} from "./improvement-events.js";
-import {caseRequirement, requirementImpact} from "./case-requirement.js";
+import {caseRequirement, requirementImpact, requirementSource} from "./case-requirement.js";
 import {knowledgeEvolutionCard, knowledgeEvolutionDialog, knowledgeEvolutionIndex, knowledgeReferences} from "./knowledge-evolution.js";
 import {caseKnowledge, knowledgeScope, knowledgeQueryString} from "./case-knowledge.js";
 import {loginCard, maintenanceCard, handleMaintenanceDialog, showMaintenanceToken} from "./maintenance.js";
@@ -434,7 +434,8 @@ function requirements() {
     ? `<p class="micro">${esc(setup.message)}</p>` : "";
   const versions = req.revisions.map((item) => link(`v${item.number} · ${labels[item.status][0]}`,
     `requirements/${routeKey}/${item.number}`, rev.number === item.number ? "chosen small" : "small")).join("");
-  const generic = card("原始需求", rev.sections.map((section) =>
+  const generic = !isCase && route[0] === "source" ? requirementSource(req,rev,caseUI(),Number(route[1])) :
+    card("原始需求", rev.sections.map((section) =>
     `<div class="rail-item"><h3>${esc(section.title)}</h3><p class="body-text">${esc(section.body)}</p></div>`).join("") +
     `<details class="details"><summary>原始文档 · ${esc(rev.filename || "在线录入")}</summary>${pre(rev.source)}</details>` +
     (rev.diff ? `<details class="details" open><summary>与前一版本对比</summary>${pre(rev.diff.join("\n"))}</details>` : ""));
@@ -2202,6 +2203,22 @@ function render({followCapabilityLink = false} = {}) {
     metricPeriod ? app.querySelector(`[data-period="${CSS.escape(metricPeriod)}"]`) :
     workbenchFilter ? app.querySelector(`[data-workbench-filter="${CSS.escape(workbenchFilter)}"]`) : null;
   focusedWorkItemControl?.focus({preventScroll: true});
+  if (followCapabilityLink && page==="requirements" && parts[3]==="source") {
+    const line=app.querySelector(".source-lines .source-highlight");
+    if(line) {
+      line.tabIndex=-1;
+      line.focus({preventScroll:true});
+      line.scrollIntoView({block:"center"});
+    }
+  }
+  if(followCapabilityLink && page==="delivery" && parts[2]==="section" && parts[3]==="acceptance" && parts[4]){
+    const scenario=[...app.querySelectorAll(".re-scenario")].find(row=>row.dataset.scenario===parts[4]);
+    if(scenario){
+      scenario.closest("details").open=true;
+      scenario.focus({preventScroll:true});
+      scenario.scrollIntoView({block:"center"});
+    }
+  }
   if (page === "metrics" && revealFailures) {
     const list = app.querySelector(".dm-ledger");
     list.querySelector("select").focus({preventScroll: true});

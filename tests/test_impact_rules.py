@@ -104,3 +104,92 @@ class RuleImpactTests(TestCase):
         text = "BR-01 券状态\n判断依据为支付回执时间。\n## 验收标准\n- AC-01 按 BR-01 执行。"
         row, = impact_rules.extract(text)
         self.assertEqual((row["line"], row["criteria"]), (2, ["AC-01"]))
+
+
+JAVA_ACS = """
+## 验收标准
+- AC-01 POST /orders/cancel 五件取消三件，返回剩余两件
+- AC-02 按 BR-03 核对 order.cancelled 五件取消三件仅返还三件
+- AC-03 按 BR-02 核对首次受理时券仍有效即使回执超时仍可使用
+- AC-04 按 BR-01 核对第七天可办理次日拒绝"""
+
+
+class JavaImpactTests(TestCase):
+    def test_java_terms_and_br_ids_across_revisions(self):
+        from tests.test_rule_chains import DOC, OLD
+        prior = JAVA_ACS.replace("首次受理时券仍有效即使回执超时仍可使用", "回执超时则不再返还")
+        changes = impact_rules.changes(DOC + prior, OLD + JAVA_ACS)
+        self.assertEqual([(r["key"], r["before"], r["value"], r["previous_line"], r["line"],
+                           r["previous_criteria"], r["criteria"]) for r in changes],
+                         [("refund", "14天", "7天", 10, 1, ["AC-04"], ["AC-04"]),
+                          ("coupon", "支付回执时间", "首次受理时间", 11, 2, ["AC-03"], ["AC-03"]),
+                          ("stock", "整单数量", "本次取消数量", 12, 3, ["AC-02"], ["AC-02"])])
+
+    def test_explicit_references_win_over_coincidental_keywords(self):
+        from tests.test_rule_chains import OLD
+        doc = OLD + """
+- AC-01 按 BR-02 核对退款之后的库存记录。
+- AC-02 按 BR-01 和 BR-03 核对券有效期。
+- AC-03 按 BR-010 核对退款时限。
+- AC-04 不适用 BR-03 的库存释放规则。
+- AC-05 按 BR-01B 核对退款时限。"""
+        self.assertEqual({r["key"]:r["criteria"] for r in impact_rules.extract(doc)},
+                         {"refund":["AC-02"], "stock":["AC-02"], "coupon":["AC-01"]})
+
+    def test_qualified_labels_follow_only_their_own_continuation(self):
+        source = """BR-01 在节假日时，退款时限
+依据为14天。
+BR-02 在工作日时，退款时限为7天。
+BR-03 库存释放数量
+按本次取消数量。
+- AC-01 按 BR-01 测试。
+- AC-02 按 BR-02 测试。
+- AC-03 按 BR-03 测试。
+- AC-04 退款后通知用户。"""
+        changed = source.replace("14天", "21天")
+        row, = impact_rules.changes(source, changed)
+        self.assertEqual((row["condition"], row["line"], row["criteria"], row["value"]),
+                         ("在节假日时", 2, ["AC-01"], "21天"))
+        self.assertNotEqual(row["key"], "refund")
+        self.assertFalse(impact_rules.changes(source, changed.replace("在节假日时，", "")))
+        self.assertFalse(impact_rules.changes(source, changed.replace("依据", "# 其他规则\n依据")))
+
+    def test_ac_values_and_message_text_are_not_rules(self):
+        for source in ("- AC-01 退款时限为14天。", "## 验收用例\n券状态以支付回执时间为准。",
+                       "- AC-02 库存释放数量为整单数量。", "退款通知：退款时限为7天。",
+                       "库存消息：库存释放数量为整单数量。", "退款时限为7天，仅作样例。",
+                       "库存释放数量为整单数量，属于测试数据。", '{"order.cancelled": "库存释放数量为整单数量。"}',
+                       "券状态以首次受理时间为准，示范数据。"):
+            with self.subTest(source=source):
+                self.assertFalse(impact_rules.extract(source))
+
+    def test_message_and_example_sections_cannot_introduce_facts_or_duplicate_ac(self):
+        from tests.test_rule_chains import DOC, OLD
+        for heading in ("消息样本", "运行回执", "接口示例", "旧版规则", "用例样例", "历史版本"):
+            source = "## " + heading + "\n" + OLD + "\n- AC-02 按 BR-01 测试。\n"
+            with self.subTest(heading=heading):
+                self.assertFalse(impact_rules.extract(source))
+                self.assertEqual([r["criteria"] for r in impact_rules.extract(source + DOC + JAVA_ACS)],
+                                 [["AC-04"], ["AC-03"], ["AC-02"]])
+
+    def test_ambiguous_label_does_not_identify_a_rule(self):
+        doc = "BR-01 退款时限为7天。\nBR-01 券状态以首次受理时间为准。\n- AC-01 按 BR-01 测试。"
+        self.assertFalse(any(r["criteria"] for r in impact_rules.extract(doc)))
+
+    def test_title_cannot_absorb_a_second_br_or_different_condition(self):
+        for line in ("BR-02 在工作日时，依据为7天。", "在工作日时，依据为7天。"):
+            doc = "BR-01 在节假日时，退款时限\n" + line + "\n- AC-01 按 BR-01 判断。"
+            self.assertFalse(impact_rules.extract(doc))
+
+    def test_qualified_term_uses_assertion_scope_not_the_glossarys(self):
+        source = "术语【释放口径】指整单数量。\nBR-03 若已受理，库存释放数量为释放口径。" + JAVA_ACS
+        new = source.replace("整单数量", "本次取消数量")
+        row, = impact_rules.changes(source, new)
+        self.assertEqual((row["condition"], row["criteria"]), ("若已受理", ["AC-02"]))
+        self.assertFalse(impact_rules.changes(source, new.replace("若已受理，", "")))
+
+    def test_reviewed_service_case_parameters_do_not_change_java_facts(self):
+        source = "BR-01 退款时限为7天。\n- AC-01 按 BR-01 测试。\n- AC-02 退款时限为14天。"
+        row, = impact_rules.extract(source)
+        self.assertEqual((row["line"], row["value"]), (1, "7天"))
+        self.assertFalse(impact_rules.changes(source, source.replace("14天", "21天")))

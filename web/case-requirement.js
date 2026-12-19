@@ -4,7 +4,7 @@ function base(req, rev) {
   return `requirements/${encoded(req.id)}/${rev.number}`;
 }
 
-function source(req, rev, ui, line) {
+export function requirementSource(req, rev, ui, line) {
   return ui.card("需求原文",
     `<p class="micro">${ui.esc(rev.filename || "在线录入")} · ${ui.esc(req.id)} · v${rev.number}</p>
     <ol class="source-lines">${rev.source.split("\n").map((item, index) => `<li${index + 1 === line ? ' class="source-highlight"' : ""}><code>${ui.esc(item)}</code></li>`).join("")}</ol>`);
@@ -83,10 +83,10 @@ export function caseRequirement(data, req, rev, run, route, preview, ui) {
       ${rev.number === 2 ? ui.btn("查看影响", "ui:case_impact", {}, "primary") : ""}</div>`)
       + (rev.number === 2 ? ui.card("影响预览", requirementImpact(data, req, rev, run, ui)) : "");
   } else if (tab === "source") {
-    body = source(req, rev, ui, Number(focus));
+    body = requirementSource(req, rev, ui, Number(focus));
   } else if (tab === "scenarios") {
     body = rev.number === 2 ? scenarioPage(data, req, rev, run, focus, preview, ui)
-      : source(req, rev, ui);
+      : requirementSource(req, rev, ui);
   } else if (tab === "delivery" || tab === "release") {
     const release = tab === "release";
     body = ui.card(release ? "版本发布验证" : "版本交付",

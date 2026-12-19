@@ -9,7 +9,7 @@ from copy import deepcopy
 from decimal import Decimal
 
 from . import (acceptance_examples, access, business_gates, decision_ontology, document_review,
-               impact_rules, quality_gates, rule_code, team_evidence, team_memory)
+               impact_neighbors, impact_rules, java_impact, quality_gates, rule_code, team_evidence, team_memory)
 from .domain import Actor, PlatformError
 
 ROLES = tuple(team_memory.ROLES)
@@ -33,22 +33,6 @@ def pending_source(state, item, target):
     return bool(req and _changes(req, req["revisions"][item["version"] - 1]))
 
 
-def _related(state, actor, req, keys):
-    matches = {k: [] for k in keys}
-    for other in team_memory._requests(state):
-        if other["project"] != req["project"] or other["id"] == req["id"]:
-            continue
-        latest = other["revisions"][-1]
-        if (not document_review.visible_requirement(state, actor, other)
-                or other["active"] != latest["number"] or team_evidence._SENSITIVE.search(other["title"])):
-            continue
-        for fact in impact_rules.extract(latest["source"]):
-            if fact["key"] in matches:
-                matches[fact["key"]].append(dict(requirement=other["id"], version=latest["number"],
-                                                  title=other["title"], line=fact["line"]))
-    return matches
-
-
 def locations(source):
     """Definition lines, not textual guesses, from a bounded immutable Git blob."""
     try:
@@ -66,14 +50,18 @@ def _addresses(change, cases):
 
 def freeze(tracked, state, req, run):
     """Identify existing methods at delivery start. A new method has no baseline line."""
-    plan = run.get(business_gates.POLICY, {}).get("plan", {})
-    if (plan.get("profile") != acceptance_examples.PROFILE or run["version"] < 2
-            or not any(req["project"] in p["projects"] for p in state.get("product_teams", {}).values())
-            or (run.get("requirement_design") or {}).get("rulings")
-            or not all(t.get("managed_repo") for t in run["tasks"])):
+    if run["version"] < 2 or not any(
+            req["project"] in p["projects"] for p in state.get("product_teams", {}).values()):
         return
     rev = req["revisions"][run["version"]-1]
     changes = _changes(req, rev)
+    if binding := java_impact.freeze(tracked, state, run, rev, changes):
+        state.setdefault(BINDINGS, {})[run["key"]] = binding
+        return
+    plan = run.get(business_gates.POLICY, {}).get("plan", {})
+    if (plan.get("profile") != acceptance_examples.PROFILE or (run.get("requirement_design") or {}).get("rulings")
+            or not all(t.get("managed_repo") for t in run["tasks"])):
+        return
     targets = set().union(*(_addresses(d, plan["cases"]) for d in changes))
     if not targets:
         return
@@ -96,7 +84,7 @@ def freeze(tracked, state, req, run):
 
 def _binding(state, run):
     row = state.get(BINDINGS, {}).get(run.get("key"))
-    if not row or row["plan"] != run.get(business_gates.POLICY, {}).get("plan_sha256"):
+    if not row or row.get("kind") == "java" or row["plan"] != run.get(business_gates.POLICY, {}).get("plan_sha256"):
         return []
     bases = {t["repo"]:t["base"] for t in run["tasks"]}
     if all(bases.get(e["repo"]) == e["commit"] for e in row["anchors"]):
@@ -123,6 +111,19 @@ def _signed(db, state, req, rev, role):
                     repos=access.project_repositories(state["projects"][req["project"]]), environment="test"))
 
 
+def java_binding(state, run):
+    binding = state.get(BINDINGS, {}).get(run.get("key"), {})
+    return binding if binding.get("kind") == "java" else None
+
+
+def _reviewed(db, state, req, rev, role, run):
+    if not _signed(db, state, req, rev, role):
+        return False
+    if role in team_memory.PROTECTED and java_binding(state, run):
+        return state[REVIEWS][_key(req, rev)][role].get("scan") == java_impact.stamp(state, run)
+    return True
+
+
 def sign(db, state, actor, board, role, entry):
     """Keep authority private, separate from the visible output history."""
     if not board.get("impact") or not entry["reviewed"] or entry["status"] != "shared":
@@ -130,6 +131,9 @@ def sign(db, state, actor, board, role, entry):
     key = f"{board['requirement']}/{board['version']}"
     state.setdefault(REVIEWS, {}).setdefault(key, {})[role] = dict(
         digest=team_memory.digest(entry), authority=access.subject(db, state, actor, board["project"]))
+    if board["impact"].get("java") and role in team_memory.PROTECTED:
+        run = state["runs"][board["impact"]["run"]]
+        state[REVIEWS][key][role]["scan"] = java_impact.stamp(state, run)
 
 
 def _assertion(change):
@@ -139,7 +143,7 @@ def _assertion(change):
 
 def check_product(board, fields):
     for change in (board.get("impact") or {}).get("changes", []):
-        if not change["key"].startswith("policy-"):
+        if not (change["key"].startswith("policy-") or change["key"] in {"refund", "stock", "coupon"}):
             continue
         actual = {f["key"]: f["value"] for f in impact_rules.extract(fields["rules"])}
         if actual.get(change["key"]) != change["value"]:
@@ -192,14 +196,7 @@ def _reasons(changes):
     ]
 
 
-def preview(db, state, actor, req, rev, stages, conflicts):
-    if not access.allowed(state, actor, req["project"], environment="test") or conflicts:
-        return
-    changes = _changes(req, rev)
-    if not changes:
-        return
-    related = _related(state, actor, req, {d["key"] for d in changes})
-    run = _receipt(state, req, rev)
+def _managed(state, db, run, changes):
     anchors = _binding(state, run)
     plan = run.get(business_gates.POLICY, {}).get("plan", {})
     cases = plan.get("cases", []) if plan.get("profile") == acceptance_examples.PROFILE else []
@@ -217,8 +214,40 @@ def preview(db, state, actor, req, rev, stages, conflicts):
                 results[case["id"]] = "passed"
     for change in changes:
         methods = _addresses(change, cases)
-        change.update(related=related[change["key"]], cases=_case_rows(change, cases, results),
+        change.update(cases=_case_rows(change, cases, results),
                       code=[a for a in anchors if (a["repo"], a["method"]) in methods])
+    return plan, cases, history, proof, results, passed
+
+
+def _adopted(req, rev, conflicts):
+    if any(not c["decision"] for c in conflicts):
+        return []
+    rejected = {line for c in conflicts if c["decision"]["choice"] == "old" for line in c["lines"]}
+    return [c for c in _changes(req, rev) if c["line"] not in rejected]
+
+
+def preview(db, state, actor, req, rev, stages, conflicts, *, implementation=None, all_conflicts=None):
+    if not access.allowed(state, actor, req["project"], environment="test"):
+        return
+    changes = _adopted(req, rev, conflicts)
+    if not changes:
+        return
+    related, pins = impact_neighbors.related(db, state, actor, req, changes, conflicts=all_conflicts)
+    for change in changes:
+        change["related"] = related[change["key"]]
+    run = _receipt(state, req, rev)
+    group = (run.get("commit_group") or {}).get("id", "")
+    java = java_binding(state, run)
+    if java:
+        feedback = java_impact.describe(db, state, run, java, rev, changes, implementation)
+        if implementation and implementation["status"] == "verified" and not feedback["verified"]:
+            implementation.update(status="stale", group="", commits=[], corrections=[], tasks=[],
+                                  blocked="提交组或岗位授权已变化，请重新核对交付依据")
+            if implementation["runtime"]:
+                implementation["runtime"]["candidate_static"] = []
+        pins.append(java_impact.stamp(state, run))
+    else:
+        plan, cases, history, proof, results, passed = _managed(state, db, run, changes)
     roles = []
     waiting = ""
     for stage, (reason, action) in zip(stages, _reasons(changes), strict=True):
@@ -228,7 +257,7 @@ def preview(db, state, actor, req, rev, stages, conflicts):
             lines = [_assertion(c) for c in changes if c["key"].startswith("policy-")]
             stage["suggestions"]["rules"] = "\n".join([s for s in lines if s not in rules.splitlines()] +
                                                       ([rules] if rules else []))[:2000]
-        reviewed = not waiting and stage["status"] == "shared" and _signed(db, state, req, rev, role)
+        reviewed = not waiting and stage["status"] == "shared" and _reviewed(db, state, req, rev, role, run)
         status = "reviewed" if reviewed else "blocked" if waiting or not stage["can_share"] else "pending"
         roles.append(dict(role=role, reason=reason, action=action, status=status))
         if not reviewed:
@@ -238,7 +267,10 @@ def preview(db, state, actor, req, rev, stages, conflicts):
             if waiting:
                 stage.update(can_share=False, blocked="请先复核" + waiting)
             waiting = waiting or team_memory.ROLES[role]["output"]
-        stage["token"] = team_memory.digest([stage["token"], changes, roles, group])
+        stage["token"] = team_memory.digest([stage["token"], changes, roles, group, pins])
+    if java:
+        status = ("review" if waiting else "verified" if feedback["verified"] else "verify" if group else "repair")
+        return dict(status=status, changes=changes, roles=roles, feedback=feedback, run=run["key"], java=True)
     failed = sorted(k for k,v in results.items() if v == "failed")
     repairs = sum(bool(r.get("fixed_group")) for r in (run.get("workflow") or {}).get("repairs", []))
     reusable = bool(proof and not waiting and all(_learnable(d, plan["cases"]) for d in changes))
@@ -273,7 +305,11 @@ def require_reviews(db, state, actor, run):
     """An actual change to an existing managed method requires reviewed instructions."""
     if run.get("key") not in state.get(BINDINGS, {}):
         return
-    if not _binding(state, run):
+    if java := java_binding(state, run):
+        scan = java_impact.basis(db, state, run, java)
+        if not scan:
+            raise PlatformError("请先完整核对 Java 基线和跨服务调用，并裁决运行差异", 409)
+    elif not _binding(state, run):
         raise PlatformError("规则对应的基线或验收方案已变化，请重新核对", 409)
     from . import product_teams
     req = state["requirements"][run["requirement"]]
@@ -286,16 +322,34 @@ def require_reviews(db, state, actor, run):
     if not graph or any(row["status"] != "reviewed" for row in graph["roles"]):
         raise PlatformError("业务规则影响已有方法，请先在产品团队依次复核需求、产品、研发和测试产出。", 409)
     binding = state[BINDINGS][run["key"]]
+    if java:
+        binding.setdefault("scan", scan)
     binding.setdefault("reviews", deepcopy(state[REVIEWS][_key(req, rev)]))
     if not authorized(db, state, run):
         raise PlatformError("原岗位复核已经失效，请重新发起交付", 409)
+
+
+def require_manual_commit(db, state, actor, run):
+    binding = java_binding(state, run)
+    if not binding:
+        return
+    if not binding.get("reviews"):
+        require_reviews(db, state, actor, run)
+        return
+    # Each registered commit changes the engineering draft. Pin the original
+    # four signatures across repositories and review the complete group afterwards.
+    if not authorized(db, state, run):
+        raise PlatformError("交付依据或原岗位授权已变化，请重新核对", 409)
 
 
 def authorized(db, state, run):
     binding = state.get(BINDINGS, {}).get(run.get("key"))
     if binding is None:
         return True
-    if not _binding(state, run):
+    if java_binding(state, run):
+        if not binding.get("scan") or java_impact.basis(db, state, run, binding) != binding["scan"]:
+            return False
+    elif not _binding(state, run):
         return False
     req = state["requirements"][run["requirement"]]
     rev = req["revisions"][run["version"]-1]
@@ -307,13 +361,28 @@ def authorized(db, state, run):
         return True
     # New evidence requires a fresh engineering/QA review after delivery. Those
     # signatures cannot replace or revive the permissions that started a job.
-    if (run.get("workflow") or {}).get("status") != "completed":
+    flow = run.get("workflow") or {}
+    if flow.get("status") != "completed" and not (
+            not flow and java_binding(state, run) and rule_code._proof(state, run)):
         return False
     return all(original.get(role) == current[role] or (role in team_memory.PROTECTED
                and role in original and access.execution_allowed(
                    db, state, original[role]["authority"], req["project"],
                    repos=access.project_repositories(state["projects"][req["project"]]), environment="test"))
                for role in ROLES)
+
+
+def java_closed(db, state, run):
+    from . import product_teams
+    java = java_binding(state, run)
+    if not java:
+        return True
+    req = state["requirements"][run["requirement"]]
+    rev = req["revisions"][run["version"]-1]
+    product = product_teams._assigned(state, req["project"])
+    return bool(product and java_impact.verified(db, state, run, java)
+                and all(_reviewed(db, state, req, rev, role, run) for role in team_memory.PROTECTED)
+                and _closed(db, state, req, rev, product))
 
 
 def citations(db, state, req, rev, actor=None):
@@ -413,14 +482,15 @@ def notices(db, state, actor, product, library):
             continue
         rev = req["revisions"][-1]
         if (rev["number"] < 2 or rev["status"] != "confirmed"
-                or library.conflicts.get((req["id"], rev["number"]))
-                or not document_review.visible_requirement(state, actor, req) or not _changes(req, rev)):
+                or not document_review.visible_requirement(state, actor, req)
+                or not _adopted(req, rev, library.conflicts.get((req["id"], rev["number"]), []))):
             continue
+        run = _receipt(state, req, rev)
         upstream = True
         for role in ROLES:
             edge = (req["id"], rev["number"], role)
             upstream = (upstream and library.status.get(edge, ("", ""))[0] == "shared"
-                        and _signed(db, state, req, rev, role))
+                        and _reviewed(db, state, req, rev, role, run))
             if not upstream and edge not in existing:
                 yield dict(requirement=req["id"], title=req["title"], version=rev["number"],
                            role=role, reason="业务规则变化，请核对本岗影响范围与上游结论")

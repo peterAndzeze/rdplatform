@@ -1,4 +1,4 @@
-import {impactPanel} from "./decision-graph.js";
+import {impactPanel,incomingPanel,javaEvidence} from "./decision-graph.js";
 
 // Keep all selections scoped to an access-filtered product and a concrete requirement revision.
 export function teamRoute(...parts) {
@@ -15,7 +15,7 @@ export function teamContext(data, [,product,req,v,position]) {
   const team=product ? teams.find(t=>t.id===product) : teams[0];
   if (!team) return {invalid:!!product};
   const projects=team.projects.map(id=>data.projects[id]).filter(Boolean);
-  const requirements=Object.values(data.requirements).filter(r=>team.projects.includes(r.project));
+  const requirements=Object.values(data.requirements).filter(r=>projects.some(p=>p.id===r.project));
   const requirement=req ? requirements.find(r=>r.id===req) : requirements[0];
   const revision=v ? requirement?.revisions.find(row=>String(row.number)===v) : requirement?.revisions.at(-1);
   const roles=data.team_roles;
@@ -914,19 +914,25 @@ function javaTrace(impl,base,esc) {
   </details>`;
 }
 
-function implementationPanel(view,ui) {
-  const {esc}=ui;
-  let impl=view.implementation;
-  if (!impl) return "";
+// The impact graph and the detailed code review share one validated projection.
+function checkedImplementation(impl,impact,run) {
+  if(!impl)return {};
   let stream=streamEvidence(impl);
-  if (stream===false || (impl.runtime && impl.status==="verified" && !runtimeVerified(impl))) {
+  const stale=impact?.java && impl.status==="verified" && !javaEvidence(impact,run,impl).verified;
+  if (stale || stream===false || (impl.runtime && impl.status==="verified" && !runtimeVerified(impl))) {
     if (stream!==undefined) {
       impl={...impl,can_scan:false,can_retest:false,can_resolve:false,locations:[],findings:[],runtime:null};
       stream=undefined;
     }
     impl={...impl,status:"unknown",limited:true,group:"",tasks:[],corrections:[],
-      reason:"静态或运行回执与本组提交不符，请刷新核对结果。"};
+      reason:stale?"复验依据或授权发生变化，请刷新后重新核对。":"静态或运行回执与本组提交不符，请刷新核对结果。"};
   }
+  return {impl,stream};
+}
+
+function implementationPanel(view,ui,stream) {
+  const {esc}=ui, impl=view.implementation;
+  if(!impl)return "";
   const [status,tone]=codeStates[impl.status] || codeStates.unknown;
   const actions=Object.keys(codeActions).filter(k=>k!=="resolve" && canCheck(view,k)).map(k=>
     `<button type="button" class="btn small primary" data-code="${k}">${codeActions[k][1]}</button>`);
@@ -1000,9 +1006,13 @@ export function teamOutput(view,ctx,ui) {
       ${!restricted && stage.sources.length?`<section><h3>本版依据</h3>${stage.sources.map(s=>`<p>${esc(s)}</p>`).join("")}</section>`:""}
       ${positionSummary(ctx,ui)}</aside>
     </div>`;
+  const hideCode=restricted || ctx.run?.status==="scope_limited" || ctx.project?.delivery_repositories_accessible===false ||
+    (view.impact?.java && view.implementation && view.implementation.run!==ctx.run?.key);
+  const {impl,stream}=checkedImplementation(hideCode?null:view.implementation,view.impact,ctx.run);
+  if(impl!==view.implementation)view={...view,implementation:impl};
   const gate=!restricted && ui.businessPanel?.(ctx.requirement,ctx.revision,role.id);
   const tools=roleTools(view,ctx,ui,editable?btn(label,"ui:team_edit",{},"primary small"):"");
-  return positions(ctx,esc,view)+tools+impactPanel(view,ctx,ui)+(gate||"")+active+rulePanel(view,ctx,ui)+implementationPanel(view,ui);
+  return positions(ctx,esc,view)+tools+incomingPanel(view,ctx,ui)+impactPanel(view,ctx,ui)+(gate||"")+active+rulePanel(view,ctx,ui)+implementationPanel(view,ui,stream);
 }
 
 export function teamEditBody(view,ctx,stage,ui) {
@@ -1092,8 +1102,7 @@ export async function mountTeam(root,ctx,ui) {
       view=result;
       root.innerHTML=teamOutput(view,ctx,ui);
       root.querySelector("[data-code=panel]")?.scrollIntoView({block:"nearest"});
-      const impl=view.implementation;
-      const verified=impl?.status==="verified" && streamEvidence(impl)!==false && (!impl.runtime || runtimeVerified(impl));
+      const verified=checkedImplementation(view.implementation,view.impact,ctx.run).impl?.status==="verified";
       ui.notify(verified?"已完成同组复验。":action==="resolve"?"已记录确认理由，请在交付页查看修复进度。":"代码核对结果已更新。");
     } catch (e) {
       if (!root.isConnected || request!==pending) return;
@@ -1144,7 +1153,19 @@ export async function mountTeam(root,ctx,ui) {
     const check=event.target.closest("button[data-code]");
     if (view && check && check.dataset.code!=="resolve" && Object.hasOwn(codeActions,check.dataset.code))
       return checkImplementation(check.dataset.code);
-    const link=event.target.closest("[data-dg-case]");
+    const jump=event.target.closest("[data-dg-trace]");
+    if(jump) {
+      const row=[...root.querySelectorAll(".tm-trace")].find(el=>el.dataset.policy===jump.dataset.dgTrace);
+      if(row)row.open=true;
+      const target=row?.querySelector("summary") || root.querySelector(".tm-code");
+      if(target){
+        if(!row)target.tabIndex=-1;
+        target.focus({preventScroll:true});
+        target.scrollIntoView({block:row?"center":"start"});
+      }
+      return;
+    }
+    const link=event.target.closest("[data-dg-case]:not([href*='/source/'])");
     if (link && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
       const id=link.dataset.dgCase;
       const plan=`plan-${ctx.requirement.id}-${ctx.revision.number}-${id}`;
