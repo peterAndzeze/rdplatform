@@ -14,6 +14,7 @@ import {frozenRequirementDesign, githubIssueActions, githubIssueDialog, githubIs
 import {accessDialog, approvedTestRelease, grantPayload, managedBaselineActions, managedBaselineCard, managedBaselineDialog,
   managedBaselineFollowers, projectAccessCard,
   repositoryWritePermission, runPermission, testApprovalCard, testApprovalRequest, updateRepositoryAccess} from "./access.js";
+import {projectFailure} from "./project-repair.js";
 import {mountTeam, productField, reviewNotices, teamContext, teamDialog, teamPage, teamRoute} from "./teams.js";
 import {renderWorkbench, workbenchRoute} from "./workbench.js";
 import {renderMetrics, readSelection, metricsRoute, workTypes, conversationStats} from "./delivery-metrics.js";
@@ -89,7 +90,7 @@ const labels = {
   repair_queued: ["已交回开发岗", "warning"], repair_developing: ["本机模型修复中", "info"],
   repair_rechecking: ["重新联调中", "info"], repair_passed: ["修复已验收", "success"],
   repair_failed: ["修复未通过", "danger"], repair_paused: ["修复已暂停", "warning"],
-  repair_superseded: ["修复已归档", ""],
+  repair_superseded: ["修复已归档", ""],repair_local_verified: ["本项目复验通过", "info"],
   baseline: ["基线", ""], pending: ["待处理", ""], deploying: ["部署计划已保存", "info"],
   inactive: ["历史版本", ""], obsolete: ["已失效", ""],
 };
@@ -754,7 +755,7 @@ function workflowCard(run) {
   const development = workflow.development;
   const repair = workflow.repairs?.at(-1);
   const repairing = !!repair && repair.status !== "passed";
-  const repairCanRetry = !repairing || repair.retryable === true;
+  const repairCanRetry = repair?.failure?.failure_kind!=="project_rpc" && (!repairing || repair.retryable === true);
   const mayRetry = isOwner() && workflow.status === "blocked" && run.status !== "superseded"
     && repairCanRetry && !workflow.remote_authorization_expired && !recoveryBlocksOrdinaryRetry(blockedStep);
   const retryDevelopment = failed === "development" && !blockedStep.publication_pending;
@@ -927,7 +928,7 @@ function repairGroup(group, label) {
   return group ? `<div class="rail-item"><h3>${esc(label)}</h3>
     <p class="mono group-id">${esc(group.id)}</p>
     ${table(["仓库", "固定基线", "候选提交"], group.commits.map(({repo, base, commit}) =>
-      [esc(repo), shortVersion(base), shortVersion(commit)]))}</div>` : "";
+      [esc(repo), shortVersion(base), shortVersion(commit)]),true)}</div>` : "";
 }
 
 function repairCard(run) {
@@ -943,11 +944,12 @@ function repairCard(run) {
     const {failure, skill: frozenSkill, prior_group: prior, fixed_group: fixed} = attempt;
     const outcome = attempt.error ?? attempt.detail;
     const business=failure?.failure_kind==="business";
-    const stage=business?"业务验收":repairStages[attempt.stage] ?? "跨仓联调";
+    const rpc=failure?.failure_kind==="project_rpc";
+    const stage=rpc?"跨服务预验":business?"业务验收":repairStages[attempt.stage] ?? "跨仓联调";
     return `<details class="details"${index === 0 ? " open" : ""}>
       <summary>第 ${esc(attempt.number)} 次修复 · ${badge("repair_" + attempt.status)}</summary>
       <div class="rail-item"><h3>${esc(stage)}失败回执</h3>
-        ${business ? businessFailure(run,failure,{esc}) : failure ? `<p>${esc(failure.suite)} · 退出码 ${esc(failure.returncode)}
+        ${rpc ? projectFailure(run,attempt,{esc}) : business ? businessFailure(run,failure,{esc}) : failure ? `<p>${esc(failure.suite)} · 退出码 ${esc(failure.returncode)}
           ${failure.at ? ` · ${esc(time(failure.at))}` : ""}</p>
           ${failure.script_sha256 ? `<p class="micro">固定联调脚本 SHA-256 · <span class="mono">${esc(failure.script_sha256)}</span></p>` : ""}
           ${pre(failure.output || "联调检查未产生文本输出。")}` : ""}
@@ -957,12 +959,15 @@ function repairCard(run) {
       ${repairGroup(fixed, "修复提交组")}</details>`;
   }).join("");
   const business=latest?.failure?.failure_kind==="business";
-  return card(business?"业务验收自动修复":"联调自动修复",
+  const rpc=latest?.failure?.failure_kind==="project_rpc";
+  const team=rpc && data.product_teams?.find(t=>t.projects.includes(project));
+  return card(rpc?"跨服务自动返修":business?"业务验收自动修复":"联调自动修复",
     (skill ? `<p>需求 v${esc(run.version)} · 修复 Skill <span class="mono">${esc(business?latest.skill?.version:skill.version)}</span> ·
       已使用 ${esc(attempts.length)}/${esc(skill.max_attempts)} 次自动修复</p>` : "") +
     (exhausted ? '<p class="lead">已达到自动修复次数上限，请核对最后一次失败回执。</p>' : "") +
     (evidence || empty("联调失败后，平台会在原需求和已授权文件范围内交回本机开发岗。")),
-    ledger ? link("查看修复 Skill", "capability/" + encodeURIComponent(project), "small") : "");
+    team ? link("查看协同进度",teamRoute(team.id,run.requirement,run.version,"qa"),"small") :
+      ledger ? link("查看修复 Skill", "capability/" + encodeURIComponent(project), "small") : "");
 }
 
 function testEnvironment(workspace, run) {

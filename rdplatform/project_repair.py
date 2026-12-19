@@ -14,7 +14,8 @@ INVITE = "invite_project_repair"
 ACCEPT = "accept_project_repair"
 VERIFY = "verify_project_repair"
 CANCEL = "cancel_project_repair"
-ACTIONS = {INVITE, ACCEPT, VERIFY, CANCEL}
+AUTOMATE = "automate_project_repair"
+ACTIONS = {INVITE, ACCEPT, VERIFY, CANCEL, AUTOMATE}
 LEDGER = "project_repairs"
 SIDES = ("source", "target")
 
@@ -107,7 +108,9 @@ def _seal(db, state, part):
 
 
 def _valid(db, state, pair):
-    from . import release_access
+    from . import project_auto, release_access
+    if not project_auto.authorized(db, state, pair):
+        return False
     product = state.get("product_teams", {}).get(pair["product"])
     if not product or pair.get("cancelled"):
         return False
@@ -149,6 +152,8 @@ def guard(db, state, run, action, payload):
         raise PlatformError("等待另一项目独立授权后再派发", 409)
     if not _valid(db, state, pair):
         raise PlatformError("协同修复的版本、岗位授权或项目依据已失效", 403)
+    if pair.get("automation"):
+        raise PlatformError("已交由自动计划协调，请勿单独派发或更换任务", 409)
     if payload.get("deploy_to_test") in (True, "true"):
         raise PlatformError("协同任务须先完成两项目联调复验，再单独申请部署", 409)
     if action in {"tracked_commit", "switch_development_model"} or payload.get("model_approval"):
@@ -195,6 +200,11 @@ def _material(db, state, pair):
                         commits={x["repo"]: x["commit"] for x in proof["commits"]}, criteria=part["criteria"])
         pins.append([proof, java_impact.stamp(state, run), state[decision_graph.REVIEWS][
             f"{part['requirement']}/{part['version']}"]])
+    from . import project_auto
+    if not project_auto.final_ready(pair, parts):
+        return
+    if plan := pair.get("automation"):
+        pins.append([plan["owners"],plan["adapter"],plan["trials"]])
     return dict(parts, scope=team_memory.digest([pair["id"], pair["epoch"], pair["seals"], pair["accepted"],
                                                pair["invited"], pair["collector"], pins]),
                 attempt=len(pair["receipts"])+1)
@@ -204,6 +214,8 @@ def _passed(db, state, pair, material):
     if not material or not pair["receipts"]:
         return False
     last = pair["receipts"][-1]
+    if pair.get("automation") and pair["automation"]["phase"] != "passed":
+        return False
     return bool(last["result"]["passed"] and last["scope"] == material["scope"]
                 and last["digest"] == team_memory.digest(last["result"])
                 and all(access.execution_allowed(db, state, last["authority"][s], pair[s]["project"],
@@ -276,6 +288,7 @@ def _can_test(state, actor, pair):
 
 
 def _public(db, state, actor, side, pair):
+    from . import project_auto
     pins = {s:_pin(db, state, actor, pair[s]) for s in SIDES}
     if not pins[side]:
         return
@@ -310,7 +323,9 @@ def _public(db, state, actor, side, pair):
             status = "passed"
         else:
             status = "failed" if pair["receipts"] and not pair["receipts"][-1]["result"]["passed"] else "ready"
-            if dual and _can_test(state, actor, pair):
+            if pair.get("automation"):
+                blocked = "由已授权测试岗自动执行跨项目核验"
+            elif dual and _can_test(state, actor, pair):
                 ticket = project_probe.challenge(_collector(db, state, pair), state["workspace"], material)
                 actions.append(VERIFY)
             else:
@@ -321,11 +336,14 @@ def _public(db, state, actor, side, pair):
             or not pair.get("accepted") and _unstarted(state["runs"][pair["source"]["run"]]))):
         actions.append(CANCEL)
     ends = {s: _side_view(db, state, pair[s]) if pins[s] else None for s in SIDES}
+    auto = project_auto.project(db, state, actor, pair, side, dual, status, actions)
     revision = state.get(LEDGER, {}).get(pair["id"], {}).get("epoch")
-    token = team_memory.digest([pair, revision, side, status, actions, pins, ends, ticket])
+    token = team_memory.digest([pair, revision, side, status, actions, pins, ends, ticket, auto,
+                                project_auto._registration(db, pair["collector"]) if auto else None])
     return dict(ends, id=pair["id"], token=token, side=side, status=status, actions=actions,
                 topic=pair["topic"], before=pair["before"], value=pair["value"],
-                blocked=blocked, challenge=ticket, receipts=receipts)
+                blocked=blocked, challenge=ticket, receipts=receipts,
+                **({"automation": auto} if auto else {}))
 
 
 def _pairs(db, state, actor, req, rev, product, library):
@@ -361,7 +379,8 @@ def revision(db, state, actor, team):
                     req = state["requirements"][part["requirement"]]
                     team["reviews"].append(dict(role="engineering", requirement=req["id"], title=req["title"],
                                                 version=part["version"], reason="协同修复待本项目确认授权"))
-                markers.append([row["epoch"], pin, valid, bool(row.get("accepted")), len(row["receipts"])])
+                markers.append([row["epoch"], pin, valid, bool(row.get("accepted")), len(row["receipts"]),
+                                team_memory.digest(row.get("automation", {}))])
     return team_memory.digest(markers) if markers else ""
 
 
@@ -409,6 +428,11 @@ def apply(platform, actor, action, payload):
             _check_ready(db, state, pair, product)
             pair.update(accepted=_authority(db, state, user, pair["target"]), accepted_at=now())
             label = "已授权本项目协同修复"
+        elif action == AUTOMATE:
+            from . import project_auto
+            _check_ready(db, state, pair, product)
+            project_auto.approve(platform, db, state, user, pair, side)
+            label = "已授权本项目自动计划"
         elif action == CANCEL:
             pair.update(cancelled=now(), cancelled_by=user.identity)
             label = "已取消未派发的协同申请"

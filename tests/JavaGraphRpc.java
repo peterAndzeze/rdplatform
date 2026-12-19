@@ -67,7 +67,8 @@ public final class JavaGraphRpc {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length == 1) {
+        boolean nextVersion = args.length == 1 && args[0].equals("v5");
+        if (!nextVersion && args.length == 1) {
             serve(Integer.parseInt(args[0]));
             return;
         }
@@ -103,8 +104,9 @@ public final class JavaGraphRpc {
                 System.out.println("AC-01 " + (Orders.remaining(5, 3) == 2));
                 System.out.println("AC-02 " + (results[1] == 3));
                 System.out.println("AC-03 " + (results[2] == 1 && results[3] == 0 && results[4] == 0));
-                System.out.println("AC-04 " + (Store.refundable(7, results[0]) &&
-                        !Store.refundable(8, results[0]) && !Store.refundable(-1, results[0])));
+                int limit = nextVersion ? 5 : 7;
+                System.out.println("AC-04 " + (Store.refundable(limit, results[0]) &&
+                        !Store.refundable(limit + 1, results[0]) && !Store.refundable(-1, results[0])));
             }
         }
     }

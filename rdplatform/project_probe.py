@@ -141,7 +141,7 @@ def _binding(db, ticket):
         from . import project_repair
         links = [r for r in state[project_repair.LEDGER].values() if not r.get("cancelled")
                  and all(r[s]["run"] == ticket[s]["run"] for s in _SIDES)]
-        _check(len(links) == 1 and project_repair._material(db, state, links[0]) == material
+        _check(len(links) == 1 and not links[0].get("automation") and project_repair._material(db, state, links[0]) == material
                and not project_repair._passed(db, state, links[0], material),
                "协同修复的项目授权、签名或复验轮次已变化，请刷新")
     _check(not db.execute("SELECT 1 FROM project_probe_seen WHERE fingerprint=?", (ticket["nonce"],)).fetchone(),
@@ -182,30 +182,46 @@ def publish(data_dir, ticket, results):
     """Trusted local collector only. Preserve the first measurement even if it failed."""
     with rule_runtime._local(data_dir) as db:
         binding = _binding(db, ticket)
-        nonce = ticket["nonce"]
-        _evaluate(binding, nonce, results)
-        issued = int(time.time())
-        db.execute("DELETE FROM project_probe_receipts WHERE expires<=?", (issued,))
-        saved = db.execute("SELECT payload FROM project_probe_receipts WHERE nonce=?", (nonce,)).fetchone()
-        if saved:
-            receipt = _receipt(db, ticket, binding)
-            _check(json.loads(saved[0])["results"] == results, "采集单已有不同实测，请先归档")
-            return receipt
-        body = _json(dict(ticket=ticket, results=results, issued=issued))
-        _check(len(body.encode()) <= _LIMIT)
-        try:
-            db.executemany("INSERT INTO project_probe_seen VALUES (?)", [
-                (sha256(_json([ticket["workspace"], "rpc", obs["trace"]]).encode()).hexdigest(),) for obs in results])
-        except sqlite3.IntegrityError:
-            raise PlatformError("检测到已使用的调用记录，请重新实测", 409) from None
-        db.execute("INSERT INTO project_probe_receipts VALUES (?,?,?,?)",
-                   (nonce, body, _mac(binding["key"], "receipt:" + body), issued + TTL))
-        return _receipt(db, ticket, binding)
+        return _publish(db, ticket, results, binding)
+
+
+def _publish(db, ticket, results, binding):
+    nonce = ticket["nonce"]
+    _evaluate(binding, nonce, results)
+    issued = int(time.time())
+    db.execute("DELETE FROM project_probe_receipts WHERE expires<=?", (issued,))
+    saved = db.execute("SELECT payload FROM project_probe_receipts WHERE nonce=?", (nonce,)).fetchone()
+    if saved:
+        receipt = _receipt(db, ticket, binding)
+        _check(json.loads(saved[0])["results"] == results, "采集单已有不同实测，请先归档")
+        return receipt
+    body = _json(dict(ticket=ticket, results=results, issued=issued))
+    _check(len(body.encode()) <= _LIMIT)
+    try:
+        db.executemany("INSERT INTO project_probe_seen VALUES (?)", [
+            (sha256(_json([ticket["workspace"], "rpc", obs["trace"]]).encode()).hexdigest(),) for obs in results])
+    except sqlite3.IntegrityError:
+        raise PlatformError("检测到已使用的调用记录，请重新实测", 409) from None
+    db.execute("INSERT INTO project_probe_receipts VALUES (?,?,?,?)",
+               (nonce, body, _mac(binding["key"], "receipt:" + body), issued + TTL))
+    return _receipt(db, ticket, binding)
 
 
 def consume(db, ticket):
     """Call only with a freshly recomputed challenge inside the review write transaction."""
     binding = _binding(db, ticket)
+    return _consume(db, ticket, binding)
+
+
+def archive_automatic(db, binding, material, ticket, results):
+    """Only called by the lease owner after re-deriving live material in the write transaction."""
+    _check(challenge(binding, binding["workspace"], material) == ticket)
+    _check(not db.execute("SELECT 1 FROM project_probe_seen WHERE fingerprint=?", (ticket["nonce"],)).fetchone())
+    _publish(db, ticket, results, binding)
+    return _consume(db, ticket, binding)
+
+
+def _consume(db, ticket, binding):
     receipt = _receipt(db, ticket, binding)
     db.execute("INSERT INTO project_probe_seen VALUES (?)", (ticket["nonce"],))
     db.execute("DELETE FROM project_probe_receipts WHERE nonce=?", (ticket["nonce"],))

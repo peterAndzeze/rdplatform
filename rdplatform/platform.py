@@ -234,6 +234,9 @@ class Platform:
             deployments.configured_smoke("AI_RD_PREPRODUCTION_SMOKE_SCRIPT"))
         self.dispatch = workflow.Dispatcher(self.store, self.tracked, self.development, self.test_deployments,
                                             workers=dispatch_workers)
+        from .project_auto import Coordinator
+        self.project_coordinator = Coordinator(self)
+        self.dispatch.coordinator = self.project_coordinator
         self.release_evolution = release_skills.EvolutionWorker(self.store)
         self.repair_exploration = repair_exploration.Worker(self)
         self.precheck_exploration = precheck_exploration.Worker(self)
@@ -546,7 +549,10 @@ class Platform:
         if action in cross_retest.ACTIONS:
             return cross_retest.apply(self, actor, action, payload)
         if action in project_repair.ACTIONS:
-            return project_repair.apply(self, actor, action, payload)
+            result = project_repair.apply(self, actor, action, payload)
+            if action == project_repair.AUTOMATE:
+                self.dispatch.notify_work()
+            return result
         if action in rule_code.ACTIONS:
             return rule_code.apply(self, actor, action, payload)
         if action == assistance.ANSWER:
@@ -781,31 +787,7 @@ class Platform:
                         if run.get("workflow"):
                             result = workflow.public(run["workflow"])
                         else:
-                            decision_graph.require_reviews(db, state, actor, run)
-                            options = self._development_options(db, state, run, payload, actor)
-                            iteration.authorize(state, run, options, payload.get("reuse_previous", False))
-                            staged = payload.get("staged_services", False)
-                            canary_enabled = payload.get("canary_enabled", False)
-                            service_rollout.freeze(self.tracked, actor.workspace, run, options, staged,
-                                                   canary_enabled=canary_enabled)
-                            project = state["requirements"][run["requirement"]]["project"]
-                            self._reconcile_conversation_improvements(state, project)
-                            frozen = template_improvements.freeze(state, project)
-                            templates.require_preview(frozen, payload)
-                            if frozen["nodes"]["test_deploy_policy"].get("suspended") and payload.get("deploy_to_test") in (True, "true"):
-                                raise PlatformError("测试部署改进待复核，可完成联调后手动申请测试部署", 409)
-                            automatic = templates.deployment_default(
-                                frozen, False if payload.get("deploy_to_test") is None else payload["deploy_to_test"], eligible=bool(options and options.get("integration")),
-                                versioned="template_version" in payload and "template_project_revision" in payload,
-                            )
-                            if automatic and project_repair.linked(state, run):
-                                raise PlatformError("协同任务须先完成两项目联调复验，请取消自动部署", 409)
-                            result = workflow.start(run, state, actor, options, test_deploy=automatic, template=frozen,
-                                                    repair_authority=access.subject(db, state, actor, project))
-                            if staged:
-                                run["workflow"]["staged_services"] = result["staged_services"] = True
-                            if canary_enabled:
-                                run["workflow"]["canary_enabled"] = result["canary_enabled"] = True
+                            result = self._start_workflow(db, state, actor, run, payload)
                     else:
                         options = None
                         flow = run.get("workflow", {})
@@ -969,6 +951,35 @@ class Platform:
                 raise PlatformError("代码研判引用的 Git 基线已变化，请重新核对。")
         quality_gates.freeze(state, run)
         return run
+
+    def _start_workflow(self, db, state, actor, run, payload):
+        """Shared startup gates after owner, project, validation lock and delegation checks."""
+        decision_graph.require_reviews(db, state, actor, run)
+        options = self._development_options(db, state, run, payload, actor)
+        iteration.authorize(state, run, options, payload.get("reuse_previous", False))
+        staged = payload.get("staged_services", False)
+        canary_enabled = payload.get("canary_enabled", False)
+        service_rollout.freeze(self.tracked, actor.workspace, run, options, staged,
+                               canary_enabled=canary_enabled)
+        project = state["requirements"][run["requirement"]]["project"]
+        self._reconcile_conversation_improvements(state, project)
+        frozen = template_improvements.freeze(state, project)
+        templates.require_preview(frozen, payload)
+        if frozen["nodes"]["test_deploy_policy"].get("suspended") and payload.get("deploy_to_test") in (True, "true"):
+            raise PlatformError("测试部署改进待复核，可完成联调后手动申请测试部署", 409)
+        automatic = templates.deployment_default(
+            frozen, False if payload.get("deploy_to_test") is None else payload["deploy_to_test"], eligible=bool(options and options.get("integration")),
+            versioned="template_version" in payload and "template_project_revision" in payload,
+        )
+        if automatic and project_repair.linked(state, run):
+            raise PlatformError("协同任务须先完成两项目联调复验，请取消自动部署", 409)
+        result = workflow.start(run, state, actor, options, test_deploy=automatic, template=frozen,
+                                repair_authority=access.subject(db, state, actor, project))
+        if staged:
+            run["workflow"]["staged_services"] = result["staged_services"] = True
+        if canary_enabled:
+            run["workflow"]["canary_enabled"] = result["canary_enabled"] = True
+        return result
 
     def _development_options(self, db, state, run, payload, actor):
         publish = payload.get("publish_pull_requests", False)

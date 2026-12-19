@@ -508,6 +508,7 @@ def _run(args):
                           "skill": skill["status"], "eval": skill["evaluation"]["candidate_passed"]},
                          ensure_ascii=False))
         return
+    platform.project_coordinator.configure(os.environ.get("AI_RD_PROJECT_PROBES_JSON", "[]"))
     actors = _configured_actors()
     token = secrets.token_urlsafe(36) if not args.no_demo_login and not actors and "AI_RD_ENTERPRISE_JSON" not in os.environ else None
     if token:

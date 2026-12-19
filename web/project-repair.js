@@ -1,7 +1,6 @@
 import {deliveryGroup} from "./decision-graph.js";
 
-// Two independently authorised deliveries. This panel cannot start either workflow,
-// add grants or attest an individual scenario. Commands use only the current view.
+// A project can approve its own plan. The server owns dispatch and verification.
 const states={
   available:"待发起",invited:"待目标确认",active:"协同中",waiting:"等待复验",
   ready:"可组合核验",failed:"组合未通过",passed:"组合通过",stale:"依据已失效",limited:"仅本项目"
@@ -11,8 +10,13 @@ const progress={
 };
 const actions={
   invite_project_repair:"发起协同",accept_project_repair:"确认目标项目参与",
-  verify_project_repair:"核验组合回执",cancel_project_repair:"撤销申请"
+  verify_project_repair:"核验组合回执",cancel_project_repair:"撤销申请",automate_project_repair:"授权本项目自动执行"
 };
+const phases={
+  available:"待授权",authorizing:"等待另一方授权",running:"代码修复中",probing:"跨服务预验中",
+  repairing:"返修中",review:"待双方复核",verifying:"正式核验中",passed:"组合通过",blocked:"自动执行暂停"
+};
+const sides=["source","target"];
 const list=x=>Array.isArray(x)?x:[];
 const digest=x=>typeof x==="string" && /^[a-f0-9]{64}$/.test(x);
 const sha=x=>typeof x==="string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(x);
@@ -23,7 +27,7 @@ function projectEnd(row,ctx){
   if(!row)return;
   const project=ctx.projects.find(p=>p.id===row.project && p.delivery_repositories_accessible!==false);
   const req=project && ctx.requirements.find(r=>r.project===project.id && r.id===row.requirement);
-  if(!req?.revisions.some(v=>v.number===row.version))return;
+  if(req?.active!==row.version || !req?.revisions.some(v=>v.number===row.version))return;
   const run=list(ctx.runs).find(r=>r.key===row.run && r.requirement===req.id && r.version===row.version);
   if(row.run && (!run || run.status==="scope_limited"))return;
   return {row,project,req,run};
@@ -42,12 +46,36 @@ function resultValid(r,source,target){
     [r.inputs,r.expected,r.actual].every(a=>list(a).length && a.every(Number.isSafeInteger)) && r.expected.length===r.actual.length;
 }
 
+function matches(r){
+  return r.passed===true && JSON.stringify(r.expected)===JSON.stringify(r.actual);
+}
+
 function passed(record,source,target){
   const results=list(record?.results);
   return record?.passed===true && digest(record.digest) && results.length>0 &&
     new Set(results.map(r=>r?.id)).size===results.length && results.every(r=>
-      resultValid(r,source,target) && r.passed===true && JSON.stringify(r.expected)===JSON.stringify(r.actual)) &&
+      resultValid(r,source,target) && matches(r)) &&
     [source,target].every((end,i)=>list(end.row.criteria).every(id=>results.some(r=>id===(i?r.target_ac:r.source_ac))));
+}
+
+function validPlan(tasks,run){
+  const repos=list(run?.tasks).map(t=>t.repo);
+  return list(tasks).length>0 && tasks.length===repos.length && new Set(tasks.map(t=>t?.repo)).size===repos.length &&
+    tasks.every(t=>repos.includes(t?.repo) && list(t.paths).length>0 && t.paths.every(p=>typeof p==="string" &&
+      !p.includes("\\") && p.split("/").every(s=>s && s!=="." && s!=="..")) &&
+      Array.isArray(t.requires) && t.requires.every(dep=>dep!==t.repo && repos.includes(dep)));
+}
+
+function verifiedAutomatically(auto,official,source,target){
+  const trials=list(auto.trials), last=trials.at(-1);
+  const ids=[...trials,...official].map(r=>r?.digest);
+  if(!sides.every(side=>auto.approved?.[side]===true) || auto.phase!=="passed" ||
+    new Set(ids).size!==ids.length || !passed(last,source,target))return false;
+  const final=official.at(-1);
+  // A fresh formal run must cover the same inputs on exactly the pre-tested commits.
+  return [last,final].every(r=>r.groups?.source===source.row.group && r.groups?.target===target.row.group) &&
+    final.results.length===last.results.length && final.results.every((r,i)=>
+      ["id","inputs","expected","source_ac","target_ac"].every(k=>JSON.stringify(r[k])===JSON.stringify(last.results[i][k])));
 }
 
 function projection(view,ctx,index){
@@ -65,20 +93,28 @@ function projection(view,ctx,index){
   const receipts=restricted?[]:list(row.receipts);
   let status=Object.hasOwn(states,row.status)?row.status:"stale";
   if(!restricted && (["ready","failed","passed"].includes(status) && !current ||
-    status==="passed" && !passed(receipts.at(-1),source,target)))status="stale";
+    status==="passed" && (!passed(receipts.at(-1),source,target) ||
+      new Set(receipts.map(r=>r?.digest)).size!==receipts.length)))status="stale";
   if(restricted && ["ready","passed","failed"].includes(status))status="limited";
+  const candidate=row.automation;
+  if(!restricted && candidate && (status==="passed" && !verifiedAutomatically(candidate,receipts,source,target) ||
+    candidate.phase==="passed" && status!=="passed" || !Object.hasOwn(phases,candidate.phase)))status="stale";
+  const auto=!restricted && status!=="stale" && candidate;
   const can=verb=>{
     if(!view.editable || !row.id || !row.token || !list(row.actions).includes(verb))return false;
     switch(verb){
       case "invite_project_repair":return !restricted && status==="available" && row.side==="source";
       case "accept_project_repair":return status==="invited" && row.side==="target";
-      case "verify_project_repair":return current && ["ready","failed"].includes(status);
+      case "verify_project_repair":return !candidate && current && ["ready","failed"].includes(status);
+      case "automate_project_repair":return !!auto && ctx.owner && status==="active" &&
+        ["available","authorizing"].includes(auto.phase) && auto.approved?.[row.side]===false &&
+        !source.run?.workflow && !target.run?.workflow && validPlan(auto.plans?.source,source.run) && validPlan(auto.plans?.target,target.run);
       case "cancel_project_repair":return ["invited","active","stale"].includes(status) &&
         !source?.run?.workflow && !target?.run?.workflow;
       default:return false;
     }
   };
-  return {row,source,target,status,can,receipts,restricted};
+  return {row,source,target,status,can,receipts,restricted,auto};
 }
 
 export function repairCommand(view,ctx,index,verb){
@@ -118,14 +154,30 @@ function criterionLink(req,row,run,id,esc){
     `<span>${esc(id)}</span>`;
 }
 
-function projectBox(part,name,ctx,status,esc){
+function plan(auto,part,side,esc){
+  const tasks=auto?.plans?.[side];
+  if(!tasks)return "";
+  if(!validPlan(tasks,part.run))return '<p role="alert">文件范围与当前项目不一致，需重新核对。</p>';
+  const open=["available","authorizing"].includes(auto.phase);
+  const approved=auto.approved?.[side]===true;
+  return `<details class="pr-plan"${open?" open":""}>
+    <summary>执行范围 · ${tasks.length} 仓<b data-approved="${approved}">${approved?"已授权":"待授权"}</b></summary>
+    <ul>${tasks.map(t=>`<li><b>${esc(t.repo)}</b>
+      ${t.requires.length?`<small>先完成 ${esc(t.requires.join("、"))}</small>`:""}
+      <span>${esc(t.paths.join("、"))}</span></li>`).join("")}</ul>
+  </details>`;
+}
+
+function projectBox(part,name,ctx,item,esc){
+  const {status,auto}=item;
   if(!part)return '<div class="pr-private"><b>另一项目受限</b><span>仅展示本项目授权范围</span></div>';
   const {row,project,req,run}=part;
   const local=project.id===ctx.project.id;
   const title=route("requirements",req.id,row.version);
   const role=route("teams",ctx.team.id,req.id,row.version,ctx.role.id);
   const prepared=row.status==="ready" && ["available","invited"].includes(status);
-  const state=prepared?"已复核":Object.hasOwn(progress,row.status)?progress[row.status]:"待核对";
+  const authorized=auto?.phase==="authorizing" && row.status==="ready";
+  const state=authorized?(auto.approved[name]?"等待派发":"待授权"):prepared?"已复核":Object.hasOwn(progress,row.status)?progress[row.status]:"待核对";
   const commits=list(row.commits);
   const group=currentGroup(part)?
     `<details><summary>${commits.length} 仓 · ${esc(row.group.slice(0,12))}</summary>
@@ -133,7 +185,8 @@ function projectBox(part,name,ctx,status,esc){
         <b>${esc(c.repo)}</b><span>基线</span><code>${esc(c.base)}</code>
         <span>提交</span><code>${esc(c.commit)}</code></div>`).join("")}</details>`:"";
   const ac=list(row.criteria).map(id=>criterionLink(req,row,run,id,esc));
-  const launch=!["available","invited","stale"].includes(status);
+  const launch=!["available","invited","stale"].includes(status) && (!item.row.automation ||
+    auto?.phase==="available" || run?.workflow);
   const workflow=run && launch && (run.workflow || row.status==="ready" || row.status==="blocked");
   const label=row.status==="ready"&&!run?.workflow?"前往启动交付":row.status==="blocked"?"排查与重试":"查看执行与联调";
   return `<div class="pr-project" data-pr-side="${name}">
@@ -141,41 +194,78 @@ function projectBox(part,name,ctx,status,esc){
       <span class="pr-state">${state}</span></div>
     <a class="pr-title" href="${title}">${esc(req.title)} · v${esc(row.version)} ↗</a>
     <div class="pr-meta"><span>${esc(req.id)}</span>${ac.join("")}</div>
-    ${group}
+    ${group}${plan(auto,part,name,esc)}
     <div class="pr-links">${local?"":`<a href="${role}">进入${esc(ctx.role.name)}复核 →</a>`}
       ${workflow?`<a href="${route("delivery",run.key,"section","workflow")}">${label} →</a>`:""}</div>
   </div>`;
 }
 
-function history(item,{esc,time}){
-  const {receipts,source,target,status}=item;
+function resultRow(r,esc){
+  const ok=matches(r);
+  return `<div class="pr-row" data-pr-result="${ok?"pass":"fail"}">
+    <div><strong>${esc(r.id)}</strong><b>${ok?"通过":"未通过"}</b></div>
+    <span>${esc(r.source_ac)} → ${esc(r.target_ac)}</span>
+    <span>输入 ${esc(r.inputs.join("、"))}</span><span>预期 ${esc(r.expected.join("、"))}</span>
+    <span>实际 ${esc(r.actual.join("、"))}</span>
+  </div>`;
+}
+
+function groupDelta(record,previous){
+  if(!record.groups)return "";
+  return `<div class="pr-delta">${sides.map(side=>{
+    const group=record.groups[side], prior=previous?.groups?.[side];
+    if(typeof group!=="string" || !/^CG-[a-f0-9]{64}$/.test(group))return "";
+    const changed=prior && prior!==group;
+    return `<span>${side==="source"?"来源":"目标"} ${prior?(changed?"重新提交":"沿用"):""}
+      <code>${group.slice(0,12)}</code></span>`;
+  }).join("")}</div>`;
+}
+
+function history(item,{esc,time},trial=false){
+  const {source,target,status,auto}=item;
+  const receipts=trial?list(auto?.trials):item.receipts;
   if(!receipts.length || status==="stale")return "";
   const latest=receipts.at(-1);
-  return `<details class="pr-history"${status==="failed"?" open":""}>
-    <summary>组合回执 · ${receipts.length} 次<span>${list(latest.results).length} 项边界检查</span></summary>
+  const title=trial?"预验记录":auto?"正式核验":"组合回执";
+  const open=trial?!latest.passed:status==="failed";
+  const results=list(latest.results),count=results.filter(r=>resultValid(r,source,target) && matches(r)).length;
+  return `<details class="pr-history" data-pr-history="${trial?"trial":"official"}"${open?" open":""}>
+    <summary>${title} · ${receipts.length} 次<span>最近 ${count}/${results.length} 通过</span></summary>
     ${receipts.slice().reverse().map((record,i)=>{
       const title=passed(record,source,target)?"通过":record.passed===false?"未通过":"待核对";
       const when=Number.isFinite(record.collected)?time(record.collected*1000):"";
       const rows=list(record.results).filter(r=>resultValid(r,source,target));
-      return `<section><div class="pr-attempt"><b>第 ${receipts.length-i} 次 · ${title}</b><span>${esc(when)}</span></div>
-        ${rows.map(r=>{
-          const ok=r.passed===true && JSON.stringify(r.expected)===JSON.stringify(r.actual);
-          return `<div class="pr-row" data-pr-result="${ok?"pass":"fail"}">
-            <div><strong>${esc(r.id)}</strong><b>${ok?"通过":"未通过"}</b></div>
-            <span>${esc(r.source_ac)} → ${esc(r.target_ac)}</span>
-            <span>输入 ${esc(r.inputs.join("、"))}</span><span>预期 ${esc(r.expected.join("、"))}</span>
-            <span>实际 ${esc(r.actual.join("、"))}</span>
-          </div>`;
-        }).join("")}
+      const failed=rows.filter(r=>!matches(r)),ok=rows.filter(matches);
+      const checked=ok.map(r=>resultRow(r,esc)).join("");
+      return `<section><div class="pr-attempt"><b>第 ${receipts.length-i} 次 · ${title}</b>
+          <span>${ok.length}/${list(record.results).length} 通过${failed.length?` · <b>${failed.length} 项异常</b>`:""}</span>
+          <span>${esc(when)}</span></div>
+        ${groupDelta(record,receipts[receipts.length-i-2] ?? (!trial && list(auto?.trials).at(-1)))}
+        ${failed.map(r=>resultRow(r,esc)).join("")}
+        ${failed.length && ok.length?`<details class="pr-checked"><summary>查看 ${ok.length} 项通过记录</summary>${checked}</details>`:checked}
         ${digest(record.digest)?`<details><summary>回执摘要 · ${esc(record.digest.slice(0,12))}</summary><code>${esc(record.digest)}</code></details>`:""}
       </section>`;
     }).join("")}
   </details>`;
 }
 
-function nextText({status,row,can,restricted}){
+function nextText({status,row,can,restricted,auto,source,target}){
   if(status==="stale")return "本次依据已失效，请刷新并核对两边的授权、版本和提交。";
   if(restricted)return can("accept_project_repair")?"请核对本项目需求、版本和验收标准，仅确认本项目参与。":"仅可查看本项目进展。";
+  if(auto && !["available","invited"].includes(status)){
+    if(auto.phase==="review"){
+      if(status==="ready")return "双方已完成复核，等待自动核验当前两组提交。";
+      const pending=sides.filter(s=>row[s].status!=="verified");
+      if(pending.length===1)return `预验通过，等待${(pending[0]==="source"?source:target).project.name}复核。`;
+      return "预验通过，等待双方分别复核当前提交后再正式核验。";
+    }
+    if(auto.phase==="available")return "两边都授权后，数字员工自动派发与联调。也可继续分项目手动启动。";
+    if(auto.phase==="authorizing")return can("automate_project_repair")?"请核对执行范围。确认后自动派发。":"等待另一项目独立授权。";
+    if(auto.phase==="passed")return "预验与正式核验均通过。上线状态仍由各项目确认。";
+    if(auto.reason)return auto.reason;
+    if(auto.phase==="blocked")return "请核对授权与失败记录，必要时用新版本重新发起协同。";
+    return "由数字员工按授权推进。此页会自动更新。";
+  }
   if(row.blocked)return row.blocked;
   switch(status){
     case "available":return can("invite_project_repair")?"两边已分别复核。发起后，目标项目仍需独立确认。":"等待来源项目发起协同。";
@@ -188,7 +278,7 @@ function nextText({status,row,can,restricted}){
   }
 }
 
-function controls(item,copy){
+function controls(item,copy,esc){
   const button=(verb,primary=true)=>`<button type="button" class="btn small${primary?" primary":""}" data-repair-action="${verb}">${actions[verb]}</button>`;
   return `<div class="pr-actions">
     ${copy?'<button type="button" class="btn small" data-repair-copy>复制采集单</button>':""}
@@ -196,8 +286,33 @@ function controls(item,copy){
     ${item.can("verify_project_repair")?button("verify_project_repair"):""}
     ${item.can("accept_project_repair")?`<details><summary class="btn small primary">核对并确认</summary>
       <p>仅确认本次协同。两个项目各自授权、分别启动。</p>${button("accept_project_repair")}</details>`:""}
+    ${item.can("automate_project_repair")?`<details><summary class="btn small primary">核对并授权</summary>
+      <p><strong>本项目 · ${esc(item[item.row.side].project.name)}</strong><br>仅授权列出的仓库和文件。双方确认后即开始执行，失败时最多自动返修 1 次。正式核验前保留双方复核。</p>
+      ${button("automate_project_repair")}</details>`:""}
     ${item.can("cancel_project_repair")?`<details><summary class="btn small">取消协同</summary>
       <p>撤销当前申请，后续协同需重新确认。</p>${button("cancel_project_repair",false)}</details>`:""}
+  </div>`;
+}
+
+function automation(item,ctx,esc){
+  const {auto,status}=item;
+  if(!auto || ["available","invited"].includes(status))return "";
+  const {phase,repair_side:side}=auto;
+  const step={available:0,authorizing:0,running:1,probing:2,repairing:2,review:status==="ready"?4:3,verifying:4,passed:5}[phase];
+  const route=sides.includes(side)?item[side].project.name:"";
+  const handoff=route?`${esc(route)} · ${phase==="repairing"?"开发岗返修中":"返修项目"}`:"";
+  const guide={
+    intake:"核对需求原文和关联的验收编号，确认两侧都采用新规则。",
+    product:"核对生效条件及两个项目各自的授权范围。",
+    engineering:"展开执行范围与提交组，核对依赖顺序和返修后的代码。",
+    qa:"对照预验和正式核验，检查失败项在新提交上的实测值。"
+  };
+  return `<div class="pr-auto" data-pr-phase="${phase}">
+    <div><b>数字员工协同</b><span>本机 Qwen · 最多返修 1 次</span>
+    ${handoff?`<strong>${handoff}</strong>`:""}</div>
+    ${step===undefined?"":`<ol aria-label="自动计划进度">${["授权","开发","预验","复核","核验"].map((label,i)=>
+      `<li${i===step?' aria-current="step"':i<step?' class="pr-done"':""}><span aria-hidden="true">${i<step?"✓":i+1}</span>${label}</li>`).join("")}</ol>`}
+    <p data-pr-guidance>${guide[ctx.role.id] || ""}</p>
   </div>`;
 }
 
@@ -206,14 +321,39 @@ export function repairCards(view,ctx,ui){
   return list(view.repairs).map((_,index)=>{
     const item=projection(view,ctx,index);
     if(!item)return "";
-    const {row,status}=item;
+    const {row,status,auto}=item;
+    const phase=auto && !["available","invited"].includes(status)?auto.phase:null;
+    const mine=phase==="authorizing" && !auto.approved?.[row.side];
+    const queued=phase==="review" && status==="ready";
+    const label=queued?"待正式核验":mine?"待本项目授权":phase?phases[phase]:states[status];
     const copy=!!collectionSheet(view,ctx,index);
     return `<section class="card pr-pair" tabindex="-1" data-project-repair="${index}" data-pr-status="${status}" aria-label="跨项目协同修复">
-      <header>${peerIcon}<h3>跨项目协同修复</h3><b>${states[status]}</b></header>
+      <header>${peerIcon}<h3>跨项目协同修复</h3><b role="status">${label}</b></header>
       ${item.restricted?"":`<p class="pr-change"><strong>${esc(row.topic)}</strong><del>${esc(row.before)}</del> → <b>${esc(row.value)}</b></p>`}
-      <div class="pr-projects">${projectBox(item.source,"source",ctx,status,esc)}${projectBox(item.target,"target",ctx,status,esc)}</div>
-      ${history(item,ui)}
-      <footer><p role="status" aria-live="polite">${esc(nextText(item))}</p>${controls(item,copy)}</footer>
+      ${automation(item,ctx,esc)}
+      <div class="pr-projects">${projectBox(item.source,"source",ctx,item,esc)}${projectBox(item.target,"target",ctx,item,esc)}</div>
+      ${history(item,ui,true)}${history(item,ui)}
+      <footer><p role="status" aria-live="polite">${esc(nextText(item))}</p>${controls(item,copy,esc)}</footer>
     </section>`;
   }).join("");
+}
+
+// The delivery view receives observations for its own component only.
+// Do not display the raw transport response or the other project's values.
+export function projectFailure(run,attempt,{esc}){
+  const {failure:f,prior_group:g}=attempt;
+  const task=list(run.tasks)[0],first=list(g?.commits)[0],claim=list(f?.commits)[0];
+  const rows=list(f?.examples),bad=rows.filter(r=>r?.expected!==r?.actual);
+  if(!f || f.suite!=="project-rpc/v1" || f.failure_kind!=="project_rpc" || !digest(f.digest) ||
+    !first || !claim || !task || run.tasks.length!==1 || g.commits.length!==1 || f.commits.length!==1 ||
+    !/^CG-[a-f0-9]{64}$/.test(g.id) || f.group!==g.id || !sha(first.commit) || !sha(first.base) ||
+    !["repo","commit","base"].every(k=>first[k]===claim[k]) || first.repo!==f.repo ||
+    first.repo!==task.repo || first.base!==task.base || !/^AC-L?\d{1,8}$/.test(f.criterion) ||
+    !list(run.workflow?.development?.paths).includes(f.path) || bad.length!==1 ||
+    !rows.every(r=>list(r?.inputs).length===1 && Number.isSafeInteger(r.inputs[0]) &&
+      [0,1].includes(r.actual) && [0,1].includes(r.expected)))return "<p>本项目返修依据需重新核对。</p>";
+  const [sample]=bad;
+  return `<div data-pr-sample><p>${esc(f.criterion)} · ${esc(f.repo)} / ${esc(f.path)}</p>
+    <p>输入 ${sample.inputs[0]} · 预期 ${sample.expected} · <b>实际 ${sample.actual}</b></p>
+    <p class="micro">本项目提交通过后，仍须在产品团队核对两边的组合回执。</p></div>`;
 }

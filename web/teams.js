@@ -25,7 +25,7 @@ export function teamContext(data, [,product,req,v,position]) {
   const project=projects.find(p=>p.id===requirement?.project) ?? projects[0];
   const runs=Object.values(data.runs??{}).filter(r=>team.projects.includes(data.requirements[r.requirement]?.project));
   const run=runs.find(r=>r.requirement===requirement?.id && r.version===revision?.number);
-  return {team,projects,project,requirements,requirement,revision,role,roles,run,runs,workspace:data.workspace};
+  return {team,projects,project,requirements,requirement,revision,role,roles,run,runs,workspace:data.workspace,owner:data.actor?.role==="owner"};
 }
 
 const option=(id,label,active,esc)=>`<option value="${esc(id)}"${id===active?" selected":""}>${esc(label)}</option>`;

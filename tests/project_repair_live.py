@@ -34,6 +34,11 @@ SOURCE = """final class Reminders {
 }
 """
 FIXED = SOURCE.replace("14;", "7;")
+# The v3 exercise starts from a real inclusive-boundary defect. Changing
+# only the number of days fixes the static rule, not the executed reminder.
+NEXT_SOURCE = FIXED.replace("days <=", "days <")
+NEXT_CANDIDATE = NEXT_SOURCE.replace("7;", "5;")
+NEXT_FIXED = FIXED.replace("7;", "5;")
 REPO = "reminders"
 FILE = "Reminders.java"
 BEFORE = """# 业务规则
@@ -48,19 +53,20 @@ LEAD = Actor("模拟售后负责人", "lab", "editor", "after-sales-lead")
 TESTER = Actor("模拟售后测试", "lab", "editor", "after-sales-qa")
 
 
-def _repository(root):
+def _repository(root, *, next_version=False):
     path = root / REPO
     path.mkdir()
     GitWorkspace.git(path, "init", "--initial-branch=main", "--template=")
-    (path / FILE).write_text(SOURCE, encoding="utf-8")
-    digest = sha256(FIXED.encode()).hexdigest()
+    (path / FILE).write_text(NEXT_SOURCE if next_version else SOURCE, encoding="utf-8")
+    snapshots = (NEXT_CANDIDATE, NEXT_FIXED) if next_version else (FIXED,)
+    digests = tuple(sha256(item.encode()).hexdigest() for item in snapshots)
     # No arbitrary generated text may be compiled. The independent RPC collector
     # checks this same Git object against the fixture again before running javac.
     check = ("from pathlib import Path\nimport hashlib\n"
-             f"assert hashlib.sha256(Path({FILE!r}).read_bytes()).hexdigest() == {digest!r}\n")
+             f"assert hashlib.sha256(Path({FILE!r}).read_bytes()).hexdigest() in {digests!r}\n")
     (path / "check.py").write_text(check, encoding="utf-8")
     GitWorkspace.git(path, "add", ".")
-    GitWorkspace.git(path, "commit", "-m", "Reminders v1")
+    GitWorkspace.git(path, "commit", "-m", "Reminders v2" if next_version else "Reminders v1")
     return RepoBinding(path, (sys.executable, "-B", "check.py"))
 
 
@@ -69,9 +75,9 @@ GRANT = dict(kind="member", subject=LEAD.identity, repos=[REPO], write_repos=[RE
              environments={"test": ["read", "test"]})
 
 
-def _target(root, app, product):
+def _target(root, app, product, *, next_version=False):
     maintenance.register_bootstrap(app.store, (OWNER, EDITOR, QA, APPROVER, LEAD, TESTER))
-    app.tracked.repos["lab", REPO] = _repository(root)
+    app.tracked.repos["lab", REPO] = _repository(root, next_version=next_version)
     project = app.apply(APPROVER, "create_project", dict(name="门店售后提醒", mode="existing",
                         repos=REPO, product=product))["id"]
     app.apply(APPROVER, "set_access_grant", dict(project=project, **GRANT))
@@ -97,12 +103,15 @@ def _advance(app, editor, old, text):
     return current
 
 
-def _target_review(app, target, roles, drafts):
+def _target_review(app, target, roles, drafts, *, next_version=False):
     final = len(drafts) == 4
     notes = dict(questions="核对售后提醒的截止日期和负天数。", rules="BR-01 退款时限为7天。",
                  decisions="第七天仍可提醒，次日停止提醒。", compatibility="保持提醒判定接口，仅调整时限。",
                  risks="验证负天数、首日、截止日与超期。" if not final else "跨项目时钟仍需独立复核。",
                  commits="待验收提交。", checks="等待售后测试核对提交。")
+    if next_version:
+        notes.update(rules="BR-01 退款时限为5天。", decisions="第五天仍可提醒，次日停止提醒。",
+                     risks="重点核对售后提醒截止日的漏发和超期的误发。")
     for role in roles:
         actor = TESTER if role == "qa" else APPROVER if role == "engineering" else LEAD
         stage = app.apply(actor, "preview_team_outputs", target)["stages"][ROLES.index(role)]
@@ -141,21 +150,22 @@ def _design_target(app, target):
     return plan, dict(run=run["key"], development_model=models.QWEN_ID, source_paths=FILE)
 
 
-def _prepare_target(app, old, drafts):
-    target = _advance(app, LEAD, old, AFTER)
-    _target_review(app, target, ROLES[:2], drafts)
+def _prepare_target(app, old, drafts, *, next_version=False):
+    text = AFTER.replace("7天", "5天").replace("第七", "第五").replace("第八", "第六") if next_version else AFTER
+    target = _advance(app, LEAD, old, text)
+    _target_review(app, target, ROLES[:2], drafts, next_version=next_version)
     plan, form = _design_target(app, target)
     info = app.apply(LEAD, "preview_team_outputs", target)["implementation"]
     audit = app.apply(LEAD, "audit_rule_code", dict(**target, token=info["token"]))["implementation"]
     assert audit["status"] == "repair", audit
     row, = audit["findings"]
     assert (row["kind"], row["repo"], row["method"], row["line"]) == ("refund", REPO, "Reminders.refundDays", 6)
-    assert (row["actual"], row["expected"]) == ("14", "7")
-    _target_review(app, target, ROLES[2:], drafts)
+    assert (row["actual"], row["expected"]) == (("7", "5") if next_version else ("14", "7"))
+    _target_review(app, target, ROLES[2:], drafts, next_version=next_version)
     return target, plan, form
 
 
-def _finish_target(app, target, form, drafts):
+def _finish_target(app, target, form, drafts, *, next_version=False, inspect_fault=False):
     run = app.view(APPROVER)["runs"][form["run"]]
     flow = run["workflow"]
     assert flow["status"] == "completed", flow["stages"]
@@ -163,15 +173,18 @@ def _finish_target(app, target, form, drafts):
     assert result["passed"] and result["repo"] == REPO and result["returncode"] == 0
     path = app.tracked._repository("lab", REPO).path
     text = GitWorkspace.git(path, "show", result["commit"] + ":" + FILE, binary=True).stdout.decode()
-    assert text == FIXED
+    if inspect_fault:
+        assert next_version and text == NEXT_CANDIDATE
+    else:
+        assert text == (NEXT_FIXED if next_version else FIXED)
     info = app.apply(TESTER, "preview_team_outputs", target)["implementation"]
     assert info["can_retest"]
     board = app.apply(TESTER, "retest_rule_code", dict(**target, token=info["token"]))
     verified = board["implementation"]
     assert verified["status"] == "verified"
     point, = verified["corrections"]
-    assert point["commit"] == result["commit"] and point["actual"] == "7"
-    _target_review(app, target, ROLES[2:], drafts)
+    assert point["commit"] == result["commit"] and point["actual"] == ("5" if next_version else "7")
+    _target_review(app, target, ROLES[2:], drafts, next_version=next_version)
     return run, verified
 
 
@@ -183,31 +196,34 @@ def _history(app, project):
     return _advance(app, EDITOR, second, source.PREVIOUS)
 
 
-def _prepare_source(app, old, peer, controls, drafts):
-    current = _advance(app, EDITOR, old, source.CURRENT)
+def _prepare_source(app, old, peer, controls, drafts, *, next_version=False):
+    text = source.CURRENT.replace("7天", "5天").replace("第七", "第五") if next_version else source.CURRENT
+    current = _advance(app, EDITOR, old, text)
     linked = app.apply(OWNER, "preview_team_outputs", current)["impact"]["changes"]
     neighbor, = next(r["related"] for r in linked if r["key"] == "refund")
     assert neighbor["cross_project"] and neighbor["requirement"] == peer["requirement"]
-    assert neighbor["criteria"] == ["AC-21"] and neighbor["version"] == 1
-    source._share(app, current, ROLES[:2], drafts)
+    assert neighbor["criteria"] == ["AC-21"] and neighbor["version"] == peer["version"]
+    source._share(app, current, ROLES[:2], drafts, next_version=next_version)
     plan, key = source._design(app, current)
     form = dict(run=key, dependencies=source.DEPS, development_model=models.QWEN_ID,
                 source_paths="\n".join(f"{r}:{p}" for r,p in source.FILES.items()))
     info = app.apply(OWNER, "preview_team_outputs", current)["implementation"]
-    baseline = source._collect(app, info["runtime"]["challenge"], controls["baseline"])
+    baseline = source._collect(app, info["runtime"]["challenge"], controls["baseline"], next_version=next_version)
     assert baseline["commits"] == {t["repo"]:t["baseline"] for t in plan["tasks"]}
     disputed = app.apply(OWNER, "audit_rule_code", dict(**current, token=info["token"]))["implementation"]
     assert disputed["status"] == "disputed" and not disputed["findings"]
-    assert {r["kind"]: r["actual"] for r in disputed["runtime"]["static"]} == source.EXPECTED
-    assert {r["kind"]: r["actual"] for r in disputed["locations"]} == source.PRIOR
+    expected = dict(source.EXPECTED, refund="5") if next_version else source.EXPECTED
+    prior = dict(source.PRIOR, refund="7") if next_version else source.PRIOR
+    assert {r["kind"]: r["actual"] for r in disputed["runtime"]["static"]} == expected
+    assert {r["kind"]: r["actual"] for r in disputed["locations"]} == prior
     choice = dict(**current, token=disputed["token"], reason="按新规修复三仓实际运行路径。")
     result = app.apply(OWNER, "resolve_runtime_rule", choice)["implementation"]
     assert result["status"] == "repair" and len(result["findings"]) == 3
-    source._share(app, current, ROLES[2:], drafts)
+    source._share(app, current, ROLES[2:], drafts, next_version=next_version)
     return current, plan, form, baseline
 
 
-def _finish_source(app, current, form, controls, drafts):
+def _finish_source(app, current, form, controls, drafts, *, next_version=False):
     run = app.view(OWNER)["runs"][form["run"]]
     assert run["workflow"]["status"] == "completed", run["workflow"]["stages"]
     group = run["commit_group"]
@@ -220,17 +236,18 @@ def _finish_source(app, current, form, controls, drafts):
     assert {r["id"] for r in evidence["scenarios"]} == {"AC-01", *source.AC.values()}
     assert all(r["review"] and r["test"] for r in evidence["scenarios"])
     info = app.apply(OWNER, "preview_team_outputs", current)["implementation"]
-    candidate = source._collect(app, info["runtime"]["challenge"], controls["candidate"])
+    candidate = source._collect(app, info["runtime"]["challenge"], controls["candidate"], next_version=next_version)
     assert candidate["group"] == group["id"]
     assert candidate["commits"] == {c["repo"]:c["commit"] for c in group["commits"]}
     result = app.apply(OWNER, "retest_rule_code", dict(**current, token=info["token"]))
     assert result["implementation"]["status"] == "verified"
-    assert {r["kind"]: r["actual"] for r in result["implementation"]["corrections"]} == source.EXPECTED
-    source._share(app, current, ROLES[2:], drafts)
+    expected = dict(source.EXPECTED, refund="5") if next_version else source.EXPECTED
+    assert {r["kind"]: r["actual"] for r in result["implementation"]["corrections"]} == expected
+    source._share(app, current, ROLES[2:], drafts, next_version=next_version)
     return run, candidate
 
 
-def _observe(calls):
+def _observe(calls, *, on_patch=None):
     def observe(model, body, reply):
         assert models.is_local(model) and model["runtime"] == "managed-qwen" and model["id"] == models.QWEN_ID
         operation = body["response_format"]["json_schema"]["name"]
@@ -240,6 +257,14 @@ def _observe(calls):
             call = dict(operation=operation, model=model["id"], digest=sha256(text.encode()).hexdigest())
             if operation == "source_edits":
                 data = json.loads(text)
+                if "failed_commit" in data:
+                    assert data["repository"] == REPO and data["path"] == FILE and data["criterion"] == "AC-21"
+                    assert data["source"] == NEXT_CANDIDATE
+                    assert all(item not in text for item in (*source.FILES.values(), "AC-04"))
+                    call.update(repo=REPO, file=FILE, failed_commit=data["failed_commit"],
+                                receipt=data["receipt_sha256"], examples=data["examples"], criterion=data["criterion"])
+                    calls.append(call)
+                    return
                 row, = data["requirement"]["rule_repairs"]
                 repo = row["repo"]
                 assert repo in {*source.FILES, REPO} and "chain" not in row
@@ -261,6 +286,8 @@ def _observe(calls):
             assert operation == call["operation"] and reply["usage"]["total_tokens"] > 0
             call.update(request=reply["id"], tokens=reply["usage"]["total_tokens"])
             print(operation, call.get("repo", call.get("role", "")), call["tokens"], file=sys.stderr)
+            if "failed_commit" in call and on_patch:
+                on_patch()
     return model_transport.observe_chat(observe)
 
 
@@ -336,12 +363,12 @@ class _Board:
         self.capture("source_active")
         assert self.row("source_active")["target"]["status"] == "ready"
 
-    def releases(self):
+    def releases(self, stage="verified"):
         forms = {}
         with self.app.store.transaction(write=False) as db:
             state = self.app.store.load(db, "lab")
             for side in self.refs:
-                part = self.row("source_verified")[side]
+                part = self.row("source_" + stage)[side]
                 run = state["runs"][part["run"]]
                 group = manual_completion._registered_group(state, run)
                 forms[side] = manual_completion._form(db, state, run, OWNER, part["project"], group)

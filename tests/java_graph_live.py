@@ -120,9 +120,15 @@ FIXED = dict(store=SOURCE["store"].replace("return 14;", "return 7;"),
              stock=SOURCE["stock"].replace("return orderQty;", "return cancelledQty;"))
 
 
-def _probe(sources):
+# A separate legacy snapshot for the five-day iteration. The displayed
+# policy is up to date, but actual service calls still return seven days.
+NEXT_SOURCE = dict(SOURCE, store=SOURCE["store"].replace("return 7;", "return 5;").replace("return 14;", "return 7;"))
+NEXT_FIXED = dict(FIXED, store=FIXED["store"].replace("return 7;", "return 5;"))
+
+
+def _probe(sources, *, next_version=False):
     """Only this pair of known snapshots can be executed, even after model changes."""
-    if sources not in (SOURCE, FIXED):
+    if sources not in ((NEXT_SOURCE, NEXT_FIXED) if next_version else (SOURCE, FIXED)):
         raise ValueError("unrecognized Git snapshot")
     java = Path(rule_java.java_command())
     driver = Path(__file__).with_name("JavaGraphRpc.java")
@@ -135,7 +141,8 @@ def _probe(sources):
         subprocess.run([java.with_name("javac"), "-proc:none", "-g", "-d", ".", *FILES.values(), driver],
                        check=True, timeout=30, **config)
         jvm = [java, "-Xmx96m", "-XX:ActiveProcessorCount=2", "-Djava.net.preferIPv4Stack=true"]
-        with subprocess.Popen([*jvm, "JavaGraphRpc"], **config) as client:
+        args = ["v5"] if next_version else []
+        with subprocess.Popen([*jvm, "JavaGraphRpc", *args], **config) as client:
             try:
                 if not select.select([client.stdout], [], [], 20)[0]:
                     raise TimeoutError("client startup")
@@ -208,9 +215,9 @@ print(json.dumps(dict(group=data["group"], scenarios=rows)))
 """
 
 
-def _register(root, samples):
+def _register(root, samples, *, next_version=False):
     bindings = {}
-    for repo, source in SOURCE.items():
+    for repo, source in (NEXT_SOURCE if next_version else SOURCE).items():
         path = root / repo
         path.mkdir()
         GitWorkspace.git(path, "init", "--initial-branch=main", "--template=")
@@ -226,7 +233,7 @@ def _register(root, samples):
         if repo == "store":
             (path / "joint.py").write_text(_driver(samples), encoding="utf-8")
         GitWorkspace.git(path, "add", ".")
-        GitWorkspace.git(path, "commit", "-m", "Store cancellation v2 runtime")
+        GitWorkspace.git(path, "commit", "-m", "Store cancellation v4 runtime" if next_version else "Store cancellation v2 runtime")
         bindings["lab", repo] = RepoBinding(path, (sys.executable, "-B", "check.py"))
     preset = {("lab", frozenset(FILES)): IntegrationBinding("store", "joint.py", TITLE)}
     app = Platform(root / "state", bindings, integration_bindings=preset)
@@ -289,13 +296,13 @@ def _design(app, base):
     return plan, run["key"]
 
 
-def _collect(app, ticket, control):
+def _collect(app, ticket, control, *, next_version=False):
     assert set(ticket["commits"]) == set(FILES)
     sources = {}
     for repo, commit in ticket["commits"].items():
         binding = app.tracked._repository("lab", repo)
         sources[repo] = GitWorkspace.git(binding.path, "show", commit + ":" + FILES[repo], binary=True).stdout.decode()
-    measured = _probe(sources)
+    measured = _probe(sources, next_version=next_version)
     for field in ("hashes", "driver", "scenarios"):
         assert measured[field] == control[field]
     traces = _traces(measured, ticket["commits"])
@@ -332,13 +339,15 @@ def _observe(calls):
     return model_transport.observe_chat(observe)
 
 
-def _share(app, current, roles, drafts):
+def _share(app, current, roles, drafts, *, next_version=False):
     # Simulated signers confirm the policy and correct any generated commentary.
     # Never let a proposed sentence supply a commit, trace, or test verdict.
     final = len(drafts) == 4
-    notes = dict(questions="核对第七日截止、首次受理时的券有效性与当次取消件数。",
+    day = "五" if next_version else "七"
+    notes = dict(questions=f"核对第{day}日截止、首次受理时的券有效性与当次取消件数。",
                  decisions="退款含截止日。券在受理时有效即可，恰好过期不返还。仅释放当次取消件数。",
-                 rules=RULES, compatibility="保留原接口与消息，按确认的三条规则修复实际执行路径。",
+                 rules=RULES.replace("7天", "5天") if next_version else RULES,
+                 compatibility="保留原接口与消息，按确认的三条规则修复实际执行路径。",
                  commits="待三仓提交后核对研发联调回执。", checks="等待同组测试回执和动态路径复验。",
                  risks="需复测截止次日、券恰好到期及部分取消。" if not final else "限本次门店样例，未覆盖生产流量。")
     for role in roles:

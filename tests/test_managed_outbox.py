@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from rdplatform import conversation_events, conversation_forwarder, conversation_outbox, server, supervisor_lock
+from rdplatform import conversation_events, conversation_forwarder, conversation_outbox, project_auto, server, supervisor_lock
 from rdplatform.domain import Actor, seed
 from rdplatform.store import Store
 
@@ -179,11 +179,16 @@ class ManagedSenderTests(unittest.TestCase):
             return "observed"
 
         self.send.side_effect = receive
+        self.platform.project_coordinator = project_auto.Coordinator(self.platform)
+        configure = self.enterContext(patch.object(self.platform.project_coordinator, "configure",
+                                                   wraps=self.platform.project_coordinator.configure))
+        self.enterContext(patch.dict(os.environ, {"AI_RD_PROJECT_PROBES_JSON": "[]"}))
         with patch.object(server, "Platform", return_value=self.platform), patch.object(server, "build_server") as build, \
                 patch.object(server, "_configured_actors", return_value={}), patch("builtins.print"):
             bound = build.return_value.__enter__.return_value
             bound.server_port = 8789
             def serving():
+                configure.assert_called_once_with("[]")
                 self.assertTrue(started.wait(2))
                 self.assertEqual(self.platform.conversation_sender.port, 8789)
             bound.serve_forever.side_effect = serving

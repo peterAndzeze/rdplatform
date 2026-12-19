@@ -13,8 +13,8 @@ from uuid import uuid4
 
 from . import (
     access, assistance, assistance_ledger, business_gates, delivery_trace, dispatch_maintenance, handoff, improvement_events, managed_development, model_approvals, native_recovery,
-    precheck_diagnostics, precheck_skills, quality_gate_skills, quality_gates, quality_scan,
-    iteration, record_fields, recovery_improvements, release_access, release_evidence, remote_pr,
+    precheck_diagnostics, precheck_skills, project_patch, quality_gate_skills, quality_gates, quality_scan,
+    iteration, manual_completion, record_fields, recovery_improvements, release_access, release_evidence, remote_pr,
     repair_exploration, repair_skills, requirement_design, template_improvements, templates,
 )
 from .deployments import managed_bindings
@@ -136,6 +136,8 @@ def retry(run, state, actor, development=None, *, checkpoint=None, use_precheck_
     workflow = run.get("workflow")
     if not workflow or workflow["status"] != "blocked":
         raise PlatformError("请在自动接力阻塞时重试")
+    if any(project_patch.is_rpc(repair) for repair in workflow.get("repairs", ())):
+        raise PlatformError("跨服务返修已用完一次授权，请重新核对协同计划", 409)
     if quality_gates.failure(state, run):
         raise PlatformError("质量门禁失败须在人工复核后按原授权重新开发", 409)
     if workflow.get("quality_retry") and (development or checkpoint or use_precheck_feedback):
@@ -320,7 +322,12 @@ def _repair_authorized(db, state, run, repair):
     project = access.project_for_run(state, run)
     repos = access.repositories(run)
     expected = repair.get("fixed_group", repair["prior_group"])
-    return (run.get("commit_group") == expected
+    current = run.get("commit_group")
+    if project_patch.is_rpc(repair):
+        if not project_patch.bound(db, state, run, repair["failure"]):
+            return False
+        current = manual_completion._registered_group(state, run)
+    return (current == expected
             and access.execution_allowed(db, state, run["workflow"]["repair_authority"], project,
                                          repos=repos, write_repos=repos)
             and access.execution_allowed(db, state, repair["authorization"], project, repos=repos, write_repos=repos))
@@ -414,6 +421,7 @@ class Dispatcher:
         self.development = development
         self.test_deployments = test_deployments
         self.workers = self._worker_count(workers)
+        self.coordinator = None
         self._claim_lock = Lock()
         self._ready = Condition()
         self._generation = 0
@@ -832,6 +840,7 @@ class Dispatcher:
         lease = stage.get("lease")
         if (workflow["status"] != "active" or workflow["round"] != job.round
                 or run.get("evidence_revision", 0) != job.evidence_revision
+                or (job.stage == "development" and not project_patch.matches_lease(workflow, job.snapshot))
                 or managed_bindings(run.get("tasks", ())) != managed_bindings(job.snapshot.get("tasks", ()))
                 or run.get(business_gates.POLICY) != job.snapshot.get(business_gates.POLICY)
                 or not business_gates.valid_policy(state, run)
@@ -1132,11 +1141,13 @@ class Dispatcher:
                     repair.update(status="rechecking", fixed_group=deepcopy(run["commit_group"]))
             else:
                 detail = f"模型代码已通过预设检查，候选提交 {results[0]['commit'][:12]}"
+                if project_patch.is_rpc(repair):
+                    repair.update(status="rechecking", fixed_group=manual_completion._registered_group(state, run))
             self._complete(state, run, step, detail)
         else:
             reason = error or (receipt or {}).get("error") or "开发岗预设检查失败，候选提交未登记"
             if repair:
-                repair.update(status="failed", error=reason, retryable=True, completed_at=now())
+                repair.update(status="failed", error=reason, retryable=not project_patch.is_rpc(repair), completed_at=now())
             elif not step.get("publication"):
                 try:
                     self._save_model_checkpoint(state, run, step, results, lease)
@@ -1219,8 +1230,9 @@ class Dispatcher:
                 reason = quality_gates.FAILED if gate else quality_gates.INVALID
                 run.update(status="tracked_failed", validation_error=reason)
                 if repair := _active_repair(run["workflow"]):
-                    repair.update(status="failed" if business_failed else "passed", completed_at=now())
-                    if repair["failure"].get("failure_kind") != "business":
+                    rpc = project_patch.is_rpc(repair)
+                    repair.update(status="failed" if business_failed or rpc else "passed", completed_at=now())
+                    if not rpc and repair["failure"].get("failure_kind") != "business":
                         improvement_events.finish_contract_repair(state, run, trace)
                 self._block(state, run, step, reason, employee)
                 template_improvements.reconcile(state, access.project_for_run(state, run))
@@ -1247,8 +1259,9 @@ class Dispatcher:
             if recovery := development.get("precheck_recovery"):
                 improvement_events.finish_model_precheck(state, run, trace, receipts, recovery)
             if repair := _active_repair(run["workflow"]):
-                repair.update(status="passed", completed_at=now())
-                if repair["failure"].get("failure_kind") != "business":
+                rpc = project_patch.is_rpc(repair)
+                repair.update(status="local_verified" if rpc else "passed", completed_at=now())
+                if not rpc and repair["failure"].get("failure_kind") != "business":
                     improvement_events.finish_contract_repair(state, run, trace)
                     repair_skills.observe(state, run)
             if run["workflow"].get("deploy_to_test"):
@@ -1285,7 +1298,8 @@ class Dispatcher:
         business = business_gates.matches_failure(run, failure)
         repairable = contract_failure or business
         if active := _active_repair(flow):
-            active.update(status="failed", error=step["detail"], retryable=not repairable, completed_at=now())
+            active.update(status="failed", error=step["detail"],
+                          retryable=not repairable and not project_patch.is_rpc(active), completed_at=now())
         if (not skill or configuration.get("model", {}).get("transport") != "managed-qwen"
                 or not repairable or len(flow["repairs"]) >= skill["max_attempts"]):
             return
@@ -1331,6 +1345,9 @@ class Dispatcher:
     def _check_repair_scope(self, state, run):
         if _active_repair(run["workflow"]):
             self.development.check_current_scope(state["workspace"], run["tasks"], run["workflow"]["development"], repair=True)
+            if project_patch.is_rpc(_active_repair(run["workflow"])):
+                task, = run["tasks"]
+                self.tracked._require_test_input(self.tracked.binding_for_task(state["workspace"], task), task)
         elif run["workflow"].get("quality_retry"):
             self.development.check_current_scope(state["workspace"], run["tasks"], run["workflow"]["development"])
 
@@ -1516,6 +1533,9 @@ class Dispatcher:
                 return job.snapshot["publication"]
             if job.snapshot.get("model_checkpoint"):
                 self.development.check_current_scope(job.workspace, job.snapshot["tasks"], job.snapshot["development"])
+            if project_patch.is_rpc(job.snapshot.get("repair")):
+                return project_patch.execute(self.development, job.workspace, job.snapshot, slot, is_current,
+                                             lambda: self._candidate_write(job))
             return self.development.execute(job.workspace, job.snapshot, slot, is_current=is_current,
                                             candidate_write=lambda: self._candidate_write(job),
                                             authorize_model=lambda repo, base, requirement, files: self._model_send(
@@ -1554,6 +1574,11 @@ class Dispatcher:
 
     def tick(self, *, client=None):
         executor = {"id": client.identifier, "transport": "process"} if client is not None else None
+        if self.coordinator is not None:
+            kwargs = {"client_id": client.identifier} if client is not None else {}
+            if self.coordinator.tick(**kwargs):
+                self.notify_work()
+                return True
         with self._claim_lock:
             # Keep a run reserved until its file lock closes, including after its lease is completed.
             if any(exclusive for _, exclusive in self._running.values()):

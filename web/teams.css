@@ -644,3 +644,47 @@ a.tm-role:hover {border-color:#adc1ed}
   .pr-row>div,.pr-row>span:first-of-type {grid-column:1/-1}
   .pr-row>div {font-size:13px}
 }
+
+/* Per-project execution plans and two separate verification rounds. */
+.pr-auto {margin-top:10px;padding:12px 16px 11px;background:#f5f8fe;border-radius:10px;color:#3c5279}
+.pr-auto>div,.pr-delta,.pr-delta>span {display:flex;gap:4px 12px;align-items:center;flex-wrap:wrap}
+.pr-auto>div>b {color:#183461;font-size:14px}
+.pr-auto>div>span,.pr-auto p,.pr-delta {font-size:12px}
+.pr-auto strong {margin-left:auto;color:#2358a4}
+.pr-pair:has(.pr-auto:is([data-pr-phase=repairing],[data-pr-phase=blocked]))>header>b,
+.pr-auto[data-pr-phase=repairing] strong {background:#ffebe4;color:#96331d}
+.pr-auto ol {margin:12px 0 9px;padding:0;list-style:none;display:flex}
+.pr-auto li {display:flex;gap:6px;align-items:center;color:#546986}
+.pr-auto li:not(:last-child) {flex:1}
+.pr-auto li:not(:last-child):after {content:"";flex:1;height:2px;background:#d9e2f1;margin:0 8px;border-radius:1px}
+.pr-auto li.pr-done {color:#086451}
+.pr-auto li.pr-done:after {background:#85cdb9}
+.pr-auto li[aria-current] {color:#274ebc;font-weight:650}
+.pr-auto li span {border-radius:50%;width:21px;height:21px;display:grid;place-content:center;font-weight:650;
+  font-size:12px;background:white;border:1px solid #c6d3e8}
+.pr-auto li.pr-done span {background:#d7f5ea;border-color:transparent}
+.pr-auto li[aria-current] span {background:#385cc7;color:white;box-shadow:0 0 0 3px #dae3ff;border-color:transparent}
+.pr-plan {border-top:1px solid #e3ebf6;padding-top:5px}
+.pr-plan b[data-approved] {display:inline-block;margin-left:10px;color:#8a5212;font-size:12px}
+.pr-plan b[data-approved=true] {color:#086451}
+.pr-plan ul {display:grid;gap:5px;padding:0;margin:6px 0 8px;list-style:none}
+.pr-plan li {padding:6px 9px;font-size:12px;border-radius:6px;background:#f6f8fc}
+.pr-plan li small {font-size:12px;color:#4c6380;margin-left:8px}
+.pr-plan li span {display:block;user-select:all;font-family:ui-monospace,monospace}
+.pr-history>summary {cursor:pointer}
+.pr-history .pr-attempt span:nth-child(2) {margin-right:auto}
+.pr-attempt span b {color:#a83525}
+.pr-delta {margin:2px 0 8px}
+.pr-delta>span {gap:6px}
+.pr-history .pr-row[data-pr-result=fail] {background:#fff9f5}
+.pr-checked {padding-top:2px;border-top:1px solid var(--edge)}
+@container roleboard (max-width:760px) {
+  .pr-auto {padding:9px 10px}
+  .pr-auto strong {margin-left:0}
+  .pr-auto ol {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;
+    background:linear-gradient(#ccd9ee 0 0) center 10px/80% 2px no-repeat}
+  .pr-auto li {flex-direction:column;gap:4px;font-size:12px;position:relative}
+  .pr-auto li:not(:last-child):after {display:none}
+  .pr-pair .pr-history>summary,.pr-pair .pr-plan>summary,.pr-pair .pr-checked>summary {padding-block:8px}
+  .pr-delta>span {width:100%;justify-content:space-between}
+}
