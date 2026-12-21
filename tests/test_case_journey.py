@@ -3,12 +3,13 @@ import unittest
 
 from rdplatform.domain import Actor, PlatformError
 from rdplatform.platform import Platform
+from tests.workspace_cleanup import cleanup_workspace
 
 
 class CaseJourneyTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
+        self.addCleanup(cleanup_workspace, self.directory)
         self.platform = Platform(self.directory.name, tracked_repos={})
         self.actor = Actor("Owner", "store-demo", "owner")
 

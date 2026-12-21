@@ -31,7 +31,8 @@ EXPECTED = {
     "Amount.java": FILES["Amount.java"].replace("price * reserved", "price * used"),
     "Window.java": FILES["Window.java"].replace("age < ttl", "age <= ttl"),
 }
-CHOICES = dict(output_1="inclusive_upper_bound", output_2="used")
+# Stable order, including the unchanged boolean and all allowed replacements.
+CHOICES = dict(output_1="0_errors_B", output_2="0_errors_B")
 FAILURE = dict(
     failure_kind="network_rpc",
     suite="project-network/v1",
@@ -76,6 +77,15 @@ class LocalProposals(unittest.TestCase):
         self.assertEqual(payload["failed_commit"], "b" * 40)
         self.assertEqual(payload["examples"], failure["examples"])
         self.assertEqual(payload["skill"], failure["skill"])
+        for key, hint in payload["choices"].items():
+            codes = payload["scorecard"][key]
+            self.assertEqual(list(codes), ["A","B"])
+            schema = chat.call_args.args[1]["response_format"]["json_schema"]["schema"]
+            self.assertEqual(schema["properties"][key]["enum"],
+                             [f"{count}_errors_{code}" for code, count in codes.items()])
+            self.assertEqual(codes[choices[key][-1]], 0)
+            self.assertGreater(codes["A"], 0)
+            self.assertEqual(list(hint["replay"]),hint["alternatives"])
         rule = next(t for t in payload["choices"].values() if t["method"] == "allowed")
         self.assertEqual(rule["failure"]["arguments"]["age"], 8)
         self.assertEqual(rule["failure"]["arguments"]["ttl"], 8)
@@ -90,7 +100,7 @@ class LocalProposals(unittest.TestCase):
         reverse["skill"] = None
         for row in reverse["examples"]:
             row["actual"], row["expected"] = row["expected"][::-1], row["actual"][::-1]
-        answers = dict(output_1="reserved", output_2="strict_upper_bound")
+        answers = dict(output_1="0_errors_B", output_2="0_errors_B")
         self.assertEqual(self.proposal(answers, files=EXPECTED, failure=reverse), FILES)
 
     def test_repairs_boolean_connector_and_arithmetic_operator_without_domain_names(self):
@@ -110,7 +120,7 @@ class LocalProposals(unittest.TestCase):
             choices=[
                 dict(
                     finish_reason="stop",
-                    message=dict(content=json.dumps(dict(output_1="all", output_2="subtract"))),
+                    message=dict(content=json.dumps(dict(output_1="0_errors_B", output_2="0_errors_A"))),
                 )
             ],
         )
@@ -167,6 +177,13 @@ class LocalProposals(unittest.TestCase):
         for choices in (
             dict(output_1=CHOICES["output_1"]),
             dict(CHOICES, output_3="extra"),
+            dict(CHOICES, output_1="A"),
+            dict(CHOICES, output_1="1_errors_A"),
+            dict(CHOICES, output_1="0_errors_A"),
+            dict(CHOICES, output_2="1_errors_B"),
+            dict(CHOICES, output_2="A"),
+            dict(CHOICES, output_2="C"),
+            dict(CHOICES, output_2="used"),
             dict(CHOICES, output_2="reserved"),
             dict(CHOICES, output_1="strict_upper_bound"),
             dict(CHOICES, output_2="price * used; other()"),
@@ -356,3 +373,40 @@ class GuardedCalculations(unittest.TestCase):
         self.assertIn("replay_matches", proof)
         self.assertEqual(proof["replay_matches"]["used"], 5)
         self.assertLess(proof["replay_matches"]["price"], 5)
+
+    def test_boolean_and_amount_replays_separate_unfixed_rows_from_regressions(self):
+        from rdplatform import network_patch
+
+        targets, _ = network_patch._targets(FILES, FAILURE)
+        self.assertIn("replay", targets["output_1"].hints)
+        limits = targets["output_1"].hints["replay"]
+        self.assertEqual(limits["strict_upper_bound"], {"unfixed": 1, "regressions": 0})
+        self.assertEqual(limits["inclusive_upper_bound"], {"unfixed": 0, "regressions": 0})
+        amounts = targets["output_2"].hints["replay"]
+        self.assertEqual(amounts["price"], {"unfixed": 4, "regressions": 1})
+        self.assertEqual(amounts["used"], {"unfixed": 0, "regressions": 0})
+
+    def test_compound_predicate_replays_mixed_evidence_without_reordering_or_dropping_a_choice(self):
+        from rdplatform import network_patch
+
+        samples = [dict(a=1,b=0),dict(a=0,b=1),dict(a=1,b=1),dict(a=0,b=0)]
+        self.assertTrue(hasattr(network_patch, "_replay"))
+        result = network_patch._replay(
+            ["a", ">", "0", "||", "b", ">", "0"], 3, {"any":"||","all":"&&"},
+            samples, [1,1,1,0], [0,0,1,0]
+        )
+        self.assertEqual(list(result), ["any", "all"])
+        self.assertEqual(result["any"], {"unfixed": 2, "regressions": 0})
+        self.assertEqual(result["all"], {"unfixed": 0, "regressions": 0})
+
+    def test_strict_lower_threshold_rejects_equality_even_with_a_helpful_skill(self):
+        from rdplatform import network_patch
+
+        reverse = deepcopy(FAILURE)
+        files = {**FILES, "Window.java": FILES["Window.java"].replace("age < ttl", "age >= ttl")}
+        for row, actual, expected in zip(reverse["examples"],[0,0,0,1,1],[0,0,0,0,1],strict=True):
+            row["actual"][0],row["expected"][0]=actual,expected
+        targets,_ = network_patch._targets(files,reverse)
+        self.assertIn("replay",targets["output_1"].hints)
+        self.assertEqual(targets["output_1"].hints["replay"]["strict_lower_bound"]["unfixed"],0)
+        self.assertEqual(targets["output_1"].hints["replay"]["inclusive_lower_bound"]["unfixed"],1)

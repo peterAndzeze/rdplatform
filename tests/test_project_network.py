@@ -456,3 +456,33 @@ class NetworkTests(TestCase):
         self.assertEqual(private["trials"], [])
         self.assertIsNone(private["skill"])
         self.assertNotIn(self.third, str(private))
+
+    def test_repair_handoff_follows_authoritative_groups_and_never_reaches_limited_members(self):
+        def measure(ticket):
+            return [self.run_probe(ticket)[0] | {"actual": [[1], [0], [1]]}]
+
+        key = self.seed_checked(measure)
+        self.assertTrue(self.worker.tick())
+        panel = self.panel()
+        self.assertIn("handoffs",panel)
+        handoff, = panel["handoffs"]
+        self.assertEqual(handoff["project"], self.target)
+        self.assertEqual(handoff["failed_cases"],["boundary"])
+        self.assertEqual(handoff["preserved_cases"],[])
+        self.assertEqual(handoff["receipt"],panel["trials"][0]["digest"])
+        self.assertEqual(handoff["current_group"],panel["nodes"][1]["group"])
+        self.assertEqual(handoff["prior_group"],handoff["current_group"])
+        self.assertEqual(handoff["stage"],"blocked")
+        self.assertEqual(handoff["next_role"],"")
+        self.assertIsNone(handoff["skill_version"])
+        self.assertEqual(self.panel(1,self.writer)["handoffs"],[])
+        with self.app.store.transaction() as db:
+            state=self.app.store.load(db,self.owner.workspace)
+            plan=state["project_networks"][key]
+            plan["trials"][0]["results"][0]["actual"][1]=[1]
+            self.app.store.save(db,self.owner.workspace,state)
+        self.assertEqual(self.panel()["handoffs"],[])
+
+    def test_empty_plan_does_not_manufacture_work_for_an_employee(self):
+        self.register()
+        self.assertEqual(self.panel().get("handoffs"),[])

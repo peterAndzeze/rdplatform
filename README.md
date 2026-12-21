@@ -9,6 +9,8 @@ ai 自动化开发平台
 
 [业务线工作空间 · 从登记产品到四岗交付](docs/product-space.md) · [从需求生成和复核验收用例](docs/reviewed-acceptance.md) · [Java 事务与接口超时验收](docs/java-transaction-gates.md) · [Spring Boot 与 MySQL 门禁](docs/spring-mysql-gates.md) · [从业务歧义发现到求助、记忆与续跑](docs/employee-assistance.md) · [跨需求复用负责人答复](docs/employee-assistance.md#跨需求复用负责人答复) · [数字员工怎样学习项目决策](docs/decision-ontology.md) · [从规则变更追到代码、测试和返修](docs/decision-graph.md) · [存量 Java 与跨项目规则影响](docs/java-impact.md) · [跨项目协同修复与 AC-21 联调](docs/project-repair.md) · [双方授权与自动返修](docs/project-autofix.md) · [多仓协同返修与 Skill 复用](docs/project-network.md) · [重启接管与逐笔对账](docs/network-recovery.md) · [企业级 Agent 设计参考](docs/enterprise-agent-design.md) · [门店部分取消与本机 Qwen 返修](docs/business-gates.md) · [工作台操作指南 · 从一条待办到一次交付](docs/workspace-flow.md)
 
+[多仓交接与返修证据](docs/project-network.md#多仓交接与返修证据) · [门店部分取消 v8 演练](examples/orders_v8.py) · [受限候选与 Skill 对照](docs/requirements-audit.md#受限候选返修对照)
+
 ## 启动
 
 需要 Python 3.11+ 和 Git 2.28+。后端与网页无需安装第三方依赖。进入本仓库后执行：

@@ -244,6 +244,48 @@ def _status(db, state, plan):
     return plan["phase"], plan.get("reason", "")
 
 
+def _handoffs(state, plan, phase, nodes, skill):
+    """Project test evidence onto the current workflow. Never accept a client task or verdict."""
+    from .network_execution import _intact
+
+    if not plan["trials"]:
+        return []
+    first = plan["trials"][0]
+    if first["passed"] or not _intact(first):
+        return []
+    rows = []
+    for i, n in enumerate(nodes):
+        if "prior_group" not in n:
+            continue
+        failed, preserved = [], []
+        for case in first["results"]:
+            (preserved if case["actual"][i] == case["expected"][i] else failed).append(case["id"])
+        if not failed:
+            return []
+        flow = state["runs"][n["run"]].get("workflow") or {}
+        repair = (flow.get("repairs") or [{}])[-1]
+        failure = repair.get("failure", {})
+        advice = failure.get("skill") or {}
+        if phase in {"stale","blocked"}:
+            stage, role = phase, ""
+        elif phase == "passed":
+            stage, role = "verified", "product" if skill and skill["status"]=="review" else ""
+        elif phase in {"review","verifying"}:
+            stage, role = "review", "qa" if n["status"]!="verified" else ""
+        elif n["repair_status"] == "submitted":
+            stage, role = "recheck", "qa"
+        else:
+            stage, role = "repair", "engineering"
+        rows.append(dict(
+            project=n["project"], criterion=n["criterion"], run=n["run"],
+            from_role="qa",to_role="engineering", next_role=role,stage=stage,
+            failed_cases=failed, preserved_cases=preserved, prior_group=n["prior_group"],
+            current_group=n["group"], receipt=first["digest"],
+            skill_version=advice.get("version") if failure.get("digest")==first["digest"] else None,
+        ))
+    return rows
+
+
 def _public(db, state, actor, plan, side):
     own = next(n for n in plan["nodes"] if n["project"] == side)
     visible = [n for n in plan["nodes"] if link._pin(db, state, actor, n)]
@@ -306,6 +348,7 @@ def _public(db, state, actor, plan, side):
         receipts=plan["receipts"] if full else [],
         repair_project=plan.get("repair_project", "") if full else "",
         repair_projects=targets if full else [],
+        handoffs=_handoffs(state, plan, phase, nodes, skill) if full else [],
     )
     row["token"] = digest([row, plan["revision"], link._authority(db, state, actor, own)])
     return deepcopy(row)

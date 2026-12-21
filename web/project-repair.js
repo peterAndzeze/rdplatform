@@ -446,6 +446,34 @@ function verifiedNetwork(row,parts){
       !repairIds(row).length && !row.repair_project && !row.nodes.some(hasRepair) :
       trials.length===2 && !trials[0].passed && sameCases(trials[0],last) && consistentRepair(row,trials[0],last));
 }
+// Bind the team handoff to the same projection as the diff. Older projections
+// without handoffs still have their own receipt and authorization checks.
+function validHandoffs(row){
+  if(!Object.hasOwn(row,"handoffs"))return true;
+  const {handoffs}=row;
+  if(!Array.isArray(handoffs))return false;
+  if(!handoffs.length)return !repairIds(row).length;
+  const ids=repairIds(row),first=list(row.trials)[0];
+  if(!validRound(first,row.nodes) || first.passed || ids.length!==handoffs.length ||
+    !unique(handoffs.map(h=>h?.project)))return false;
+  return handoffs.every(h=>{
+    const i=row.nodes.findIndex(n=>n.project===h?.project),n=row.nodes[i];
+    if(!n || !ids.includes(n.project) || !n.approved)return false;
+    const failed=misses(first,i);
+    const recipients={repair:["engineering"],recheck:["qa"],review:["qa",""],
+      verified:["product",""],blocked:[""],stale:[""]};
+    return h.run===n.run && h.criterion===n.criterion && h.receipt===first.digest &&
+      h.prior_group===first.groups[n.project] && h.current_group===n.group &&
+      h.from_role==="qa" && h.to_role==="engineering" &&
+      typeof h.stage==="string" && Object.hasOwn(recipients,h.stage) && recipients[h.stage].includes(h.next_role) &&
+      (row.phase==="passed")===(h.stage==="verified") && (row.phase==="blocked")===(h.stage==="blocked") &&
+      (row.phase==="stale")===(h.stage==="stale") &&
+      (h.skill_version===null || Number.isSafeInteger(h.skill_version) && h.skill_version>0) &&
+      failed.length>0 && same(h.failed_cases,failed.map(k=>first.results[k].id)) &&
+      same(h.preserved_cases,first.results.filter((r,k)=>!failed.includes(k)).map(r=>r.id));
+  });
+}
+
 function networkProjection(view,ctx,index){
   const row=list(view?.networks)[index];
   if(!row || view.latest!==true || view.product!==ctx.team?.id || row.side!==ctx.project?.id ||
@@ -456,7 +484,7 @@ function networkProjection(view,ctx,index){
   const local=parts.find(p=>p?.project.id===row.side);
   if(!local || local.req.id!==view.requirement || parts.some(p=>!p?.run))return;
   let phase=row.limited?"limited":row.phase;
-  if(!row.limited && (!Object.hasOwn(networkPhases,phase) || !validNetwork(nodes,parts) ||
+  if(!row.limited && (!Object.hasOwn(networkPhases,phase) || !validNetwork(nodes,parts) || !validHandoffs(row) ||
       phase==="passed" && !verifiedNetwork(row,parts)))phase="stale";
   const can=verb=>{
     if(row.limited || !view.editable || !ctx.owner || !row.token || !row.id || !list(row.actions).includes(verb))return false;
@@ -516,6 +544,14 @@ function networkGraph(item,ctx,esc){
   }).join("")}</ol>`;
 }
 
+function handoffLabel(h){
+  const next={engineering:"研发返修",qa:"测试复验",product:"产品复盘"};
+  if(h.stage==="blocked")return "暂停交接";
+  if(h.stage==="review")return h.next_role?"测试复核":"等待联合核验";
+  if(h.stage==="verified" && !h.next_role)return "交接完成";
+  return next[h.next_role] || "等待核验";
+}
+
 function repairBreakdown(item,ctx,esc){
   const {row,parts,phase}=item;
   const ids=repairIds(row),[first,retry]=list(row.trials),[final]=list(row.receipts);
@@ -545,6 +581,14 @@ function repairBreakdown(item,ctx,esc){
       product:req.title+" · v"+n.version,
       engineering:"授权文件 · "+n.paths[repo].join("、")
     }[ctx.role.id];
+    const h=list(row.handoffs).find(h=>h.project===n.project);
+    const handoff=h?`<span class="pn-handoff" data-pn-handoff="${h.stage}">
+      测试 → 研发 <strong>${handoffLabel(h)}</strong></span>`:"";
+    const evidence=h?`<div class="pn-basis">
+      <span>首轮回执 ${esc(h.receipt.slice(0,12))}</span>
+      ${h.skill_version?`<span>返修使用 Skill v${esc(h.skill_version)}</span>`:""}
+      ${h.preserved_cases.length?`<span>保留原通过用例 · ${esc(h.preserved_cases.join("、"))}</span>`:""}
+    </div>`:"";
     const samples=failed.map(k=>{
       const r=first.results[k];
       const inputs=ctx.role.id==="qa" && list(row.parameters).length===r.inputs.length?
@@ -560,12 +604,13 @@ function repairBreakdown(item,ctx,esc){
     return `<details class="pn-repair" data-pn-repair="${stage}">
       <summary><span class="pn-identity"><b>${esc(project.name)}</b>${esc(repo)} · ${esc(n.criterion)}</span>
         <span class="pn-issue">${failed.length} 项差异</span><span class="pn-step">${repairSteps[stage]}</span>
-        <span class="pn-groups">${esc(prior.slice(0,12))} → ${changed?esc(n.group.slice(0,12)):"待提交"}</span>
+        ${handoff || `<span class="pn-groups">${esc(prior.slice(0,12))} → ${changed?esc(n.group.slice(0,12)):"待提交"}</span>`}
       </summary>
       <div class="pn-proof">
         <div>${criterionLink(req,n,run,n.criterion,esc)}
           <a href="${route("delivery",run.key,"section","workflow")}">${esc(project.name)}返修记录 ↗</a></div>
-        ${subject?`<p>${esc(subject)}</p>`:""}${samples}
+        ${h?`<span class="pn-groups">提交组 ${esc(prior.slice(0,12))} → ${changed?esc(n.group.slice(0,12)):"待提交"}</span>`:""}
+        ${subject?`<p>${esc(subject)}</p>`:""}${samples}${evidence}
       </div></details>`;
   }).join("");
   return `<div class="pn-impact">
@@ -624,6 +669,13 @@ function networkCard(view,ctx,index,esc){
     engineering:"按依赖查看提交与文件，核对返修只涉及责任项目。",
     qa:"比较失败输入与各项目实测结果，预验通过后仍须正式核验。"
   };
+  if(active && list(row.handoffs).length){
+    const passed=phase==="passed";
+    guide.intake="展开责任仓，从验收原文核对失败条件与例外。";
+    guide.product=passed?"对照修复结果和业务边界，判断经验能否复用。":"核对受影响需求，确认原通过用例仍在验收范围内。";
+    guide.engineering=passed?"查看返修记录，核对变更文件和提交组。":"按失败输入定位问题，只改授权文件，保留原通过用例。";
+    guide.qa=passed?"核对返修后与正式核验结果，检查原通过用例。":"按原输入复验各责任仓，确认修复未影响其他用例。";
+  }
   const actions=Object.keys(networkActions).filter(can);
   const skills={review:"待审批",active:"已启用",rolled_back:"已回退"};
   const s=(active || can("rollback_network_skill")) && row.skill;

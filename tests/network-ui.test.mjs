@@ -389,3 +389,77 @@ test("失效范围内的缺失字段不能被当作旧单仓格式放行",()=>{
   assert.equal(f.command(approve),undefined);
   assert.doesNotMatch(f.render(),/联合通过/);
 });
+
+function handoffFixture(){
+  const f=multi();
+  for(const r of [...f.row.trials,...f.row.receipts]){
+    r.results.push({...r.results[0],id:"边界 <b>",actual:r.results[0].expected,passed:true});
+  }
+  f.row.handoffs=[3,1].map(i=>{
+    const n=f.nodes[i];
+    return {project:n.project,criterion:n.criterion,run:n.run,from_role:"qa",to_role:"engineering",
+      next_role:"product",stage:"verified",failed_cases:["within"],preserved_cases:["边界 <b>"],
+      prior_group:n.prior_group,current_group:n.group,receipt:f.row.trials[0].digest,skill_version:1};
+  });
+  return f;
+}
+
+test("岗位交接与首轮差异按项目绑定，区分实际使用的 Skill 和待审批版本",()=>{
+  const f=handoffFixture();
+  const guides=new Set();
+  for(const role of roles){
+    const html=f.render(role.id);
+    guides.add(html.match(/data-pn-guide>([^<]+)/)?.[1]);
+    assert.equal((html.match(/data-pn-handoff="verified"/g)||[]).length,2);
+    assert.match(html,/测试 → 研发/);
+    assert.match(html,/产品复盘/);
+    assert.match(html,/返修使用 Skill v1/);
+    assert.match(html,/返修 Skill · v2/);
+    assert.match(html,/边界 &lt;b>/);
+    assert.doesNotMatch(html,/边界 <b>/);
+    assert.match(html,/回执 aaaaaaaaaaaa/);
+    assert.match(html,/<summary[^>]*>[\s\S]*?data-pn-handoff="verified"[\s\S]*?<\/summary>/);
+  }
+  assert.equal(guides.size,4);
+  assert.equal(f.command(approve).id,f.row.id);
+  f.row.limited=true;
+  assert.doesNotMatch(f.render(),/data-pn-handoff|边界|stock-run/);
+});
+
+test("跨仓错配、篡改回执、冒用接收岗位、漏保留原样本均停止展示与审批",()=>{
+  for(const patch of [{run:"stock-run"},{current_group:group("8")},{receipt:"x".repeat(64)},
+    {preserved_cases:[]},{failed_cases:["边界 <b>"]},{to_role:"admin"},{stage:"repair"},{skill_version:-1}]){
+    const f=handoffFixture();
+    Object.assign(f.row.handoffs[0],patch);
+    assert.match(f.render(),/依据已失效/,JSON.stringify(patch));
+    assert.doesNotMatch(f.render(),/data-pn-handoff|data-pn-repair|stock-run/);
+    assert.equal(f.command(approve),undefined);
+  }
+});
+
+test("交接区分研发返修、测试复验、暂停交接与撤权后回退",()=>{
+  const f=handoffFixture();
+  f.row.phase="repairing";
+  f.row.receipts=[];
+  f.row.trials.pop();
+  f.nodes[1].repair_status="submitted";
+  f.here.repair_status="running";
+  f.here.group=f.here.prior_group;
+  Object.assign(f.row.handoffs[0],{stage:"repair",next_role:"engineering",current_group:f.here.group});
+  Object.assign(f.row.handoffs[1],{stage:"recheck",next_role:"qa"});
+  assert.match(f.render(),/研发返修/);
+  assert.match(f.render(),/测试复验/);
+  f.row.handoffs[1].next_role="product";
+  assert.doesNotMatch(f.render(),/data-pn-handoff/);
+  f.row.phase="blocked";
+  f.row.reason="等待授权复核";
+  for(const h of f.row.handoffs)Object.assign(h,{stage:"blocked",next_role:""});
+  assert.match(f.render(),/暂停交接/);
+  assert.match(f.render(),/等待授权复核/);
+  f.row.phase="stale";
+  f.row.skill.status="active";
+  for(const h of f.row.handoffs)h.stage="stale";
+  assert.doesNotMatch(f.render(),/data-pn-handoff|边界|stock-run/);
+  assert.equal(f.command(approve),undefined);
+  assert.equal(f.command(rollback).id,f.row.id);
+});

@@ -811,3 +811,15 @@ a.tm-role:hover {border-color:#adc1ed}
   .pn-diff b {grid-column:1/-1}
   .pn-proof>div:first-child {gap:4px 10px}
 }
+.pn-handoff,.pn-basis {display:flex;align-items:center;flex-wrap:wrap;gap:3px 10px;color:#435a79;font-size:12px}
+.pn-handoff strong {color:var(--pn-accent)}
+[data-pn-handoff=blocked] strong {color:#96370e}
+.pn-basis {margin-top:8px}
+.pn-basis span:last-child:not(:first-child) {flex:1 1 auto;overflow-wrap:anywhere}
+.pn-card .pn-repair>summary:focus-visible {outline:2px solid var(--pn-accent);outline-offset:-3px}
+.pn-proof>div:first-child a {display:inline-flex;align-items:center;min-height:36px}
+@container roleboard (max-width:760px) {
+  .pn-handoff {grid-area:groups;justify-content:space-between}
+  .pn-proof>div:first-child a {min-height:44px}
+  .pn-proof .pn-groups {display:block;overflow-wrap:anywhere}
+}

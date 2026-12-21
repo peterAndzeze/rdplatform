@@ -84,3 +84,9 @@ python3 -m rdplatform.project_probe publish --data "$DATA_DIR" < capture.json
 
 - [RSI 时代下 Agent 架构选型与调优的思考、经验、方法论](https://m.toutiao.com/is/1DKbaa4xtR0/)及[AI Agent Handbook 同题资料](https://aliyun.github.io/ai-agent-handbook/cases/rsi/architecture-tuning.html)。把规则判断、模型修复、执行授权和可重复验证分开。保留失败样本和阶段计时，不凭单次通过升级共享 Skill。
 - [一文带你上手 Agent Team](https://m.toutiao.com/is/4ZtnChD91b0/)及[同题公开资料](https://www.woshipm.com/ai/6512815.html)。用条款、版本、仓库、接收方和实测标准定义交接。两队可以独立工作，组合核验只接受双边当前提交。
+
+### 对应的操作和证据
+
+在[多项目协同面板](project-network.md#多仓交接与返修证据)里，研发和测试可以核对同一条回执涉及的仓库、用例和前后两组提交。交接信息由服务器根据已留存的事实生成，前端只能展示当前授权范围内的内容。变更或撤权后，旧页面的按钮不能代替重新授权。
+
+优化返修时先复现失败，再把可重复计算的候选回放交给平台。把平台实现版本和已审批指导作为两个独立变量，分别观察四种组合的首轮结果与耗时。见[对照结果](requirements-audit.md#受限候选返修对照)。
