@@ -25,12 +25,7 @@ class _Method:
     body: str
 
 
-def _chain(source):
-    # Parse the entire class. No inherited methods, injected state, overloads,
-    # additional public entry points or implicit initialization are allowed.
-    header = _CLASS.match(source)
-    _require(header and _identifier(header[1]))
-    pos = header.end()
+def _methods(source, pos):
     methods, entries = {}, []
     while source[pos:].strip() != "}":
         match = _METHOD.match(source, pos)
@@ -50,8 +45,25 @@ def _chain(source):
         while pos < len(source) and source[pos] in " \t\r\n":
             pos += 1
 
-    _require(len(entries) == 1 and len(methods) >= 2)
-    name, = entries
+    _require(len(entries) == 1)
+    return methods, entries[0]
+
+
+def _delegate(prefix, arguments, arity):
+    # Only an unconditional return preserves the expected value at the leaf.
+    locals_body = _tokens(prefix + "return 0;")
+    _require(not {"if", "return"}.intersection(locals_body[:-3]))
+    expressions = [_tokens(expr) for expr in arguments.split(",")]
+    _require(len(expressions) == arity)
+    return locals_body, expressions
+
+
+def _chain(source, *, minimum=2):
+    # No inherited methods, injected state, overloads or implicit initialization.
+    header = _CLASS.match(source)
+    _require(header and _identifier(header[1]))
+    methods, name = _methods(source, header.end())
+    _require(len(methods) >= minimum)
     kind = methods[name].match[1]
     chain = []
     while True:
@@ -65,14 +77,7 @@ def _chain(source):
             return chain
         name = call[1]
         _require(name in methods)
-        prefix = method.body[:call.start()]
-        # Only unconditional delegates preserve the expected output at the
-        # leaf. Reuse the constrained interpreter for locals and each argument.
-        locals_body = _tokens(prefix + "return 0;")
-        _require(not {"if", "return"}.intersection(locals_body[:-3]))
-        expressions = [_tokens(expr) for expr in call[2].split(",")]
-        _require(len(expressions) == len(methods[name].keys))
-        chain.append((method, (locals_body, expressions)))
+        chain.append((method, _delegate(method.body[:call.start()], call[2], len(methods[name].keys))))
 
 
 def call_chain(source):
@@ -93,7 +98,10 @@ def _arguments(values, delegate, keys):
 
 
 def locate(source, inputs, rows):
-    chain = _chain(source)
+    return _replay(_chain(source), inputs, rows)
+
+
+def _replay(chain, inputs, rows):
     entry, _ = chain[0]
     _require(set(entry.keys) <= inputs[0].keys())
     args = [{key: row[key] for key in entry.keys} for row in inputs]
@@ -116,7 +124,7 @@ def locate(source, inputs, rows):
 
 def origins(source):
     """Map a leaf parameter to its earlier names only for direct forwarding."""
-    chain = _chain(source)
+    chain = _chain(source, minimum=1)
     aliases = {}
     for (_, delegate), (callee, _) in zip(chain, chain[1:]):
         aliases = {

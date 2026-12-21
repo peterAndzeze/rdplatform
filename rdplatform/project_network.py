@@ -33,13 +33,16 @@ def check(ok, message="请核对项目依赖、验收范围和冻结版本"):
         raise PlatformError(message, 409)
 
 
-def _topology(nodes):
+def _topology(nodes, *, beans=False):
     check(type(nodes) is list and 3 <= len(nodes) <= 16)
     remaining = {}
+    fields = {"project", "requirement", "version", "criterion", "requires", "paths"}
+    if beans:
+        fields.add("bean_paths")
     for node in nodes:
         check(
             type(node) is dict
-            and set(node) == {"project", "requirement", "version", "criterion", "requires", "paths"}
+            and set(node) == fields
         )
         p, deps = node["project"], node["requires"]
         check(
@@ -63,6 +66,8 @@ def _topology(nodes):
                 and all(map(network_patch.editable_path, paths))
                 and list(source_paths("\n".join(paths))) == paths
             )
+        if beans:
+            check(len(node["paths"]) == 1 and network_patch.valid_callers(node["bean_paths"], paths))
     levels = {}
     while remaining:
         ready = [k for k, v in remaining.items() if v <= levels.keys()]
@@ -155,10 +160,10 @@ def _business_rule(source, criterion):
 
 
 def _install(db, platform, workspace, product, nodes, cases, parameters, adapter, repair_mode="candidate"):
-    check(repair_mode in ("candidate", "source", "diagnostic", "spring"))
+    check(repair_mode in ("candidate", "source", *network_patch.FEEDBACK_MODES))
     state = platform.store.load(db, workspace)
     check(state and product in state.get("product_teams", {}))
-    levels = _topology(nodes)
+    levels = _topology(nodes, beans=repair_mode == "beans")
     _contract(nodes, cases, parameters)
     identity = [workspace, product, nodes, cases, parameters, adapter]
     if repair_mode != "candidate":
@@ -307,7 +312,7 @@ def _handoffs(state, plan, phase, nodes, skill):
                 and stage_result.get("commit") in {c["commit"] for c in fixed["commits"]}):
             source_edits = stage_result.get("source_edits", [])
         diagnostics = {}
-        if failure.get("repair_mode") in ("diagnostic", "spring"):
+        if failure.get("repair_mode") in network_patch.FEEDBACK_MODES:
             rounds = []
             if (failure.get("digest") == first["digest"] == stage_result.get("failure_sha256")
                     and (repair.get("prior_group") or {}).get("id") == n["prior_group"]
@@ -343,6 +348,8 @@ def _public(db, state, actor, plan, side):
     targets = plan.get("repair_projects", [plan["repair_project"]] if plan.get("repair_project") else [])
     for n in plan["nodes"] if full else [own]:
         row = link._side_view(db, state, n)
+        if "bean_paths" in n:
+            row["bean_paths"] = list(n["bean_paths"])
         row["approved"] = n["project"] in plan["owners"]
         if row["status"] == "ready" and not row["approved"]:
             row["status"] = "pending"

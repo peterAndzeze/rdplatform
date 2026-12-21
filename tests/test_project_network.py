@@ -517,6 +517,26 @@ class NetworkTests(TestCase):
     def test_spring_mode_bound_to_authorization(self):
         self.check_mode("spring")
 
+    def test_guided_mode_bound_to_authorization(self):
+        self.check_mode("guided")
+
+    def test_read_only_bean_paths_are_signed_and_separate(self):
+        from rdplatform import project_network
+        nodes = [dict(n, bean_paths=["Entry.java"]) for n in self.nodes]
+        for mode, items in (("beans", self.nodes), ("spring", nodes),
+                            ("beans", [dict(n, bean_paths=["Order.java"]) for n in nodes])):
+            with self.assertRaises(PlatformError):
+                self.register(nodes=items, repair_mode=mode)
+        key = self.register(nodes=nodes, repair_mode="beans")
+        for n in self.panel()["nodes"]:
+            self.assertEqual(n["bean_paths"], ["Entry.java"])
+        with self.app.store.transaction() as db:
+            state = self.app.store.load(db, self.owner.workspace)
+            plan = state[project_network.LEDGER][key]
+            self.assertTrue(project_network.valid(db, state, plan))
+            plan["nodes"][0]["bean_paths"].append("Other.java")
+            self.assertFalse(project_network.valid(db, state, plan))
+
     def check_mode(self, mode):
         from rdplatform import project_network
 

@@ -213,12 +213,34 @@ class _RPCRepair(development.Development):
         require_current()
         failure = requirement["repair"]
         if failure["failure_kind"] == network_patch.KIND:
-            proposal, call = network_patch.propose(model, failure, files, authorize)
+            extra = {}
+            if failure.get("repair_mode") == "beans":
+                extra["bean_callers"] = self.bean_callers
+            proposal, call = network_patch.propose(model, failure, files, authorize, **extra)
             if "business_rule" in failure:
                 self.source_edits = call["source_edits"]
                 self.diagnostics = {k:call[k] for k in ("repair_calls","repair_rounds") if k in call}
             return proposal, call
         return propose(model, failure, files[failure["path"]], authorize)
+
+
+def _read_callers(tracked, binding, task, failure, require_current):
+    """Load only signed regular blobs from the same frozen candidate as the leaves."""
+    commit = task["change"]["commit"]
+    _require(failure["commits"][0]["commit"] == commit
+             and network_patch.valid_callers(failure["bean_paths"], failure["paths"]))
+    callers = {}
+    remaining = 8192
+    for path in failure["bean_paths"]:
+        require_current()
+        _, raw = tracked.original_file(binding, commit, path, maximum=remaining, local_only=True)
+        remaining -= len(raw)
+        try:
+            callers[path] = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PlatformError("只读调用方必须是 UTF-8 Java 文件", 409) from exc
+    require_current()
+    return callers
 
 
 def execute(engine, workspace, snapshot, lock_fds, is_current, candidate_write):
@@ -240,6 +262,9 @@ def execute(engine, workspace, snapshot, lock_fds, is_current, candidate_write):
     binding = engine._check_scope(workspace, task["repo"], paths)
     engine.tracked._require_test_input(binding, task)
     worker = _RPCRepair(engine.tracked, engine.models)
+    if failure.get("repair_mode") == "beans":
+        engine._check_scope(workspace, task["repo"], failure["bean_paths"])
+        worker.bean_callers = _read_callers(engine.tracked, binding, task, failure, require_current)
     try:
         receipt, _ = worker._develop_repository(workspace, snapshot["key"], model, {"repair": deepcopy(failure)},
                                                 task, paths, {}, lock_fds, require_current, candidate_write,

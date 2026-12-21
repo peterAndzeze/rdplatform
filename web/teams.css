@@ -883,3 +883,47 @@ a.tm-role:hover {border-color:#adc1ed}
   .pn-round li>div {column-gap:8px}
   .pn-guide .pn-edit-count {margin-top:4px}
 }
+
+/* Keep the current outcome above the expandable per-round evidence. */
+.pn-focus {display:grid;gap:6px 16px;grid-template-columns:minmax(0,1fr) minmax(22em,auto);
+  align-items:center;padding:13px 16px;border-radius:10px;background:#f3f7fc;color:#2a4264}
+.pn-focus h4 {font-size:14px;line-height:1.45;margin:0;color:#16315a}
+.pn-focus>p {line-height:1.65;grid-column:1;margin:0}
+.pn-focus .pn-causes {display:flex;align-items:baseline;gap:3px 8px;flex-wrap:wrap;font-size:12px}
+.pn-causes b {color:#0c7059}
+.pn-focus .pn-warning,.pn-causes[data-open-issues=true] b {color:#9b3b16}
+.pn-focus:has(.pn-warning) {background:#fff7ef}
+.pn-metrics {grid-area:1/2/3/3;display:grid;gap:10px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.pn-metrics>div {display:grid;gap:1px;border-left:1px solid #cedbed;padding-left:16px}
+.pn-metrics span {font-size:12px;color:#4d607f}
+.pn-metrics b {font-size:15px;line-height:1.45;color:#183a76}
+.pn-focus+.pn-locations ul {grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr))}
+.pn-focus+.pn-locations li {padding:8px 11px;gap:3px 12px;background:white}
+.pn-focus+.pn-locations span {line-height:1.65;overflow-wrap:anywhere}
+.pn-card .pn-drill {margin:0;border-bottom:1px solid #e6edf7}
+.pn-drill>summary {cursor:pointer;padding-block:9px;font-weight:550}
+.pn-drill[open] {padding-bottom:8px}
+.pn-drill .pn-diagnostics {margin-block:2px}
+.pn-drill .pn-diagnostics h4 {display:none}
+.pn-access {display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))}
+.pn-access>div {display:grid;align-content:start;gap:4px;border:1px solid #cee1d8;background:#f3fbf7;
+  padding:9px 11px;border-radius:8px;color:#08664e}
+.pn-access>div+div {border-color:#d7e2f0;color:#384d75;background:#f4f7fc}
+.pn-card .pn-access b {font-size:12px;color:inherit}
+.pn-card .pn-access code {font-size:12px;margin:0;padding:0;background:transparent;color:#344863;line-height:1.6}
+.pn-card .pn-node .pn-access {margin-top:5px}
+@container roleboard (min-width:806px) {
+  .pn-card .pn-confirm:has(.pn-access) {grid-template-columns:minmax(0,1fr) auto}
+  .pn-confirm:has(.pn-access)>div {grid-column:1/-1;display:grid;grid-template-columns:auto 1fr;gap:5px 12px}
+  .pn-confirm:has(.pn-access) .pn-access {grid-column:1/-1}
+}
+@container roleboard (max-width:760px) {
+  .pn-focus {grid-template-columns:minmax(0,1fr);padding:10px 11px;gap:6px}
+  .pn-metrics {grid-area:auto;gap:6px}
+  .pn-metrics>div {padding-left:8px}
+  .pn-metrics>div:first-child {padding-left:0;border:0}
+  .pn-metrics b {font-size:14px}
+  .pn-card .pn-drill>summary {min-height:44px;padding-block:12px}
+  .pn-focus+.pn-locations span {font-size:12px}
+  .pn-access>div {padding:7px 9px}
+}

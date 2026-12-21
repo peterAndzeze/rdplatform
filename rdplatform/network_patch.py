@@ -9,6 +9,7 @@ from . import development, model_transport, models
 from .domain import PlatformError
 
 KIND = "network_rpc"
+FEEDBACK_MODES = ("diagnostic", "spring", "guided", "beans")
 SUITE = "project-network/v1"
 _NAME = r"[A-Za-z_][A-Za-z_0-9]*"
 _METHOD = re.compile(
@@ -104,10 +105,25 @@ def _samples(failure):
     return [dict(zip(names, r["inputs"])) for r in rows]
 
 
+def valid_callers(paths, writable):
+    return (type(paths) is list and 1 <= len(paths) <= 10 and all(map(editable_path, paths))
+            and paths == sorted(set(paths)) and tuple(paths) == development.source_paths("\n".join(paths))
+            and set(paths).isdisjoint(writable))
+
+
+def _mode(failure):
+    if "repair_mode" in failure:
+        _require("business_rule" in failure and failure["repair_mode"] in FEEDBACK_MODES)
+    if failure.get("repair_mode") == "beans":
+        _require(valid_callers(failure.get("bean_paths"), failure["paths"]))
+    else:
+        _require("bean_paths" not in failure)
+
+
 def scope(config, group, failure):
     _require(
         isinstance(failure, dict)
-        and set(failure) - {"business_rule", "repair_mode"}
+        and set(failure) - {"business_rule", "repair_mode", "bean_paths"}
         == {
             "repo",
             "paths",
@@ -141,8 +157,7 @@ def scope(config, group, failure):
             for k in ("script_sha256", "digest")
         )
     )
-    if "repair_mode" in failure:
-        _require("business_rule" in failure and failure["repair_mode"] in ("diagnostic", "spring"))
+    _mode(failure)
     if "business_rule" in failure:
         rule = failure["business_rule"]
         _require(isinstance(rule, str) and 0 < len(rule.strip()) <= 1200)
@@ -348,7 +363,7 @@ def _targets(files, failure):
     return targets, inputs
 
 
-def propose(model, failure, files, authorize):
+def propose(model, failure, files, authorize, *, bean_callers=None):
     """Use the signed repair mode. Accept the whole plan or none of it."""
     if not (
         models.is_local(model)
@@ -358,8 +373,16 @@ def propose(model, failure, files, authorize):
         and callable(authorize)
     ):
         raise PlatformError("多文件返修仅允许受管本机 Qwen", 403)
-    if "repair_mode" in failure:
-        _require("business_rule" in failure and failure["repair_mode"] in ("diagnostic", "spring"))
+    _mode(failure)
+    _require("bean_callers" not in failure)
+    if failure.get("repair_mode") == "beans":
+        _require(isinstance(bean_callers, dict) and bean_callers.keys() == set(failure["bean_paths"])
+                 and all(isinstance(s, str) for s in bean_callers.values())
+                 and sum(len(s.encode()) for s in bean_callers.values()) <= 8192)
+        # Worker-only input. Do not store source in the signed failure or delivery log.
+        failure = dict(failure, bean_callers=bean_callers)
+    else:
+        _require(bean_callers is None)
     if "business_rule" in failure:
         from . import source_repair
 

@@ -41,6 +41,29 @@ def factor_evidence(args, goals):
             and all(y == 0 if not a[key] else y % a[key] == 0 for a, y in pairs)]
 
 
+def sample_factors(args, goals):
+    """Non-zero samples can suggest relevant inputs, never prove a formula."""
+    if len(args) < 3:
+        return []
+    pairs = list(zip(args, goals, strict=True))
+    return [k for k in args[0]
+            if len({abs(a[k]) for a, y in pairs if y and abs(a[k]) > 1}) >= 2
+            and all(y == 0 if not a[k] else y % a[k] == 0 for a, y in pairs)]
+
+
+def bound_evidence(args, observed, goals):
+    """Find one input matching all divergences, with controls on the other side."""
+    rows = list(zip(args, observed, goals, strict=True))
+    matches = []
+    for k in args[0]:
+        pairs = {(x, a[k]) for a, x, y in rows}
+        if not any(x < v for x, v in pairs) or not any(x > v for x, v in pairs):
+            continue
+        if any(all(y == limit(x, a[k]) for a, x, y in rows) for limit in (min, max)):
+            matches.append(k)
+    return matches[0] if len(matches) == 1 else None
+
+
 def can_project(args, goals, names):
     seen = {}
     for a, y in zip(args, goals, strict=True):
@@ -64,12 +87,29 @@ def _project(info, args, rows, col, names):
     return result
 
 
+def _limit_context(info, source, site, bound, observed, goals):
+    """When the old method returned a local, show the decision in that local's units."""
+    match, end, _, args, _ = site
+    original = source[match.end():end].strip()
+    local = re.fullmatch(r"(int\s+(\w+)\s*=\s*[^;{}]+;)\s*return\s+\2\s*;", original)
+    if not local or local[2] == bound:
+        return dict(info, original=original, limit_parameter=bound)
+    data = dict(method=info["method"], returns="int", preserved_declaration=local[1],
+                parameters=[local[2], bound], limit_parameter=bound)
+    for label, failed in (("fix", True), ("preserve", False)):
+        data[label] = [f"{local[2]}={x}, {bound}={a[bound]} => {y}"
+                       for a, x, y in zip(args, observed, goals, strict=True) if (x != y) == failed][:3]
+    if "feedback" in info:
+        data["feedback"] = {"reason": info["feedback"]["reason"]}
+    return data
+
+
 def request(model, failure, files, sites, feedback):
     pending = feedback.keys() if feedback else sites.keys()
     targets = {}
     for path in sorted(pending):
         info = _context(files[path], sites[path], failure["examples"])
-        if failure["repair_mode"] == "spring":
+        if failure["repair_mode"] in ("spring", "beans"):
             from .spring_repair import origins
             info["origins"] = origins(files[path])
             if info["returns"] == "int":
@@ -84,7 +124,7 @@ def request(model, failure, files, sites, feedback):
             if "boundary" in info:
                 original = info.pop("original")
                 info["keep"] = re.findall(r"\b[A-Za-z_]\w*\s*(?:>=?|<=?|==|!=)\s*0\b", original)
-                if failure["repair_mode"] == "spring":
+                if failure["repair_mode"] in ("spring", "beans"):
                     # Delegate arguments already include the upstream transformations.
                     info["original"] = original
                     info["focus"] = java._diagnosis(files[path], sites[path], failure["examples"])["failed_boundary"]
@@ -95,10 +135,20 @@ def request(model, failure, files, sites, feedback):
             _, _, _, args, col = sites[path]
             goals = [r["expected"][col] for r in failure["examples"]]
             factors = factor_evidence(args, goals)
+            if failure["repair_mode"] == "guided":
+                observed = [r["actual"][col] for r in failure["examples"]]
+                bound = bound_evidence(args, observed, goals)
+                if bound:
+                    info = _limit_context(info, files[path], sites[path], bound, observed, goals)
+                    factors = []
+                elif not factors:
+                    factors = sample_factors(args, goals)
             if feedback and 2 <= len(factors) < len(args[0]) and can_project(args, goals, factors):
                 info = _project(info, args, failure["examples"], col, factors)
             elif len(factors) >= 2:
                 info["evidence"] = "实测中这些参数各自为零时结果为零，非零时都能整除期望值：" + ", ".join(factors)
+                if failure["repair_mode"] == "guided":
+                    info["evidence"] = "这组输入在非零样本中均能整除期望值。请结合业务规则核实。"
                 info["focus_parameters"] = factors
                 info.pop("origins", None)
         targets[path] = info
@@ -111,14 +161,53 @@ def request(model, failure, files, sites, feedback):
         "布尔判断按照业务规则重写，注意达到、不超过均包括相等情况，超过则不含相等。"
         "金额独立试算，任何不计费的参数一律不得出现在表达式中，既不加也不减。只写一行return语句。"
     )
-    if failure["repair_mode"] == "spring":
+    if failure["repair_mode"] in ("spring", "beans"):
         body["messages"][0]["content"] += (
             "origins说明参数在上游的名字，只用叶方法形参。zero_examples列出实测中某个参数单独为零时结果为零的情况。"
             "核对各个输入对应的业务含义。资格判断与计算分开。"
         )
+    if failure["repair_mode"] == "guided":
+        if any("limit_parameter" in t for t in targets.values()):
+            body["messages"][0]["content"] += (
+                "preserved_declaration是系统保留的已有局部变量定义，直接使用局部变量名。"
+                "用return和三元表达式比较计算结果与边界参数，禁止使用函数。"
+            )
+        if feedback:
+            body["messages"][0]["content"] += (
+                "函数调用无法通过检查。比较并取值的写法是 条件 ? 成立时的值 : 否则的值。"
+                "只用parameters中实际需要的变量。"
+            )
     if any("focus_parameters" in t for t in targets.values()):
         body["messages"][0]["content"] += "对于带focus_parameters的计算，优先只用其中的参数直接计算结果，其他参数与该计算无关时不要写入。"
+    if failure["repair_mode"] == "guided" and all("preserved_declaration" in t for t in targets.values()):
+        body["messages"][0]["content"] = (
+            "只修复当前整数方法的最后一行，业务中的其他判断与此计算无关。method 填原方法名。"
+            "局部变量已声明。body 使用 return 条件 ? 值 : 值; 只允许 parameters 列出的标识符。"
+            "用这两个变量直接比较并取值，不要调用函数，不要引入常量。逐条检查 fix 和 preserve。"
+        )
     return body
+
+
+def complete(files, sites, failure, answers):
+    """Keep a verified local declaration when Qwen edits only the trailing return."""
+    if failure.get("repair_mode") != "guided" or not isinstance(answers, dict):
+        return answers
+    out = dict(answers)
+    for path, answer in answers.items():
+        if (path not in sites or not isinstance(answer, dict) or set(answer) != {"method", "body"}
+                or not isinstance(answer["body"], str) or not answer["body"].lstrip().startswith("return ")):
+            continue
+        match, _, _, args, col = sites[path]
+        if match[1] != "int":
+            continue
+        observed = [r["actual"][col] for r in failure["examples"]]
+        goals = [r["expected"][col] for r in failure["examples"]]
+        bound = bound_evidence(args, observed, goals)
+        if bound:
+            info = _limit_context({"method": match[2]}, files[path], sites[path], bound, observed, goals)
+            if prefix := info.get("preserved_declaration"):
+                out[path] = dict(answer, body=prefix + " " + answer["body"])
+    return out
 
 
 def _evaluate(site, answer, rows):
@@ -207,6 +296,7 @@ def propose(model, failure, files, authorize, sites):
         receipt = dict(call, repair_calls=calls, repair_rounds=rounds)
         try:
             current = json.loads(reply["choices"][0]["message"]["content"], object_pairs_hook=project_probe._unique)
+            current = complete(files, sites, failure, current)
             summary, feedback = diagnose(files, sites, rows, current, feedback or sites)
         except (PlatformError, ValueError, RecursionError) as exc:
             raise development.RepairPatchError("文件范围或响应格式不符，已终止整仓返修", model_receipt=receipt) from exc

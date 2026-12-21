@@ -680,3 +680,123 @@ test("第三轮仍仅纠正失败文件，等待开发时允许空回执并保�
   assert.match(f.render("engineering"),/等待返修/);
   assert.doesNotMatch(f.render("engineering"),/data-pn-file|联合通过|第 3 轮/);
 });
+
+function beans(start=false){
+  const f=start?fixture():diagnostic("beans");
+  f.row.repair_mode="beans";
+  for(const n of f.nodes)n.bean_paths=["src/"+n.project+"Facade.java"];
+  for(const h of f.row.handoffs||[])for(const e of h.source_edits)
+    e.chain=[h.project+"Facade.preview",e.path.slice(0,-5)+"."+e.method];
+  return f;
+}
+
+test("跨 Bean 签署前分别列明本项目可写方法和只读调用方，不扩大提交载荷",()=>{
+  const f=beans(true);
+  const html=f.render().split('data-network-action="authorize_project_network"')[0];
+  assert.match(html,/跨 Bean/);
+  assert.match(html,/可写[\s\S]*Limit.java[\s\S]*Reminder.java/);
+  assert.match(html,/只读调用方[\s\S]*src\/notifyFacade.java/);
+  assert.doesNotMatch(html,/stockFacade|Policy.java/);
+  assert.deepEqual(f.command(authorize),{id:f.row.id,token:f.row.token,requirement:f.here.requirement,version:6});
+  for(const paths of [undefined,{},["../foreign.java"],["Limit.java"],["src/Limit.java"],["ServiceTest.java"],
+    ["Main.java","Main.java"],["<img>.java"],[null]]){
+    f.here.bean_paths=paths;
+    assert.equal(f.command(authorize),undefined);
+    assert.doesNotMatch(f.render(),/data-network-action="authorize|foreign|<img>/);
+  }
+});
+
+test("研发按授权追溯调用链，测试看样本保留，产品和需求只看本岗位重点",()=>{
+  const f=beans();
+  assert.ok(f.command(approve));
+  const block=id=>f.render(id).split('data-pn-repair="passed"')[1].split('data-pn-repair=')[0];
+  const eng=block("engineering");
+  assert.match(eng,/stockFacade.preview\(\) → Policy.withinLimit\(\)/);
+  assert.match(eng,/只读调用方[\s\S]*src\/stockFacade.java/);
+  assert.match(eng,/2\/2 文件通过/);
+  assert.match(eng,/原通过用例退化/);
+  assert.doesNotMatch(eng,/notifyFacade|Reminder.java/);
+  assert.match(block("intake"),/验收条款[\s\S]*AC-02 规则/);
+  assert.match(block("product"),/业务影响[\s\S]*库存本期规则/);
+  assert.match(block("qa"),/原通过用例[\s\S]*1\/1 保留/);
+  for(const role of ["qa","product","intake"])assert.doesNotMatch(block(role),/stockFacade|withinLimit/);
+  f.row.limited=true;
+  assert.doesNotMatch(f.render("engineering"),/Facade|Bean|调用方|2\/2 文件通过|原通过用例退化/);
+});
+
+test("链路的调用方和叶方法必须属于本仓授权，不能冒用其他仓、只读类或错误方法",()=>{
+  for(const chain of [null,[],["Policy.a","Limit.withinLimit"],["notifyFacade.preview","Limit.other"],
+    ["notifyFacade.preview","Reminder.withinLimit"],["stockFacade.preview","Limit.withinLimit"],
+    ["notifyFacade.preview","notifyFacade.withinLimit"],["notifyFacade.preview","Private.hop","Limit.withinLimit"],
+    ["notifyFacade.preview","notifyFacade.preview","Limit.withinLimit"],["<img>.bad","Limit.withinLimit"]]){
+    const f=beans();
+    f.row.handoffs[0].source_edits[0].chain=chain;
+    assert.equal(f.command(approve),undefined);
+    assert.doesNotMatch(f.render("engineering"),/联合通过|data-pn-source|<img>|批准并启用/);
+  }
+});
+
+test("反馈纠错仅重试未通过文件，并区分文件通过与样本复验",()=>{
+  const f=diagnostic("guided");
+  assert.ok(f.command(approve));
+  assert.match(f.render("engineering"),/反馈纠错/);
+  assert.match(f.render("engineering"),/2\/2 文件通过/);
+  assert.match(f.render("qa"),/1\/1 已修复/);
+  f.row.phase="repairing";f.row.trials.pop();f.row.receipts=[];
+  for(const h of f.row.handoffs)Object.assign(h,{stage:"recheck",next_role:"qa"});
+  assert.match(f.render("qa"),/待复验/);
+  assert.doesNotMatch(f.render("qa"),/1\/1 已修复|联合通过/);
+  f.row.handoffs[0].repair_rounds[1].files[0].method="foreign";
+  assert.doesNotMatch(f.render("engineering"),/2\/2 文件通过|foreign/);
+});
+
+test("沿多个只读调用方进入唯一可写类，拒绝离开后再返回或调用未关联类",()=>{
+  const f=beans(),edit=f.row.handoffs[0].source_edits[0];
+  f.here.bean_paths.unshift("src/Bridge.java");
+  edit.chain=["notifyFacade.preview","Bridge.test","Limit.route","Limit.withinLimit"];
+  assert.ok(f.command(approve));
+  assert.match(f.render("engineering"),/Bridge.test\(\) → Limit.route\(\) → Limit.withinLimit\(\)/);
+  edit.chain=["notifyFacade.preview","Limit.route","Bridge.test","Limit.withinLimit"];
+  assert.equal(f.command(approve),undefined);
+  delete edit.chain;
+  assert.equal(f.command(approve),undefined);
+});
+
+test("待复验时研发仍能看到已解决的原因，测试不把通过的文件误报为通过的业务样本",()=>{
+  const f=beans();
+  f.row.phase="repairing";f.row.trials.pop();f.row.receipts=[];
+  for(const h of f.row.handoffs)Object.assign(h,{stage:"recheck",next_role:"qa"});
+  assert.match(f.render("engineering"),/文件已纠正/);
+  assert.match(f.render("qa"),/待复验/);
+  assert.doesNotMatch(f.render("qa"),/1\/1 保留|1\/1 已修复/);
+  f.row.phase="blocked";
+  for(const h of f.row.handoffs){
+    const n=f.nodes.find(n=>n.project===h.project);
+    Object.assign(h,{stage:"blocked",next_role:"",source_edits:[],current_group:h.prior_group});
+    Object.assign(n,{group:n.prior_group,repair_status:"blocked"});
+    Object.assign(h.repair_rounds[1].files[0],{status:"blocked",reason:"missing_return",preserved:0});
+  }
+  const html=f.render("engineering");
+  assert.match(html,/1\/2 文件通过/);
+  assert.ok(html.indexOf("缺少返回值")<html.indexOf("逐文件诊断 · 2 轮"));
+  assert.doesNotMatch(html,/文件已纠正|联合通过/);
+});
+
+test("跨 Bean 拒绝过长链、重复进入只读类及未经授权的目录",()=>{
+  for(const chain of [
+    ["notifyFacade.preview","notifyFacade.again","Limit.withinLimit"],
+    ["notifyFacade.preview","Limit.a","Limit.b","Limit.c","Limit.d","Limit.e","Limit.f","Limit.g","Limit.withinLimit"]
+  ]){
+    const f=beans();
+    f.row.handoffs[0].source_edits[0].chain=chain;
+    assert.equal(f.command(approve),undefined);
+    assert.doesNotMatch(f.render("engineering"),/联合通过|notifyFacade/);
+  }
+  for(const paths of [["unitTests/Caller.java"],["src/Bad\nPath/Caller.java"],["Z.java","A.java"],
+    Array.from({length:11},(_,i)=>"Source"+String(i).padStart(2,"0")+".java")]){
+    const f=beans(true);
+    f.here.bean_paths=paths;
+    assert.equal(f.command(authorize),undefined);
+    assert.doesNotMatch(f.render("engineering"),/只读调用方|Caller.java/);
+  }
+});
