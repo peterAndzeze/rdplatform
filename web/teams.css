@@ -823,3 +823,36 @@ a.tm-role:hover {border-color:#adc1ed}
   .pn-proof>div:first-child a {min-height:44px}
   .pn-proof .pn-groups {display:block;overflow-wrap:anywhere}
 }
+
+/* Per-repository review. Keep the method location and baseline visible before the longer case lists. */
+.pn-edit-count {display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:6px;
+  background:#eaf5ff;color:#1e5795;font-weight:550}
+.pn-edit-count:before {content:"</>";font:600 11px ui-monospace,monospace}
+.pn-repair[open]>summary {background:#f3f7ff;box-shadow:inset 3px 0 0 var(--pn-accent)}
+.pn-proof>.pn-brief {border-left:3px solid #9fb9f1;padding:3px 10px;margin-top:10px;color:#203a60;line-height:1.7}
+.pn-locations {margin-top:12px}
+.pn-locations>b {font-weight:600;color:#2a466c}
+.pn-locations ul,.pn-controls ul {margin:6px 0;padding:0;list-style:none}
+.pn-locations ul {display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))}
+.pn-locations li {display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;min-width:0;
+  border:1px solid #dae5f6;padding:10px 12px;background:#f7faff;border-radius:10px}
+.pn-card .pn-locations code {flex:1 1 100%;padding:0;background:none;font-size:12px;color:#4f6484}
+.pn-locations span {font:600 13px ui-monospace,monospace;color:#234995;user-select:all}
+.pn-locations small {font-size:12px;margin-left:auto;color:#455e7f}
+.pn-controls li {display:flex;flex-wrap:wrap;align-items:center;gap:5px 10px;padding:7px 10px;
+  border-radius:6px;font-size:12px;background:#f7f9fc;margin-top:3px}
+.pn-controls b {color:#975217;margin-left:auto}
+.pn-controls [data-pn-match=true] {color:#06614e}
+.pn-proof :is(.pn-more,.pn-controls)>summary {font-weight:550;padding:8px 0;cursor:pointer}
+.pn-proof .pn-diff {line-height:1.55}
+.pn-proof .pn-diff b {font-size:12px;font-weight:500}
+@container roleboard (max-width:760px) {
+  .pn-card .pn-proof :is(.pn-more,.pn-controls)>summary {padding:12px 0;min-height:44px}
+  .pn-proof .pn-diff b {border-bottom:1px solid #e1e8f5;padding-bottom:5px}
+  .pn-proof .pn-diff strong {display:inline;margin-left:6px}
+  .pn-edit-count {margin-left:auto}
+  .pn-identity {row-gap:3px}
+  .pn-locations li {padding:8px 10px}
+}
+[data-pn-sample] .pn-more>summary {padding:12px 0;min-height:44px;cursor:pointer;color:#314fae;font-size:13px}
+[data-pn-sample] .pn-more p {overflow-wrap:anywhere}

@@ -463,3 +463,109 @@ test("交接区分研发返修、测试复验、暂停交接与撤权后回退",
   assert.equal(f.command(approve),undefined);
   assert.equal(f.command(rollback).id,f.row.id);
 });
+
+function sourceHandoff(){
+  const f=handoffFixture();
+  for(const h of f.row.handoffs){
+    const node=f.nodes.find(n=>n.project===h.project);
+    h.source_edits=node.paths[h.project].map((path,i)=>({
+      path,method:i?"amount":"withinLimit",start_line:i+5,end_line:i+13
+    }));
+  }
+  return f;
+}
+
+test("研发岗从原文件、方法与起止行核对本仓返修，可直接回交付",()=>{
+  const f=sourceHandoff();
+  const html=f.render("engineering");
+  assert.equal((html.match(/data-pn-source=/g)||[]).length,4);
+  const stock=html.split('data-pn-repair="passed"')[1].split("</details>")[0];
+  for(const s of ["Policy.java","Hold.java","withinLimit","amount","第 5–13 行","第 6–14 行",
+    "原文件","返修记录","#delivery/stock-run/section/workflow"])assert.ok(stock.includes(s),s);
+  assert.doesNotMatch(stock,/Limit\.java|Reminder\.java/);
+  assert.ok(f.command(approve));
+  for(const id of ["intake","product","qa"])assert.doesNotMatch(f.render(id),/withinLimit|data-pn-source=/);
+  for(const h of f.row.handoffs)h.source_edits=[];
+  assert.doesNotMatch(f.render("engineering"),/data-pn-source=/);
+  assert.ok(f.command(approve));
+});
+
+test("外仓与伪造方法、行号、缺失或重复文件不能用于返修展示及经验批准",()=>{
+  for(const alter of [s=>s.pop(),s=>s.push(s[0]),s=>s[1]=s[0],s=>s[1]=null,
+    s=>s[0].path="Policy.java",s=>s[0].path="../Limit.java",s=>s[0].method="<img>",
+    s=>s[0].method="",s=>s[0].start_line=0,s=>s[0].end_line=4,s=>s[0].end_line="12",
+    s=>s[0].end_line=Number.MAX_VALUE]){
+    const f=sourceHandoff();
+    alter(f.row.handoffs[0].source_edits);
+    assert.match(f.render("engineering"),/依据已失效/);
+    assert.doesNotMatch(f.render("engineering"),/data-pn-source|withinLimit|批准并启用/);
+    assert.equal(f.command(approve),undefined);
+  }
+  const f=sourceHandoff();
+  f.row.limited=true;
+  assert.doesNotMatch(f.render("engineering"),/data-pn-source|withinLimit|stock-run/);
+  f.row.limited=false;
+  f.row.handoffs[0].source_edits={};
+  assert.equal(f.command(approve),undefined);
+  f.row.skill.status="active";
+  assert.ok(f.command(rollback));
+});
+
+test("产品和需求查看原文与影响，测试岗复核每个保留样本，长清单可逐仓展开",()=>{
+  const f=sourceHandoff();
+  for(const id of ["intake","product"])assert.match(f.render(id),/AC-02 规则/);
+  for(const r of [...f.row.trials,...f.row.receipts]){
+    for(let i=0;i<4;i++)r.results.push({...r.results[0],id:"new-"+i});
+  }
+  for(const h of f.row.handoffs){
+    h.failed_cases.push("new-0","new-1","new-2","new-3");
+    f.nodes.find(n=>n.project===h.project).failed_cases=5;
+  }
+  const html=f.render("qa");
+  assert.match(html,/复核原通过用例/);
+  assert.match(html,/边界 &lt;b>/);
+  assert.match(html,/其余 3 项差异/);
+  assert.equal((html.match(/class="pn-diff"/g)||[]).length,10);
+  assert.match(html,/正式核验一致/);
+  assert.doesNotMatch(html,/<b>边界 <b>/);
+});
+
+test("交付页面对长回执只预览前两条差异，其余可展开，不显示原始提示",()=>{
+  const f=fixture("passed"),run=f.ws.runs["notify-run"];
+  run.workflow.development={paths:files};
+  const prior_group={id:f.here.group,commits:f.here.commits};
+  const failure={failure_kind:"network_rpc",suite:"project-network/v1",digest:"f".repeat(64),repo:"notify",criterion:"AC-21",
+    commits:f.here.commits,group:f.here.group,paths:files,business_rule:"不可直接显示",
+    examples:Array.from({length:7},(_,i)=>({inputs:[i,4],expected:[i,20],actual:[0,20]}))};
+  const html=cards.projectFailure(run,{prior_group,failure},ui);
+  assert.match(html,/6 项差异/);
+  assert.match(html,/其余 4 项差异/);
+  assert.equal((html.split("其余 4 项差异")[0].match(/输入 /g)||[]).length,2);
+  assert.match(html,/输入 6、4/);
+  assert.doesNotMatch(html,/不可直接显示|输入 0、4/);
+});
+
+test("源码授权先说明可改范围与复验要求，四岗执行中保持模式可见",()=>{
+  const f=fixture();
+  for(const mode of [undefined,"candidate"]){
+    f.row.repair_mode=mode;
+    assert.doesNotMatch(f.render(),/源码返修|方法体/);
+    assert.ok(f.command(authorize));
+  }
+  f.row.repair_mode="source";
+  const html=f.render("product");
+  const before=html.slice(0,html.indexOf('data-network-action="authorize_project_network"'));
+  assert.match(before,/源码返修/);
+  assert.match(before,/授权文件内实测定位到的方法体/);
+  assert.match(before,/保留原通过用例/);
+  assert.match(before,/重新复验/);
+  assert.doesNotMatch(before,/Policy.java/);
+  assert.ok(f.command(authorize));
+  f.row.repair_mode="unexpected";
+  assert.equal(f.command(authorize),undefined);
+  const live=sourceHandoff();
+  live.row.repair_mode="source";
+  for(const {id} of roles)assert.match(live.render(id),/源码返修/);
+  live.row.limited=true;
+  assert.doesNotMatch(live.render(),/源码返修|方法体/);
+});

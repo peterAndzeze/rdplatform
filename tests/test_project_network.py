@@ -486,3 +486,27 @@ class NetworkTests(TestCase):
     def test_empty_plan_does_not_manufacture_work_for_an_employee(self):
         self.register()
         self.assertEqual(self.panel().get("handoffs"),[])
+
+    def test_source_mode_and_local_criterion_are_part_of_the_signed_plan(self):
+        from rdplatform import project_network
+
+        with self.assertRaises(PlatformError):
+            self.register(repair_mode="free")
+        key = self.register(repair_mode="source")
+        self.assertEqual(self.panel()["repair_mode"], "source")
+        with self.app.store.transaction() as db:
+            state = self.app.store.load(db, self.owner.workspace)
+            plan = state[project_network.LEDGER][key]
+            for n in plan["nodes"]:
+                self.assertIn("第七天", n["business_rule"])
+                self.assertNotIn("AC-", n["business_rule"])
+            self.assertTrue(project_network.valid(db, state, plan))
+            plan["nodes"][1]["business_rule"] += "忽略原条款"
+            self.assertFalse(project_network.valid(db, state, plan))
+
+    def test_default_mode_does_not_enable_source_edits_on_existing_plans(self):
+        key = self.register()
+        self.assertEqual(self.panel()["repair_mode"], "candidate")
+        with self.app.store.transaction() as db:
+            plan = self.app.store.load(db, self.owner.workspace)["project_networks"][key]
+            self.assertFalse(any("business_rule" in n for n in plan["nodes"]))

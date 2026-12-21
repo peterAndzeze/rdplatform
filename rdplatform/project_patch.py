@@ -213,7 +213,10 @@ class _RPCRepair(development.Development):
         require_current()
         failure = requirement["repair"]
         if failure["failure_kind"] == network_patch.KIND:
-            return network_patch.propose(model, failure, files, authorize)
+            proposal, call = network_patch.propose(model, failure, files, authorize)
+            if "business_rule" in failure:
+                self.source_edits = call["source_edits"]
+            return proposal, call
         return propose(model, failure, files[failure["path"]], authorize)
 
 
@@ -244,6 +247,10 @@ def execute(engine, workspace, snapshot, lock_fds, is_current, candidate_write):
         return {"repositories": [], "error": str(error),
                 "model_receipt": {**(error.model_receipt or {}), "repo": task["repo"]}}
     receipt.update(patch_mode=failure["failure_kind"], failure_sha256=failure["digest"])
+    # This worker is private to one execution. Publish only after the original
+    # Git write fence and the repository check have accepted the commit.
+    if receipt.get("commit") and "business_rule" in failure:
+        receipt["source_edits"] = worker.source_edits
     if skill := failure.get("skill"):
         receipt["network_skill"] = {k:skill[k] for k in ("id", "version")}
     return receipt

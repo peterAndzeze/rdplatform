@@ -98,6 +98,7 @@ class Scenario:
     days: int
     errors: set
     driver: str
+    repair_mode: str = "candidate"
 
 
 V6 = Scenario(SOURCE,CANDIDATE,{3:FIXED},CASES,EXPECT,5,3,
@@ -111,10 +112,14 @@ def _repository(path, i, scenario):
         (path/name).write_text(body, encoding="utf-8")
     # Only exact rehearsed source trees may reach the Java compiler. Contract
     # checks below use runtime values from the actual Git objects.
-    approved = [scenario.candidates[i]]
+    hashes = [{k: sha256(v.encode()).hexdigest() for k, v in scenario.candidates[i].items()}]
     if i in scenario.fixes:
-        approved.append(scenario.fixes[i])
-    hashes = [{k:sha256(v.encode()).hexdigest() for k,v in tree.items()} for tree in approved]
+        approved = scenario.fixes[i]
+        if scenario.repair_mode == "source":
+            assert set(approved) == set(scenario.candidates[i])
+            hashes.append(approved)
+        else:
+            hashes.append({k: sha256(v.encode()).hexdigest() for k, v in approved.items()})
     check = ("from pathlib import Path\nimport hashlib\n"
              "actual = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in Path('.').glob('*.java')}\n"
              f"assert actual in {hashes!r}\n")
@@ -341,7 +346,7 @@ class _Board:
         assert sum(attempts)==1 and len(records)==before+1, self.races
 
 
-def _observe(calls, revoke=None, scenario=V6):
+def _observe(calls, revoke=None, scenario=V6, failed_job=None):
     def observe(model, body, reply):
         assert models.is_local(model) and model["runtime"] == "managed-qwen" and model["id"] == models.QWEN_ID
         operation = body["response_format"]["json_schema"]["name"]
@@ -351,7 +356,30 @@ def _observe(calls, revoke=None, scenario=V6):
             call = dict(operation=operation, model=model["id"], digest=sha256(text.encode()).hexdigest())
             if operation == "source_edits":
                 data = json.loads(text)
-                if "failed_commit" in data:
+                if "business_rule" in data:
+                    # The diagnostic request omits Git identifiers. Bind it to the signed
+                    # failed job independently, without injecting metadata into the prompt.
+                    assert scenario.repair_mode == "source" and callable(failed_job)
+                    assert set(data) == {"business_rule", "skill", "files"}
+                    i, = (i for i in scenario.fixes if set(scenario.fixes[i]) == set(data["files"]))
+                    job = failed_job(i)
+                    assert job["repo"] == REPOS[i] and job["paths"] == sorted(data["files"])
+                    assert job["parameters"] == PARAMETERS and job["criterion"] == AC[i]
+                    assert job["skill"] == data["skill"]
+                    assert job["business_rule"] == data["business_rule"] == f"按 BR-01 核对{TITLES[i]}。{scenario.expect[i]}"
+                    assert body["max_tokens"] == 950 and body["temperature"] == 0
+                    assert '"enum"' not in json.dumps(body["response_format"])
+                    for j, peer in enumerate(scenario.sources):
+                        if i != j:
+                            assert AC[j] not in text and not any(k in text for k in peer)
+                    for path, target in data["files"].items():
+                        assert target["method"] in scenario.candidates[i][path]
+                        assert not {"choices", "scorecard", "alternatives", "proposal"} & target.keys()
+                    call.update(repo=REPOS[i], max_tokens=body["max_tokens"], failed_commit=job["commits"][0]["commit"],
+                                files=job["paths"], examples=job["examples"], receipt=job["digest"], skill=job["skill"],
+                                business_rule=data["business_rule"], diagnostics=data["files"])
+                elif "failed_commit" in data:
+                    assert scenario.repair_mode == "candidate"
                     i = REPOS.index(data["repository"])
                     assert i in scenario.fixes and data["files"] == scenario.candidates[i]
                     assert data["paths"] == sorted(scenario.fixes[i]) and data["criterion"] == AC[i]
@@ -373,6 +401,13 @@ def _observe(calls, revoke=None, scenario=V6):
             return
         call = calls[-1]
         assert call["operation"]==operation and reply["usage"]["total_tokens"]>0
+        if "business_rule" in call:
+            response = json.loads(reply["choices"][0]["message"]["content"])
+            assert isinstance(response, dict) and sorted(response) == call["files"]
+            for change in response.values():
+                assert isinstance(change, dict) and set(change) == {"method", "body"}
+                assert all(isinstance(v, str) and v.strip() for v in change.values())
+            call["source_response"] = response
         call.update(request=reply["id"],tokens=reply["usage"]["total_tokens"])
         print(operation,call.get("repo",call.get("role","")),call["tokens"],file=sys.stderr,flush=True)
         if "failed_commit" in call and revoke:
@@ -540,6 +575,24 @@ def _skill(board, grant, *, reuse=None):
     board.gate("regranted")
 
 
+def _source_trees(scenario, calls):
+    from rdplatform.source_repair import _sites, _validated_edit
+
+    verified = {}
+    for i, digests in scenario.fixes.items():
+        row, = (c for c in calls if c.get("repo") == REPOS[i] and "source_response" in c)
+        files = scenario.candidates[i]
+        failure = dict(paths=row["files"], examples=row["examples"], parameters=PARAMETERS)
+        sites = _sites(files, failure)
+        tree = {}
+        for path, site in sites.items():
+            answer = row["source_response"][path]
+            tree[path], _ = _validated_edit(files[path], site, answer, row["examples"])
+        assert {k: sha256(v.encode()).hexdigest() for k, v in tree.items()} == digests
+        verified[i] = tree
+    return verified
+
+
 def _round(root, app, product, projects, history, *, revoke=False, scenario=V6):
     from tests import network_rpc_live
     drafts,refs,plans,runs = [{} for _ in REPOS],[],[],[]
@@ -548,8 +601,13 @@ def _round(root, app, product, projects, history, *, revoke=False, scenario=V6):
     grant = dict(project=projects[max(scenario.fixes)],kind="employee",subject=access.employee_id(dev))
 
     def runner(ticket):
+        approved = scenario.fixes
+        if scenario.repair_mode == "source":
+            # The fixture only knows reviewed SHA-256 digests. Reconstruct each file
+            # from the actual response, then compare to the independently read Git blob.
+            approved = _source_trees(scenario, calls) if records else {}
         return network_rpc_live.measure(ticket,root,projects,records,repos=REPOS,sources=scenario.sources,
-                                        initial=scenario.candidates,corrected=scenario.fixes,
+                                        initial=scenario.candidates,corrected=approved,
                                         frozen=scenario.cases,driver=scenario.driver)
 
     def drop():
@@ -564,7 +622,12 @@ def _round(root, app, product, projects, history, *, revoke=False, scenario=V6):
         print(label,phases[label],file=sys.stderr,flush=True)
         start = monotonic()
 
-    with (measure() as timing, prior._operations(app,log), _observe(calls,drop if revoke else None,scenario)):
+    def failed_job(i):
+        snapshot = board.workspaces["orders_failed"]["runs"][runs[i]]
+        repair, = snapshot["workflow"]["repairs"]
+        return repair["failure"]
+
+    with (measure() as timing, prior._operations(app,log), _observe(calls,drop if revoke else None,scenario,failed_job)):
         for i,repo in enumerate(REPOS):
             ref,plan,key = _prepare(app,i,history[i],drafts[i],scenario)
             refs.append(ref)
@@ -573,7 +636,9 @@ def _round(root, app, product, projects, history, *, revoke=False, scenario=V6):
             mark(repo+"_review")
         nodes = [dict(**ref,project=projects[i],requires=[projects[k] for k in REQUIRES[i]],
                       criterion=AC[i],paths={REPOS[i]:sorted(scenario.sources[i])}) for i,ref in enumerate(refs)]
-        app.project_coordinator.network.register("lab",product,nodes,scenario.cases,runner,parameters=PARAMETERS)
+        assert scenario.repair_mode in {"candidate", "source"}
+        options = {"repair_mode": "source"} if scenario.repair_mode == "source" else {}
+        app.project_coordinator.network.register("lab",product,nodes,scenario.cases,runner,parameters=PARAMETERS,**options)
         board = _Board(app,refs,projects,runs,scenario)
         proof = _execute(board,root,drafts,plans,calls,records,mark,grant if revoke else None)
     data = dict(refs=refs,nodes=nodes,plans=plans,product=product,calls=calls,measurements=records,

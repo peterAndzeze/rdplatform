@@ -11,6 +11,8 @@ ai 自动化开发平台
 
 [多仓交接与返修证据](docs/project-network.md#多仓交接与返修证据) · [门店部分取消 v8 演练](examples/orders_v8.py) · [受限候选与 Skill 对照](docs/requirements-audit.md#受限候选返修对照)
 
+[源码返修权限与门禁](docs/project-network.md#从失败回执生成-java-方法体) · [门店部分取消 v9](examples/orders_v9.py) · [独立业务对照](docs/requirements-audit.md#源码返修与-skill-复用)
+
 ## 启动
 
 需要 Python 3.11+ 和 Git 2.28+。后端与网页无需安装第三方依赖。进入本仓库后执行：

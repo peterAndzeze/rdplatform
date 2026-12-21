@@ -107,7 +107,7 @@ def _samples(failure):
 def scope(config, group, failure):
     _require(
         isinstance(failure, dict)
-        and set(failure)
+        and set(failure) - {"business_rule"}
         == {
             "repo",
             "paths",
@@ -141,6 +141,9 @@ def scope(config, group, failure):
             for k in ("script_sha256", "digest")
         )
     )
+    if "business_rule" in failure:
+        rule = failure["business_rule"]
+        _require(isinstance(rule, str) and 0 < len(rule.strip()) <= 1200)
     skill = failure["skill"]
     _require(
         skill is None
@@ -344,7 +347,7 @@ def _targets(files, failure):
 
 
 def propose(model, failure, files, authorize):
-    """Choose from single-token alternatives per file. Accept the whole plan or none of it."""
+    """Use the signed repair mode. Accept the whole plan or none of it."""
     if not (
         models.is_local(model)
         and model.get("id") == models.QWEN_ID
@@ -353,6 +356,10 @@ def propose(model, failure, files, authorize):
         and callable(authorize)
     ):
         raise PlatformError("多文件返修仅允许受管本机 Qwen", 403)
+    if "business_rule" in failure:
+        from . import source_repair
+
+        return source_repair.propose(model, failure, files, authorize)
     targets, inputs = _targets(files, failure)
     # Bind opaque codes to the original candidate order, never to their rank.
     # The model has no authority to supply an expression or change a test.

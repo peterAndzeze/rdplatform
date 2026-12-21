@@ -143,17 +143,36 @@ def _node(db, state, product, node, level):
     return part
 
 
-def _install(db, platform, workspace, product, nodes, cases, parameters, adapter):
+def _business_rule(source, criterion):
+    # Only the approved AC line in this project's confirmed revision may enter
+    # the repair. No caller-provided prompt or neighbouring AC is accepted.
+    pattern = r"^[ \t]*(?:[-*][ \t]+)?" + re.escape(criterion) + r"[ \t:：]+([^\r\n]+)"
+    matches = re.findall(pattern, source, re.M)
+    check(len(matches) == 1, "源码返修要求唯一的验收条款原文")
+    text = matches[0].strip()
+    check(0 < len(text) <= 1200 and not re.search(r"\bAC-L?[0-9]+", text))
+    return text
+
+
+def _install(db, platform, workspace, product, nodes, cases, parameters, adapter, repair_mode="candidate"):
+    check(repair_mode in ("candidate", "source"))
     state = platform.store.load(db, workspace)
     check(state and product in state.get("product_teams", {}))
     levels = _topology(nodes)
     _contract(nodes, cases, parameters)
-    key = digest([workspace, product, nodes, cases, parameters, adapter])
+    identity = [workspace, product, nodes, cases, parameters, adapter]
+    if repair_mode == "source":
+        identity.append(repair_mode)
+    key = digest(identity)
     plans = state.setdefault(LEDGER, {})
     if key in plans:
         check(plans[key].get("enabled"), "采集授权已失效，需为新版本登记计划")
         return key
     parts = [_node(db, state, state["product_teams"][product], n, levels[n["project"]]) for n in nodes]
+    if repair_mode == "source":
+        for part in parts:
+            revision = state["requirements"][part["requirement"]]["revisions"][-1]
+            part["business_rule"] = _business_rule(revision["source"], part["criterion"])
     plan = dict(
         id=key,
         product=product,
@@ -276,7 +295,17 @@ def _handoffs(state, plan, phase, nodes, skill):
             stage, role = "recheck", "qa"
         else:
             stage, role = "repair", "engineering"
+        stage_result = next((s.get("receipt") or {} for s in flow.get("stages", [])
+                             if s["id"] == "development"), {})
+        source_edits = []
+        fixed = repair.get("fixed_group") or {}
+        if ("business_rule" in failure and failure.get("digest") == first["digest"]
+                and fixed.get("id") == n["group"] != n["prior_group"]
+                and stage_result.get("failure_sha256") == first["digest"]
+                and stage_result.get("commit") in {c["commit"] for c in fixed["commits"]}):
+            source_edits = stage_result.get("source_edits", [])
         rows.append(dict(
+            source_edits=source_edits,
             project=n["project"], criterion=n["criterion"], run=n["run"],
             from_role="qa",to_role="engineering", next_role=role,stage=stage,
             failed_cases=failed, preserved_cases=preserved, prior_group=n["prior_group"],
@@ -341,6 +370,7 @@ def _public(db, state, actor, plan, side):
         reason=reason if full else "",
         limited=not full,
         parameters=plan["parameters"] if full else [],
+        repair_mode="source" if "business_rule" in own else "candidate",
         nodes=nodes,
         skill=skill,
         actions=actions,
@@ -437,12 +467,12 @@ class Network:
         self.platform = platform
         self.runners = {}
 
-    def register(self, workspace, product, nodes, cases, runner, *, parameters):
+    def register(self, workspace, product, nodes, cases, runner, *, parameters, repair_mode="candidate"):
         """Trusted in-process test integration. A browser cannot select a script, AC or file."""
         check(callable(runner))
         adapter = token_hex(32)
         with self.platform.store.transaction() as db:
-            key = _install(db, self.platform, workspace, product, nodes, cases, parameters, adapter)
+            key = _install(db, self.platform, workspace, product, nodes, cases, parameters, adapter, repair_mode)
         self.runners[key] = (workspace, runner)
         return key
 
@@ -456,7 +486,7 @@ class Network:
             for entry in entries:
                 check(
                     isinstance(entry, dict)
-                    and set(entry)
+                    and set(entry) - {"repair_mode"}
                     == {"workspace", "product", "nodes", "cases", "parameters", "script", "sha256"}
                 )
                 ws, prod = entry["workspace"], entry["product"]
@@ -471,6 +501,7 @@ class Network:
                     entry["cases"],
                     entry["parameters"],
                     entry["sha256"],
+                    entry.get("repair_mode", "candidate"),
                 )
                 check(key not in runners)
                 runners[key] = (ws, runner)
