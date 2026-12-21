@@ -40,6 +40,11 @@ def _request(model, failure, files, sites=None):
     sites = sites or _sites(files, failure)
     payload = dict(business_rule=failure["business_rule"], skill=failure["skill"],
                    files={p: _diagnosis(files[p], s, failure["examples"]) for p, s in sites.items()})
+    return _schema_request(model, payload)
+
+
+def _schema_request(model, payload):
+    files = payload["files"]
     edit = dict(type="object", additionalProperties=False, required=["method", "body"],
                 properties=dict(method=dict(type="string"), body=dict(type="string")))
     schema = dict(type="object", additionalProperties=False, required=sorted(files),
@@ -222,7 +227,10 @@ def _locate(source, inputs, rows):
 def _sites(files, failure):
     inputs = _samples(failure)
     _require(sorted(files) == failure["paths"] and sum(len(s.encode()) for s in files.values()) <= 8192)
-    sites = {p: _locate(files[p], inputs, failure["examples"]) for p in sorted(files)}
+    locate = _locate
+    if failure.get("repair_mode") == "spring":
+        from .spring_repair import locate
+    sites = {p: locate(files[p], inputs, failure["examples"]) for p in sorted(files)}
     _require(len({site[-1] for site in sites.values()}) == len(sites))
     return sites
 
@@ -254,16 +262,30 @@ def propose(model, failure, files, authorize):
     rule = failure["business_rule"]
     _require(isinstance(rule, str) and 0 < len(rule.strip()) <= 1200)
     sites = _sites(files, failure)
+    if "repair_mode" in failure:
+        _require(failure["repair_mode"] in ("diagnostic", "spring"))
+        from . import repair_feedback
+        return repair_feedback.propose(model, failure, files, authorize, sites)
     body = _request(model, failure, files, sites)
     reply = model_transport.chat(model, body, authorize=authorize, timeout=125)
     _, receipt = development._local_repair_response(reply)
     try:
         answers = json.loads(reply["choices"][0]["message"]["content"], object_pairs_hook=project_probe._unique)
+    except (ValueError, PlatformError) as error:
+        raise development.RepairPatchError("源码提案的响应格式有误", model_receipt=receipt) from error
+    return _assemble(failure, files, sites, answers, receipt)
+
+
+def _assemble(failure, files, sites, answers, receipt):
+    try:
         _require(isinstance(answers, dict) and answers.keys() == sites.keys())
         edits, spans = [], []
         for path, site in sites.items():
             updated, details = _validated_edit(files[path], site, answers[path], failure["examples"])
             edits.append(dict(path=path, old=files[path], new=updated))
+            if failure.get("repair_mode") == "spring":
+                from .spring_repair import call_chain
+                details["chain"] = call_chain(files[path])
             spans.append(dict(path=path, **details))
     except (PlatformError, ValueError) as error:
         raise development.RepairPatchError("源码提案的方法、语法或回放结果不符合授权回执，已停止整仓返修",

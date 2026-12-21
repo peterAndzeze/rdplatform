@@ -107,7 +107,7 @@ def _samples(failure):
 def scope(config, group, failure):
     _require(
         isinstance(failure, dict)
-        and set(failure) - {"business_rule"}
+        and set(failure) - {"business_rule", "repair_mode"}
         == {
             "repo",
             "paths",
@@ -141,6 +141,8 @@ def scope(config, group, failure):
             for k in ("script_sha256", "digest")
         )
     )
+    if "repair_mode" in failure:
+        _require("business_rule" in failure and failure["repair_mode"] in ("diagnostic", "spring"))
     if "business_rule" in failure:
         rule = failure["business_rule"]
         _require(isinstance(rule, str) and 0 < len(rule.strip()) <= 1200)
@@ -356,6 +358,8 @@ def propose(model, failure, files, authorize):
         and callable(authorize)
     ):
         raise PlatformError("多文件返修仅允许受管本机 Qwen", 403)
+    if "repair_mode" in failure:
+        _require("business_rule" in failure and failure["repair_mode"] in ("diagnostic", "spring"))
     if "business_rule" in failure:
         from . import source_repair
 

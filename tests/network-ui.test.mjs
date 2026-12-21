@@ -569,3 +569,114 @@ test("源码授权先说明可改范围与复验要求，四岗执行中保持�
   live.row.limited=true;
   assert.doesNotMatch(live.render(),/源码返修|方法体/);
 });
+
+function diagnostic(mode="diagnostic"){
+  const f=sourceHandoff();
+  f.row.repair_mode=mode;
+  for(const h of f.row.handoffs){
+    const files=h.source_edits.map(({path,method})=>({path,method,status:"passed",reason:"ok",failed:0,preserved:1,regressions:0}));
+    h.repair_rounds=[
+      {round:1,files:[{...files[0],status:"blocked",reason:"regression",failed:1,preserved:0,regressions:1},files[1]]},
+      {round:2,files:[files[0]]}
+    ];
+    if(mode==="spring")h.source_edits[0].chain=["entry",files[0].method];
+  }
+  return f;
+}
+
+test("纠正只重试前轮失败文件，研发核对方法，测试核对退化数和原通过用例",()=>{
+  for(const mode of ["diagnostic","spring"]){
+    const f=diagnostic(mode);
+    const r=f.render("engineering"),qa=f.render("qa");
+    assert.ok(f.command(approve));
+    assert.match(r,/联合通过/);
+    assert.match(r,/withinLimit\(\)/);
+    assert.equal(r.includes("entry() → withinLimit()"),mode==="spring");
+    for(const html of [r,qa]){
+      const stock=html.split('data-pn-repair="passed"')[1].split('data-pn-repair=')[0];
+      assert.equal((stock.match(/data-pn-file=/g)||[]).length,3);
+      assert.match(stock,/第 1 轮[\s\S]*?Policy.java[\s\S]*?退化 1[\s\S]*?第 2 轮[\s\S]*?Policy.java[\s\S]*?保留 1/);
+      assert.doesNotMatch(stock.split("</section>")[0],/Limit.java|Reminder.java|第 2 轮[\s\S]*Hold.java/);
+    }
+    assert.match(qa,/正式核验一致/);
+    for(const id of ["intake","product","qa"])assert.doesNotMatch(f.render(id),/entry\(|withinLimit\(/);
+    for(const id of ["intake","product"])assert.doesNotMatch(f.render(id),/data-pn-file=/);
+    f.row.limited=true;
+    assert.doesNotMatch(f.render("engineering"),/data-pn-file|诊断|退化|entry\(|withinLimit|Spring Boot/);
+  }
+});
+
+test("暂停时展示文件原因，无回放数据不误报已通过，不渲染提案或原始日志",()=>{
+  const f=diagnostic();
+  Object.assign(f.row,{phase:"blocked",receipts:[],skill:null});
+  f.row.trials.pop();
+  for(const h of f.row.handoffs){
+    const n=f.nodes.find(n=>n.project===h.project);
+    Object.assign(h,{stage:"blocked",next_role:"",source_edits:[],current_group:h.prior_group});
+    Object.assign(n,{group:n.prior_group,repair_status:"blocked"});
+    Object.assign(h.repair_rounds[1].files[0],{status:"blocked",reason:"missing_return",preserved:0,raw:"PRIVATE_REPLY"});
+  }
+  const html=f.render("engineering");
+  assert.match(html,/缺少返回值/);
+  assert.match(html,/暂停交接/);
+  assert.doesNotMatch(html,/联合通过|PRIVATE_REPLY|改写 2 个方法|批准并启用/);
+});
+
+test("诊断回执拒绝漏报、重复、越权、改写通过文件、伪造计数及不一致结论",()=>{
+  for(const change of [
+    h=>delete h.repair_rounds,h=>h.repair_rounds=[],(h,r)=>r.pop(),(h,r)=>r[1].round=3,
+    (h,r)=>r[1].files=null,(h,r)=>r[0].files[0]=null,(h,r)=>r[0].files.pop(),
+    (h,r)=>r[1].files.push(r[0].files[1]),(h,r)=>r[0].files[1]=r[0].files[0],
+    (h,r,d)=>d.path="Policy.java",(h,r,d)=>d.method="other",(h,r,d)=>d.reason="constructor",
+    (h,r,d)=>d.failed=0,(h,r,d)=>d.regressions=-1,(h,r,d)=>d.preserved="1",
+    (h,r,d)=>d.failed=3,(h,r,d)=>d.status="passed",h=>h.source_edits[0].chain=["<img>"],
+    (h,r)=>r[1].files[0].failed=1,(h,r,d)=>d.reason="syntax",(h,r,d)=>d.reason="scope",
+    (h,r,d)=>d.regressions=0,(h,r,d)=>d.reason="mismatch",
+    (h,r)=>r[1].files[0].preserved=0,h=>h.source_edits[0].chain=["entry","other"],
+    (h,r,d)=>r.splice(1,1,{round:2,files:[d]},{round:3,files:[d]},{round:4,files:r[1].files})
+  ]){
+    const f=diagnostic("spring"),h=f.row.handoffs[0],r=h.repair_rounds;
+    change(h,r,r[0].files[0]);
+    assert.equal(f.command(approve),undefined,String(change));
+    assert.doesNotMatch(f.render("engineering"),/联合通过|批准并启用|data-pn-file|withinLimit|<img>/,String(change));
+  }
+});
+
+test("授权前区分按文件诊断和 Spring Boot 跨方法，旧方案忽略新增诊断数据",()=>{
+  for(const mode of ["diagnostic","spring"]){
+    const f=fixture();
+    f.row.repair_mode=mode;
+    assert.ok(f.command(authorize));
+    const consent=f.render().split('data-network-action="authorize_project_network"')[0];
+    assert.ok(consent.includes(mode==="spring"?"Spring Boot":"诊断"));
+    assert.match(consent,/最多 3 轮/);
+    assert.match(consent,/仅重试未通过的文件/);
+    assert.doesNotMatch(consent,/Policy.java/);
+  }
+  for(const mode of ["source","candidate"]){
+    const f=diagnostic("spring");
+    f.row.repair_mode=mode;
+    assert.ok(f.command(approve));
+    assert.doesNotMatch(f.render("engineering"),/data-pn-file|entry\(|退化/);
+  }
+});
+
+test("第三轮仍仅纠正失败文件，等待开发时允许空回执并保留交接",()=>{
+  const f=diagnostic();
+  for(const h of f.row.handoffs){
+    const [first,last]=h.repair_rounds;
+    h.repair_rounds.push({...last,round:3});
+    last.files=[{...first.files[0],reason:"mismatch",regressions:0,preserved:1}];
+  }
+  assert.ok(f.command(approve));
+  assert.match(f.render(),/第 3 轮/);
+  Object.assign(f.row,{phase:"repairing",receipts:[],skill:null});
+  f.row.trials.pop();
+  for(const h of f.row.handoffs){
+    const n=f.nodes.find(n=>n.project===h.project);
+    Object.assign(h,{stage:"repair",next_role:"engineering",source_edits:[],current_group:h.prior_group,repair_rounds:[]});
+    Object.assign(n,{group:n.prior_group,repair_status:"queued"});
+  }
+  assert.match(f.render("engineering"),/等待返修/);
+  assert.doesNotMatch(f.render("engineering"),/data-pn-file|联合通过|第 3 轮/);
+});

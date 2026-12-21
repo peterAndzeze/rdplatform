@@ -417,6 +417,8 @@ function validRound(round,nodes){
       r.passed===same(r.expected,r.actual)) && round.passed===rows.every(r=>r.passed);
 }
 
+const sourceModes={source:"源码返修",diagnostic:"逐文件诊断",spring:"Spring Boot 跨方法返修"};
+const diagnosticMode=row=>row.repair_mode==="diagnostic" || row.repair_mode==="spring";
 const repairSteps={queued:"等待返修",running:"正在返修",submitted:"已提交",passed:"复验通过",blocked:"返修暂停"};
 const repairIds=row=>Array.isArray(row.repair_projects)?row.repair_projects:row.repair_project?[row.repair_project]:[];
 const hasRepair=n=>["prior_group","failed_cases","repair_status"].some(k=>Object.hasOwn(n,k));
@@ -469,10 +471,62 @@ function validSourceEdits(h,n){
       e.start_line>0 && e.end_line>=e.start_line);
 }
 
+const fileReasons={
+  ok:"回放通过",syntax:"语法错误",method:"目标方法不符",unchanged:"方法体未变更",scope:"超出授权范围",
+  mismatch:"回放值不符",overflow:"数值溢出",regression:"原通过用例退化",missing_return:"缺少返回值",
+  call:"方法调用不符合限制",literal:"使用了未授权的常量"
+};
+const maxRounds=3;
+const methodName=x=>typeof x==="string" && /^[A-Za-z_][A-Za-z_0-9]{0,63}$/.test(x);
+
+// A retry covers exactly the preceding round's blocked targets. A proposal can
+// fail before there is a commit, so the first round also binds the method name.
+function validDiagnostics(row,h,n,total){
+  const {repair_rounds:rounds,source_edits:edits}=h;
+  const paths=Object.values(n.paths);
+  if(!Array.isArray(rounds) || rounds.length>maxRounds || !Array.isArray(edits) || paths.length!==1 || n.approved!==true)return false;
+  const targets=new Map(edits.map(e=>[e.path,e.method])),baseline=new Map();
+  for(const edit of edits){
+    if(!Object.hasOwn(edit,"chain"))continue;
+    const names=list(edit.chain);
+    if(row.repair_mode!=="spring" || names.length<2 || names.length>8 || !unique(names) ||
+      !names.every(methodName) || names.at(-1)!==edit.method)return false;
+  }
+  let pending=new Set(paths[0]);
+  for(const [index,r] of rounds.entries()){
+    const files=list(r?.files);
+    if(r?.round!==index+1 || !pending.size || files.length!==pending.size)return false;
+    const blocked=new Set();
+    for(const f of files){
+      if(!pending.delete(f?.path) || !methodName(f.method) || targets.has(f.path) && targets.get(f.path)!==f.method ||
+        typeof f.reason!=="string" || !Object.hasOwn(fileReasons,f.reason) ||
+        ![f.failed,f.preserved,f.regressions].every(v=>Number.isSafeInteger(v) && v>=0) ||
+        f.regressions>f.failed || f.failed+f.preserved>total)return false;
+      targets.set(f.path,f.method);
+      if(f.status==="passed"){
+        if(f.reason!=="ok" || f.failed)return false;
+      }else{
+        if(f.status!=="blocked" || f.reason==="ok" ||
+          ["method","scope"].includes(f.reason) && index+1<rounds.length ||
+          (f.reason==="regression")!==(f.regressions>0))return false;
+        blocked.add(f.path);
+      }
+      if(["ok","mismatch","regression","unchanged"].includes(f.reason)){
+        const count=f.preserved+f.regressions;
+        if(f.reason==="mismatch" && !f.failed || baseline.has(f.path) && baseline.get(f.path)!==count)return false;
+        baseline.set(f.path,count);
+      }else if(f.failed || f.preserved)return false;
+    }
+    pending=blocked;
+  }
+  if(edits.length)return !pending.size;
+  return !["verified","review","recheck"].includes(h.stage);
+}
+
 // Bind the team handoff to the same projection as the diff. Older projections
 // without handoffs still have their own receipt and authorization checks.
 function validHandoffs(row){
-  if(!Object.hasOwn(row,"handoffs"))return true;
+  if(!Object.hasOwn(row,"handoffs"))return !diagnosticMode(row) || !repairIds(row).length;
   const {handoffs}=row;
   if(!Array.isArray(handoffs))return false;
   if(!handoffs.length)return !repairIds(row).length;
@@ -481,7 +535,8 @@ function validHandoffs(row){
     !unique(handoffs.map(h=>h?.project)))return false;
   return handoffs.every(h=>{
     const i=row.nodes.findIndex(n=>n.project===h?.project),n=row.nodes[i];
-    if(!n || !ids.includes(n.project) || !n.approved || !validSourceEdits(h,n))return false;
+    if(!n || !ids.includes(n.project) || !n.approved || !validSourceEdits(h,n) ||
+      diagnosticMode(row) && !validDiagnostics(row,h,n,first.results.length))return false;
     const failed=misses(first,i);
     const recipients={repair:["engineering"],recheck:["qa"],review:["qa",""],
       verified:["product",""],blocked:[""],stale:[""]};
@@ -507,7 +562,7 @@ function networkProjection(view,ctx,index){
   const local=parts.find(p=>p?.project.id===row.side);
   if(!local || local.req.id!==view.requirement || parts.some(p=>!p?.run))return;
   let phase=row.limited?"limited":row.phase;
-  if(!row.limited && (![undefined,"candidate","source"].includes(row.repair_mode) ||
+  if(!row.limited && (![undefined,"candidate",...Object.keys(sourceModes)].includes(row.repair_mode) ||
       !Object.hasOwn(networkPhases,phase) || !validNetwork(nodes,parts) || !validHandoffs(row) ||
       phase==="passed" && !verifiedNetwork(row,parts)))phase="stale";
   const can=verb=>{
@@ -576,10 +631,31 @@ function handoffLabel(h){
   return next[h.next_role] || "等待核验";
 }
 
-function methodLocations(edits,esc){
+function fileDiagnostics(rounds,engineering,esc){
+  if(!rounds.length)return "";
+  return `<section class="pn-diagnostics" aria-label="文件诊断">
+    <h4>文件诊断 <span>${rounds.length} 轮</span></h4>
+    ${rounds.map(({round,files})=>{
+      const blocked=files.filter(f=>f.status==="blocked");
+      const passed=files.filter(f=>f.status==="passed");
+      return `<div class="pn-round">
+        <div><b>第 ${round} 轮</b><span>${round===1?"首轮检查":"纠正复查"} · ${passed.length}/${files.length} 通过</span></div>
+        <ul>${[...blocked,...passed].map(f=>{
+          const replayed=f.status==="passed" || f.failed || f.preserved;
+          return `<li data-pn-file="${f.status}">
+            <div><code>${esc(f.path)}</code>${engineering?`<span>${esc(f.method)}()</span>`:""}</div>
+            <strong>${fileReasons[f.reason]}</strong>
+            <div class="pn-counts">${replayed?`<span>失败 ${f.failed}</span><span>保留 ${f.preserved}</span><span>退化 ${f.regressions}</span>`:"无回放结果"}</div>
+          </li>`;
+        }).join("")}</ul></div>`;
+    }).join("")}
+  </section>`;
+}
+
+function methodLocations(edits,esc,spring){
   return `<div class="pn-locations">
     <b>方法定位 · 原文件</b><ul>${edits.map(e=>`<li data-pn-source="${esc(e.path)}">
-      <code>${esc(e.path)}</code><span>${esc(e.method)}()</span>
+      <code>${esc(e.path)}</code><span>${spring && e.chain?esc(e.chain.map(m=>m+"()").join(" → ")):esc(e.method)+"()"}</span>
       <small>第 ${e.start_line===e.end_line?e.start_line:e.start_line+"–"+e.end_line} 行</small>
     </li>`).join("")}</ul></div>`;
 }
@@ -629,7 +705,9 @@ function repairBreakdown(item,ctx,esc){
       product:[req.title+" · v"+n.version,clause].filter(Boolean).join(" · "),
       engineering:edits.length?"":"授权文件 · "+n.paths[repo].join("、")
     }[ctx.role.id];
-    const locations=ctx.role.id==="engineering" && edits.length?methodLocations(edits,esc):"";
+    const locations=ctx.role.id==="engineering" && edits.length?methodLocations(edits,esc,row.repair_mode==="spring"):"";
+    const rounds=diagnosticMode(row)?list(h?.repair_rounds):[];
+    const diagnostics=["qa","engineering"].includes(ctx.role.id)?fileDiagnostics(rounds,ctx.role.id==="engineering",esc):"";
     const controls=ctx.role.id==="qa"?preservedChecks(first,retry,final,i,esc):"";
     const handoff=h?`<span class="pn-handoff" data-pn-handoff="${h.stage}">
       测试 → 研发 <strong>${handoffLabel(h)}</strong></span>`:"";
@@ -652,7 +730,8 @@ function repairBreakdown(item,ctx,esc){
     });
     return `<details class="pn-repair" data-pn-repair="${stage}">
       <summary><span class="pn-identity"><b>${esc(project.name)}</b>${esc(repo)} · ${esc(n.criterion)}
-          ${edits.length?`<span class="pn-edit-count">改写 ${edits.length} 个方法</span>`:""}</span>
+          ${edits.length?`<span class="pn-edit-count">改写 ${edits.length} 个方法</span>`:""}
+          ${rounds.length?`<span>${rounds.length} 轮诊断</span>`:""}</span>
         <span class="pn-issue">${failed.length} 项差异</span><span class="pn-step">${repairSteps[stage]}</span>
         ${handoff || `<span class="pn-groups">${esc(prior.slice(0,12))} → ${changed?esc(n.group.slice(0,12)):"待提交"}</span>`}
       </summary>
@@ -660,7 +739,7 @@ function repairBreakdown(item,ctx,esc){
         <div>${criterionLink(req,n,run,n.criterion,esc)}
           <a href="${route("delivery",run.key,"section","workflow")}">${esc(project.name)}返修记录 ↗</a></div>
         ${h?`<span class="pn-groups">提交组 ${esc(prior.slice(0,12))} → ${changed?esc(n.group.slice(0,12)):"待提交"}</span>`:""}
-        ${subject?`<p class="pn-brief">${esc(subject)}</p>`:""}${locations}${evidence}${compactDiff(samples)}${controls}
+        ${subject?`<p class="pn-brief">${esc(subject)}</p>`:""}${diagnostics}${locations}${evidence}${compactDiff(samples)}${controls}
       </div></details>`;
   }).join("");
   return `<div class="pn-impact">
@@ -702,11 +781,13 @@ function networkLog(item,esc,trial){
       </section>`;
     }).reverse().join("")}</details>`;
 }
-function networkButton(verb,local,esc,source){
+function networkButton(verb,local,esc,mode){
   const [title,label,guide]=networkActions[verb];
   const scope=verb==="authorize_project_network"?Object.entries(local.row.paths)
     .map(([name,paths])=>`<code>${esc(name)} / ${esc(paths.join("、"))}</code>`).join(""):"";
-  const terms=source && scope?"仅可改写授权文件内实测定位到的方法体。保留原通过用例，提交后须重新复验。":guide;
+  const terms=scope && ["spring","diagnostic"].includes(mode)?
+    `仅可改写授权文件内实测定位到的方法体。按文件诊断，最多 ${maxRounds} 轮，仅重试未通过的文件。保留原通过用例，提交后须重新复验。`:
+    mode==="source" && scope?"仅可改写授权文件内实测定位到的方法体。保留原通过用例，提交后须重新复验。":guide;
   return `<details><summary class="btn small${["authorize_project_network","approve_network_skill"].includes(verb)?" primary":""}">${title}</summary>
     <div class="pn-confirm"><div><b>${esc(local.project.name)} · v${esc(local.row.version)}</b>${scope}</div>
     <p>${esc(terms)}</p><button type="button" class="btn small primary" data-network-action="${verb}">${label}</button></div></details>`;
@@ -729,6 +810,10 @@ function networkCard(view,ctx,index,esc){
     guide.engineering=passed?"查看返修记录，核对变更文件和提交组。":"按失败输入定位问题，只改授权文件，保留原通过用例。";
     guide.qa=passed?"核对返修后与正式核验结果，检查原通过用例。":"按原输入复验各责任仓，确认修复未影响其他用例。";
   }
+  if(active && diagnosticMode(row) && list(row.handoffs).some(h=>h.repair_rounds.length)){
+    guide.engineering="展开责任仓，对照每轮诊断与原文件，核对纠正范围。";
+    guide.qa="按文件核对失败与退化数量，再对照原通过用例和正式核验结果。";
+  }
   const actions=Object.keys(networkActions).filter(can);
   const skills={review:"待审批",active:"已启用",rolled_back:"已回退"};
   const s=(active || can("rollback_network_skill")) && row.skill;
@@ -737,7 +822,7 @@ function networkCard(view,ctx,index,esc){
     <p>${esc(s.guidance)}</p>
     <span>失败 ${esc(s.failures)} · 成功 ${esc(s.successes)} · 复用 ${esc(s.uses)} 次</span></div>`:"";
   const signing=can("authorize_project_network");
-  const source=row.repair_mode==="source";
+  const mode=Object.hasOwn(sourceModes,row.repair_mode)?sourceModes[row.repair_mode]:"";
   const ready=phase==="review" && parts.every(currentGroup);
   const headline=signing?"待本项目授权":ready?"待正式核验":networkPhases[phase];
   const note=signing?item.local.project.name+"待授权。请先核对本项目可修改的文件。":
@@ -748,12 +833,12 @@ function networkCard(view,ctx,index,esc){
       passed:"正式核验已通过，上线仍需各项目确认。"}[phase] ?? "数字员工按授权执行，进度会自动更新。");
   return `<section class="card pr-pair pn-card" data-project-network="${index}" data-pn-phase="${phase}" tabindex="-1" aria-label="多项目协同">
     <header>${peerIcon}<h3>多项目协同</h3><b role="status">${headline}</b></header>
-    ${active?`<div class="pn-guide"><b>${parts.length} 个项目 · ${parts.filter(p=>p.row.approved).length} 已授权 · 本机 Qwen${source?' <span class="pn-edit-count">源码返修</span>':""}</b>
+    ${active?`<div class="pn-guide"><b>${parts.length} 个项目 · ${parts.filter(p=>p.row.approved).length} 已授权 · 本机 Qwen${mode?` <span class="pn-edit-count">${mode}</span>`:""}</b>
       <p data-pn-guide>${guide[ctx.role.id] || ""}</p></div>`:""}
     ${active?repairBreakdown(item,ctx,esc):""}
     ${skill}
     <footer><p role="status" aria-live="polite">${esc(note)}</p><div class="pr-actions">
-    ${actions.map(a=>networkButton(a,item.local,esc,source)).join("")}</div></footer>
+    ${actions.map(a=>networkButton(a,item.local,esc,row.repair_mode)).join("")}</div></footer>
     ${phase==="stale"?"":networkGraph(item,ctx,esc)}
     ${active?networkLog(item,esc,true)+networkLog(item,esc,false):""}
   </section>`;

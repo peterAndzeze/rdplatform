@@ -510,3 +510,23 @@ class NetworkTests(TestCase):
         with self.app.store.transaction() as db:
             plan = self.app.store.load(db, self.owner.workspace)["project_networks"][key]
             self.assertFalse(any("business_rule" in n for n in plan["nodes"]))
+
+    def test_diagnostic_mode_bound_to_authorization(self):
+        self.check_mode("diagnostic")
+
+    def test_spring_mode_bound_to_authorization(self):
+        self.check_mode("spring")
+
+    def check_mode(self, mode):
+        from rdplatform import project_network
+
+        key = self.register(repair_mode=mode)
+        self.assertEqual(self.panel()["repair_mode"], mode)
+        with self.app.store.transaction() as db:
+            state = self.app.store.load(db, self.owner.workspace)
+            plan = state[project_network.LEDGER][key]
+            self.assertTrue(project_network.valid(db, state, plan))
+            plan["nodes"][0]["repair_mode"] = "source"
+            self.assertFalse(project_network.valid(db, state, plan))
+        self.submit()
+        self.submit(action="cancel_project_network")

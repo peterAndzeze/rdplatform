@@ -214,6 +214,7 @@ def _failure(state, plan, original=None, *, project=None):
         script_sha256=digest([plan["cases"], plan["adapter"]]),
         parameters=plan["parameters"],
         skill=advice,
+        **({"repair_mode": n["repair_mode"]} if "repair_mode" in n else {}),
         **({"business_rule": n["business_rule"]} if "business_rule" in n else {}),
     )
 

@@ -216,6 +216,7 @@ class _RPCRepair(development.Development):
             proposal, call = network_patch.propose(model, failure, files, authorize)
             if "business_rule" in failure:
                 self.source_edits = call["source_edits"]
+                self.diagnostics = {k:call[k] for k in ("repair_calls","repair_rounds") if k in call}
             return proposal, call
         return propose(model, failure, files[failure["path"]], authorize)
 
@@ -245,10 +246,13 @@ def execute(engine, workspace, snapshot, lock_fds, is_current, candidate_write):
                                                 None, None)
     except development.RepairPatchError as error:
         return {"repositories": [], "error": str(error),
+                "failure_sha256": failure["digest"],
                 "model_receipt": {**(error.model_receipt or {}), "repo": task["repo"]}}
     receipt.update(patch_mode=failure["failure_kind"], failure_sha256=failure["digest"])
     # This worker is private to one execution. Publish only after the original
     # Git write fence and the repository check have accepted the commit.
+    if "repair_mode" in failure:
+        receipt.update(worker.diagnostics)
     if receipt.get("commit") and "business_rule" in failure:
         receipt["source_edits"] = worker.source_edits
     if skill := failure.get("skill"):

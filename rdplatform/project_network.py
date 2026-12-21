@@ -155,13 +155,13 @@ def _business_rule(source, criterion):
 
 
 def _install(db, platform, workspace, product, nodes, cases, parameters, adapter, repair_mode="candidate"):
-    check(repair_mode in ("candidate", "source"))
+    check(repair_mode in ("candidate", "source", "diagnostic", "spring"))
     state = platform.store.load(db, workspace)
     check(state and product in state.get("product_teams", {}))
     levels = _topology(nodes)
     _contract(nodes, cases, parameters)
     identity = [workspace, product, nodes, cases, parameters, adapter]
-    if repair_mode == "source":
+    if repair_mode != "candidate":
         identity.append(repair_mode)
     key = digest(identity)
     plans = state.setdefault(LEDGER, {})
@@ -169,10 +169,12 @@ def _install(db, platform, workspace, product, nodes, cases, parameters, adapter
         check(plans[key].get("enabled"), "采集授权已失效，需为新版本登记计划")
         return key
     parts = [_node(db, state, state["product_teams"][product], n, levels[n["project"]]) for n in nodes]
-    if repair_mode == "source":
+    if repair_mode != "candidate":
         for part in parts:
             revision = state["requirements"][part["requirement"]]["revisions"][-1]
             part["business_rule"] = _business_rule(revision["source"], part["criterion"])
+            if repair_mode != "source":
+                part["repair_mode"] = repair_mode
     plan = dict(
         id=key,
         product=product,
@@ -304,8 +306,23 @@ def _handoffs(state, plan, phase, nodes, skill):
                 and stage_result.get("failure_sha256") == first["digest"]
                 and stage_result.get("commit") in {c["commit"] for c in fixed["commits"]}):
             source_edits = stage_result.get("source_edits", [])
+        diagnostics = {}
+        if failure.get("repair_mode") in ("diagnostic", "spring"):
+            rounds = []
+            if (failure.get("digest") == first["digest"] == stage_result.get("failure_sha256")
+                    and (repair.get("prior_group") or {}).get("id") == n["prior_group"]
+                    and phase != "stale"):
+                if source_edits:
+                    rounds = stage_result.get("repair_rounds", [])
+                elif stage_result.get("error") and n["group"] == n["prior_group"]:
+                    rounds = (stage_result.get("model_receipt") or {}).get("repair_rounds", [])
+                elif stage_result.get("check", {}).get("returncode") and n["group"] == n["prior_group"]:
+                    rounds = stage_result.get("repair_rounds", [])
+            diagnostics["repair_rounds"] = rounds
+        elif plan["nodes"][i].get("repair_mode"):
+            diagnostics["repair_rounds"] = []
         rows.append(dict(
-            source_edits=source_edits,
+            source_edits=source_edits, **diagnostics,
             project=n["project"], criterion=n["criterion"], run=n["run"],
             from_role="qa",to_role="engineering", next_role=role,stage=stage,
             failed_cases=failed, preserved_cases=preserved, prior_group=n["prior_group"],
@@ -370,7 +387,7 @@ def _public(db, state, actor, plan, side):
         reason=reason if full else "",
         limited=not full,
         parameters=plan["parameters"] if full else [],
-        repair_mode="source" if "business_rule" in own else "candidate",
+        repair_mode=own.get("repair_mode", "source" if "business_rule" in own else "candidate"),
         nodes=nodes,
         skill=skill,
         actions=actions,

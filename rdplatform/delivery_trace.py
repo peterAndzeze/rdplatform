@@ -85,6 +85,8 @@ def models(state, run, actor, receipt):
     for row in repositories:
         model = row.get("model") or configured
         repo = row.get("repo") or ""
+        for attempt in row.get("repair_calls", [])[:-1]:
+            _model(state, run, actor, model, repo, attempt.get("request"), "rejected", attempt)
         if row.get("truncated_request"):
             _model(state, run, actor, model, repo, row["truncated_request"], "truncated", row.get("truncation") or {})
         if request := row.get("request"):
