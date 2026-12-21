@@ -8,6 +8,8 @@ from .domain import PlatformError
 from .network_patch import _require
 
 MAX_ROUNDS = 3
+_GUIDED = ("guided", "adaptive")
+_RECOVER = ("adaptive", "proxy")
 
 
 def _context(source, site, rows):
@@ -104,13 +106,59 @@ def _limit_context(info, source, site, bound, observed, goals):
     return data
 
 
+def _result_prefix(site, rows):
+    """Isolate the already verified arithmetic when the only discrepancy is at zero."""
+    match, _, tokens, args, col = site
+    if (match[1] != "int" or tokens.count("return") != 1 or "if" in tokens
+            or "result" in tokens or "result" in args[0]):
+        return
+    pairs = [(r["actual"][col], r["expected"][col]) for r in rows]
+    if not (any(x < 0 for x, _ in pairs) and any(x > 0 for x, _ in pairs)
+            and any(all(y == limit(x, 0) for x, y in pairs) for limit in (min, max))):
+        return
+    i = tokens.index("return")
+    # Keep the original calculation. Only the model supplies the new return statement.
+    return " ".join([*tokens[:i], "int", "result", "=", *tokens[i+1:]])
+
+
+def _result_context(site, rows, note):
+    match, _, _, _, col = site
+    info = dict(method=match[2], returns="int", parameters=["result"])
+    for label, failed in (("fix", True), ("preserve", False)):
+        # Use the measured sign buckets, not sample magnitudes that may be
+        # mistaken for authorized literals. This is only a model hint.
+        signs = ("负数", "零", "正数")
+        info[label] = sorted({signs[(x > 0) - (x < 0) + 1] + ("变为零" if failed else "保持原值")
+                              for r in rows if ((x := r["actual"][col]) != r["expected"][col]) == failed})
+    if note:
+        info["feedback"] = dict(reason="不允许非零常量。" if note["reason"] == _HINT["literal"] else note["reason"])
+    return info
+
+
+def truncated(sites, pending):
+    """No part of a length-limited message can establish a passing file."""
+    summary, feedback = [], {}
+    for path in sorted(pending):
+        summary.append(dict(path=path, method=sites[path][0][2], status="blocked", reason="truncated",
+                            failed=0, preserved=0, regressions=0))
+        feedback[path] = dict(reason="上轮输出截断，请重新生成精简的完整方法体。", errors=[],
+                              truncated=True)
+    return summary, feedback
+
+
 def request(model, failure, files, sites, feedback):
     pending = feedback.keys() if feedback else sites.keys()
-    targets = {}
+    targets, expressions = {}, {}
     for path in sorted(pending):
+        if failure["repair_mode"] == "adaptive" and _result_prefix(sites[path], failure["examples"]):
+            targets[path] = _result_context(sites[path], failure["examples"], feedback.get(path))
+            continue
         info = _context(files[path], sites[path], failure["examples"])
-        if failure["repair_mode"] in ("spring", "beans"):
-            from .spring_repair import origins
+        if failure["repair_mode"] in ("spring", "beans", "proxy"):
+            if failure["repair_mode"] == "proxy":
+                from .proxy_repair import origins
+            else:
+                from .spring_repair import origins
             info["origins"] = origins(files[path])
             if info["returns"] == "int":
                 _, _, _, args, col = sites[path]
@@ -124,7 +172,7 @@ def request(model, failure, files, sites, feedback):
             if "boundary" in info:
                 original = info.pop("original")
                 info["keep"] = re.findall(r"\b[A-Za-z_]\w*\s*(?:>=?|<=?|==|!=)\s*0\b", original)
-                if failure["repair_mode"] in ("spring", "beans"):
+                if failure["repair_mode"] in ("spring", "beans", "proxy"):
                     # Delegate arguments already include the upstream transformations.
                     info["original"] = original
                     info["focus"] = java._diagnosis(files[path], sites[path], failure["examples"])["failed_boundary"]
@@ -135,7 +183,7 @@ def request(model, failure, files, sites, feedback):
             _, _, _, args, col = sites[path]
             goals = [r["expected"][col] for r in failure["examples"]]
             factors = factor_evidence(args, goals)
-            if failure["repair_mode"] == "guided":
+            if failure["repair_mode"] in _GUIDED:
                 observed = [r["actual"][col] for r in failure["examples"]]
                 bound = bound_evidence(args, observed, goals)
                 if bound:
@@ -145,9 +193,16 @@ def request(model, failure, files, sites, feedback):
                     factors = sample_factors(args, goals)
             if feedback and 2 <= len(factors) < len(args[0]) and can_project(args, goals, factors):
                 info = _project(info, args, failure["examples"], col, factors)
+                if (failure["repair_mode"] in _RECOVER and len(factors) == 2
+                        and factors == factor_evidence(args, goals)):
+                    info["evidence"] = "两个参数各自单独为零时结果为零，非零时都能整除期望值。只做算术试算，不重做资格判断。"
+                    if info["feedback"]["reason"] == _HINT["literal"]:
+                        info["feedback"]["reason"] = "不要新增常量。"
+                    operand = "(" + "|".join(factors) + ")"
+                    expressions[path] = f"^return {operand} [+*-] {operand};$"
             elif len(factors) >= 2:
                 info["evidence"] = "实测中这些参数各自为零时结果为零，非零时都能整除期望值：" + ", ".join(factors)
-                if failure["repair_mode"] == "guided":
+                if failure["repair_mode"] in _GUIDED:
                     info["evidence"] = "这组输入在非零样本中均能整除期望值。请结合业务规则核实。"
                 info["focus_parameters"] = factors
                 info.pop("origins", None)
@@ -161,12 +216,12 @@ def request(model, failure, files, sites, feedback):
         "布尔判断按照业务规则重写，注意达到、不超过均包括相等情况，超过则不含相等。"
         "金额独立试算，任何不计费的参数一律不得出现在表达式中，既不加也不减。只写一行return语句。"
     )
-    if failure["repair_mode"] in ("spring", "beans"):
+    if failure["repair_mode"] in ("spring", "beans", "proxy"):
         body["messages"][0]["content"] += (
             "origins说明参数在上游的名字，只用叶方法形参。zero_examples列出实测中某个参数单独为零时结果为零的情况。"
             "核对各个输入对应的业务含义。资格判断与计算分开。"
         )
-    if failure["repair_mode"] == "guided":
+    if failure["repair_mode"] in _GUIDED:
         if any("limit_parameter" in t for t in targets.values()):
             body["messages"][0]["content"] += (
                 "preserved_declaration是系统保留的已有局部变量定义，直接使用局部变量名。"
@@ -179,18 +234,44 @@ def request(model, failure, files, sites, feedback):
             )
     if any("focus_parameters" in t for t in targets.values()):
         body["messages"][0]["content"] += "对于带focus_parameters的计算，优先只用其中的参数直接计算结果，其他参数与该计算无关时不要写入。"
-    if failure["repair_mode"] == "guided" and all("preserved_declaration" in t for t in targets.values()):
+    if failure["repair_mode"] in _GUIDED and all("preserved_declaration" in t for t in targets.values()):
         body["messages"][0]["content"] = (
             "只修复当前整数方法的最后一行，业务中的其他判断与此计算无关。method 填原方法名。"
             "局部变量已声明。body 使用 return 条件 ? 值 : 值; 只允许 parameters 列出的标识符。"
             "用这两个变量直接比较并取值，不要调用函数，不要引入常量。逐条检查 fix 和 preserve。"
         )
+    if expressions:
+        body["messages"][0]["content"] += "同时满足零值和整除证据的双参数计算，只用这两个变量和一个算术运算符。"
+    if failure["repair_mode"] == "adaptive" and any(_result_prefix(sites[p], failure["examples"]) for p in targets):
+        # Constrain syntax only. Both orientations, all comparisons and both
+        # branches remain decisions for the model. Never share a per-file schema.
+        operand = "(result|0)"
+        pattern = f"^return {operand} (<=|>=|==|!=|<|>) {operand} [?] {operand} : {operand};$"
+        for path in targets:
+            if _result_prefix(sites[path], failure["examples"]):
+                expressions[path] = pattern
+        if all(_result_prefix(sites[p], failure["examples"]) for p in targets):
+            body["messages"][0]["content"] = (
+                "只修复整数结果的边界。原计算结果保存在局部变量 result 中，已由系统声明。"
+                "method 复制原方法名。body 只写一条 return 条件 ? 值 : 值; "
+                "只允许局部变量 result 和整数 0，不调用函数。fix 和 preserve 是对所有实测样本按正负号的汇总。"
+            )
+        else:
+            body["messages"][0]["content"] += (
+                "参数只有 result 时，原计算已经完成，直接按样本对 result 和 0 做三元判断。"
+            )
+    fields = body["response_format"]["json_schema"]["schema"]["properties"]
+    for path, pattern in expressions.items():
+        props = fields[path]["properties"]
+        fields[path] = dict(fields[path], properties={**props, "body": dict(type="string", pattern=pattern)})
+    if any(note.get("truncated") for note in feedback.values()):
+        body["messages"][0]["content"] += "前次超长已作废。从头输出全部指定项，每项仅一条简短 return，不嵌套、不重复。"
     return body
 
 
 def complete(files, sites, failure, answers):
     """Keep a verified local declaration when Qwen edits only the trailing return."""
-    if failure.get("repair_mode") != "guided" or not isinstance(answers, dict):
+    if failure.get("repair_mode") not in _GUIDED or not isinstance(answers, dict):
         return answers
     out = dict(answers)
     for path, answer in answers.items():
@@ -200,6 +281,11 @@ def complete(files, sites, failure, answers):
         match, _, _, args, col = sites[path]
         if match[1] != "int":
             continue
+        if failure["repair_mode"] == "adaptive":
+            prefix = _result_prefix(sites[path], failure["examples"])
+            if prefix:
+                out[path] = dict(answer, body=prefix + " " + answer["body"])
+                continue
         observed = [r["actual"][col] for r in failure["examples"]]
         goals = [r["expected"][col] for r in failure["examples"]]
         bound = bound_evidence(args, observed, goals)
@@ -290,6 +376,14 @@ def propose(model, failure, files, authorize, sites):
             _, call = development._local_repair_response(reply)
         except development.RepairPatchError as exc:
             call = exc.model_receipt or {}
+            if failure["repair_mode"] in _RECOVER and call.get("finish_reason") == "length":
+                calls.append(dict(call, elapsed_ms=elapsed))
+                summary, feedback = truncated(sites, feedback or sites)
+                rounds.append(dict(round=attempt, files=summary))
+                if attempt < MAX_ROUNDS:
+                    continue
+                exc.model_receipt = dict(call, repair_rounds=rounds, repair_calls=calls)
+                raise
             exc.model_receipt = dict(call, repair_rounds=rounds, repair_calls=calls + [dict(call, elapsed_ms=elapsed)])
             raise
         calls.append(dict(call, elapsed_ms=elapsed))

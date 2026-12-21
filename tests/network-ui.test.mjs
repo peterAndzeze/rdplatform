@@ -800,3 +800,162 @@ test("跨 Bean 拒绝过长链、重复进入只读类及未经授权的目录",
     assert.doesNotMatch(f.render("engineering"),/只读调用方|Caller.java/);
   }
 });
+
+function proxyFixture(start=false){
+  const f=start?fixture():diagnostic("proxy");
+  f.row.repair_mode="proxy";
+  const routes={};
+  const file=name=>"src/main/java/"+name.replaceAll(".","/")+".java";
+  for(const n of f.nodes){
+    const h=f.row.handoffs?.find(h=>h.project===n.project);
+    const readers=[];
+    routes[n.project]={};
+    n.paths[n.project]=n.paths[n.project].map((original,i)=>{
+      const type=original.slice(0,-5);
+      const project="rd."+n.project+".";
+      const route={caller:project+"app."+type+"Facade",interface:project+"api."+type+"Query",
+        method:"estimate",target:project+"impl."+type,proxy:i?"spring-cglib":"jdk",alternatives:[project+"other."+type+"Preview"]};
+      readers.push(...[route.caller,route.interface,...route.alternatives].map(file));
+      const path=file(route.target);
+      routes[n.project][path]=route;
+      if(h){
+        const e=h.source_edits.find(e=>e.path===original);
+        Object.assign(e,{route:{...route},path,chain:[route.caller+".apply",route.target+".estimate",route.target+"."+e.method]});
+        for(const r of h.repair_rounds)for(const item of r.files)if(item.path===original)item.path=path;
+      }
+      return path;
+    });
+    n.bean_paths=readers.sort();
+  }
+  for(const trial of [...f.row.trials,...f.row.receipts])trial.routes=structuredClone(routes);
+  return f;
+}
+
+test("动态代理签署只展示本项目读写范围，实测后研发可查接口、命中实现和备选实现",()=>{
+  const before=proxyFixture(true);
+  assert.ok(before.command(authorize));
+  const scope=before.render().split('data-network-action="authorize_project_network"')[0];
+  assert.match(scope,/可写文件[\s\S]*Limit.java[\s\S]*只读[\s\S]*LimitQuery.java[\s\S]*LimitPreview.java/);
+  assert.doesNotMatch(scope,/Policy.java|实际执行/);
+  const f=proxyFixture();
+  assert.ok(f.command(approve));
+  const block=id=>f.render(id).split('data-pn-repair="passed"')[1].split('data-pn-repair=')[0];
+  const eng=block("engineering");
+  assert.match(eng,/JDK 动态代理/);
+  assert.match(eng,/CGLIB/);
+  for(const label of ["rd.stock.app.PolicyFacade.apply()","rd.stock.api.PolicyQuery.estimate()",
+    "rd.stock.impl.Policy.withinLimit()","rd.stock.other.PolicyPreview","第 5–13 行"])assert.ok(eng.includes(label),label);
+  assert.doesNotMatch(eng,/LimitQuery|notify/);
+  assert.match(block("qa"),/1\/1 保留/);
+  for(const role of ["qa","intake","product"])assert.doesNotMatch(block(role),/withinLimit|rd\.stock|CGLIB/);
+  f.row.limited=true;
+  assert.doesNotMatch(f.render("engineering"),/data-pn-source|PolicyFacade|LimitQuery|CGLIB|JDK 动态代理/);
+});
+
+test("拒绝错包同名实现、不符的代理绑定、越权读写及复验时目标漂移",()=>{
+  for(const change of [
+    (e,n)=>n.bean_paths.push(e.path),(_,n)=>n.bean_paths=n.bean_paths.map(p=>p.replace("other","foreign")).sort(),
+    (_,n)=>n.bean_paths=n.bean_paths.map(p=>p.replace("src/main","foreign/main")),
+    e=>delete e.route,e=>e.route.target="rd.other.impl.Limit",e=>e.route.proxy="unknown",e=>e.route.alternatives=[],
+    e=>e.route.alternatives=[e.route.target],e=>e.route.alternatives=[e.route.caller],
+    e=>e.route.caller="rd.foreign.app.LimitFacade",e=>e.route.method="different",
+    e=>e.chain[0]="rd.notify.other.LimitPreview.apply",e=>e.chain[1]="rd.notify.api.LimitQuery.estimate",
+    e=>e.chain[1]="rd.notify.impl.Limit.different",e=>e.chain.push("rd.notify.impl.Limit.other"),
+    (e,n,row)=>delete row.trials[0].routes,(e,n,row)=>delete row.receipts[0].routes[n.project][e.path],
+    (e,n,row)=>row.trials[1].routes[n.project][e.path].proxy="direct",
+    (e,n,row)=>row.receipts[0].routes[n.project][e.path].target=e.route.alternatives[0],
+    (e,n,row)=>{e.route.interface="rd.unowned.api.Policy";
+      for(const r of [...row.trials,...row.receipts])r.routes[n.project][e.path].interface=e.route.interface}
+  ]){
+    const f=proxyFixture();
+    change(f.row.handoffs[0].source_edits[0],f.here,f.row);
+    assert.equal(f.command(approve),undefined,String(change));
+    assert.doesNotMatch(f.render("engineering"),/联合通过|data-pn-source|批准并启用|rd\.unowned/,String(change));
+  }
+});
+
+function truncated(mode="adaptive"){
+  const f=mode==="proxy"?proxyFixture():diagnostic(mode);
+  const h=f.row.handoffs[0],r=h.repair_rounds;
+  const [file]=r[1].files;
+  r[1]={round:2,files:[{...file,status:"blocked",reason:"truncated",preserved:0,body:"PRIVATE_TRUNCATED_OUTPUT"}]};
+  r.push({round:3,files:[file]});
+  return f;
+}
+
+test("截断轮整批丢弃，后续只复查未通过文件，不把截断计为回放成功或展示半截源码",()=>{
+  for(const mode of ["adaptive","proxy"]){
+    const f=truncated(mode);
+    assert.ok(f.command(approve));
+    for(const role of ["engineering","qa"]){
+      const html=f.render(role);
+      assert.match(html,/第 2 轮[\s\S]*输出截断[\s\S]*无回放结果[\s\S]*第 3 轮/);
+      assert.match(html,/已重新生成/);
+      assert.doesNotMatch(html,/PRIVATE_TRUNCATED_OUTPUT/);
+    }
+  }
+  for(const mode of ["guided","beans","diagnostic","spring"]){
+    assert.equal(truncated(mode).command(approve),undefined);
+  }
+});
+
+test("截断后仍失败或授权失效不展示已恢复，拒绝伪造截断轮、通过计数和复验覆盖",()=>{
+  const f=truncated(),h=f.row.handoffs[0];
+  Object.assign(f.row,{phase:"blocked",receipts:[],skill:null});
+  f.row.trials.pop();
+  for(const item of f.row.handoffs){
+    const n=f.nodes.find(n=>n.project===item.project);
+    Object.assign(item,{stage:"blocked",next_role:"",source_edits:[],current_group:item.prior_group});
+    Object.assign(n,{group:n.prior_group,repair_status:"blocked"});
+    item.repair_rounds.pop();
+  }
+  assert.match(f.render("engineering"),/输出截断/);
+  assert.doesNotMatch(f.render("engineering"),/已重新生成|联合通过|文件已纠正|PRIVATE_TRUNCATED_OUTPUT/);
+  h.repair_rounds[1].files[0].failed=1;
+  assert.doesNotMatch(f.render("engineering"),/输出截断/);
+  for(const alter of [
+    r=>r[1].files[0].preserved=1,r=>r[1].files[0].status="passed",r=>r[1].files[0].path="Other.java",
+    r=>r.pop(),r=>r[2].files.push(r[0].files[1]),r=>r[0].files[0]={...r[1].files[0]}
+  ]){
+    const f=truncated();
+    alter(f.row.handoffs[0].repair_rounds);
+    assert.equal(f.command(approve),undefined,String(alter));
+  }
+});
+
+test("接口绑定按阶段复核，测试岗位可见逐轮一致性，尚未复验不显示通过",()=>{
+  const f=proxyFixture();
+  assert.match(f.render("qa"),/接口绑定 · 2 个方法 · 正式核验一致/);
+  f.row.receipts.pop();f.row.phase="repairing";
+  for(const h of f.row.handoffs)Object.assign(h,{stage:"recheck",next_role:"qa"});
+  assert.match(f.render("qa"),/接口绑定 · 2 个方法 · 预验一致/);
+  f.row.trials.pop();
+  assert.match(f.render("qa"),/接口绑定 · 2 个方法 · 待复验/);
+  assert.doesNotMatch(f.render("qa"),/预验一致|正式核验一致|联合通过/);
+});
+
+test("多层跨包只读依赖必须逐个授权，签署或审批拒绝命名冲突与未关联实现",()=>{
+  const f=proxyFixture(),edit=f.row.handoffs[0].source_edits[0];
+  f.here.bean_paths.push("src/main/java/rd/notify/channel/Dispatcher.java");
+  f.here.bean_paths.sort();
+  assert.equal(f.command(approve),undefined);
+  edit.chain.unshift("rd.notify.channel.Dispatcher.invoke");
+  assert.ok(f.command(approve));
+  assert.match(f.render("engineering"),/rd.notify.channel.Dispatcher.invoke\(\)/);
+  f.here.bean_paths=undefined;
+  assert.equal(f.command(approve),undefined);
+  const before=proxyFixture(true);
+  before.here.bean_paths.push("src/main/java/rd/notify/zz/limit.java");
+  assert.equal(before.command(authorize),undefined);
+});
+
+test("首次截断可整批重发，之前通过文件不能被后续截断回执重置",()=>{
+  const f=truncated();
+  const r=f.row.handoffs[0].repair_rounds;
+  r.unshift({round:1,files:r[0].files.map(file=>({...file,status:"blocked",reason:"truncated",failed:0,regressions:0,preserved:0}))});
+  r.splice(2,1);r[1].round=2;
+  assert.ok(f.command(approve));
+  assert.match(f.render("engineering"),/第 1 轮输出截断/);
+  r[2].files.push(r[0].files[1]);
+  assert.equal(f.command(approve),undefined);
+});

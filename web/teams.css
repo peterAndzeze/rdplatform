@@ -927,3 +927,38 @@ a.tm-role:hover {border-color:#adc1ed}
   .pn-focus+.pn-locations span {font-size:12px}
   .pn-access>div {padding:7px 9px}
 }
+
+/* Runtime routes show the selected method first, with the full path on demand. */
+.pn-proof :is(.pn-recovery,.pn-attested) {margin:7px 0;padding:8px 12px;font-size:13px;border-radius:6px;
+  line-height:1.6;background:#eff5ff;color:#274785}
+.pn-proof .pn-recovery {display:flex;flex-wrap:wrap;gap:3px 10px;color:#84400d;background:#fff5e8}
+.pn-proof .pn-recovery[data-recovered=true] {color:#06624b;background:#eaf8f2}
+.pn-bindings {display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(min(100%,325px),1fr));
+  margin:10px 0;align-items:start}
+.pn-card .pn-bindings details {margin:0;min-width:0;border:1px solid var(--pn-line);border-radius:9px}
+.pn-bindings summary {display:grid;grid-template-columns:minmax(0,1fr) auto 10px;
+  gap:4px 9px;align-items:center;cursor:pointer;padding:10px 12px;min-height:44px;
+  border-radius:8px;color:#173667;line-height:1.5;overflow-wrap:anywhere}
+.pn-card .pn-bindings summary:hover {background:#f6f9ff;text-decoration:none}
+.pn-bindings summary::-webkit-details-marker {display:none}
+.pn-bindings summary::after {content:"";grid-area:1/3/3/4;width:7px;height:7px;transform:rotate(45deg);
+  border:solid #49659b;border-width:0 1.5px 1.5px 0}
+.pn-bindings [open] summary::after {transform:rotate(225deg)}
+.pn-bindings summary span {background:#e8f4ff;color:#115588;padding:2px 7px;font-size:12px;border-radius:6px}
+.pn-bindings summary small {grid-column:1/3;font-size:12px;font-weight:400;color:#4b6383}
+.pn-binding {padding:10px 12px;color:#214574;border-top:1px solid var(--pn-line);font-size:12px}
+.pn-card .pn-binding code {padding:0;margin:4px 0;background:none;font-size:12px;line-height:1.5;color:#435778;overflow-wrap:anywhere}
+.pn-binding ol {list-style:none;margin:10px 0 13px;padding:0}
+.pn-binding li {position:relative;padding:3px 0 3px 15px;font:12px/1.6 ui-monospace,monospace;overflow-wrap:anywhere}
+.pn-binding li::before {content:"";position:absolute;inset:11px auto -10px 3px;border-left:1px solid #acc4ea}
+.pn-binding li:last-child::before {display:none}
+.pn-binding li::after {content:"";position:absolute;left:0;top:9px;width:7px;height:7px;
+  border-radius:50%;background:#87a5ca}
+.pn-binding li:last-child {font-weight:650;color:#076c50}
+.pn-binding li:last-child::after {background:#128360}
+@container roleboard (max-width:520px) {
+  .pn-bindings summary {display:flex;flex-direction:column;align-items:flex-start;position:relative;padding:10px 28px 10px 10px}
+  .pn-bindings summary::after {position:absolute;right:12px;top:17px}
+  .pn-bindings summary>* {max-width:100%}
+  .pn-bindings summary span {order:1}
+}

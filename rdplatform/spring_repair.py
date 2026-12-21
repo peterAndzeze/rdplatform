@@ -62,7 +62,11 @@ def _chain(source, *, minimum=2):
     # No inherited methods, injected state, overloads or implicit initialization.
     header = _CLASS.match(source)
     _require(header and _identifier(header[1]))
-    methods, name = _methods(source, header.end())
+    return _method_chain(source, header.end(), minimum)
+
+
+def _method_chain(source, start, minimum=1):
+    methods, name = _methods(source, start)
     _require(len(methods) >= minimum)
     kind = methods[name].match[1]
     chain = []
@@ -124,7 +128,10 @@ def _replay(chain, inputs, rows):
 
 def origins(source):
     """Map a leaf parameter to its earlier names only for direct forwarding."""
-    chain = _chain(source, minimum=1)
+    return _origins(_chain(source, minimum=1))
+
+
+def _origins(chain):
     aliases = {}
     for (_, delegate), (callee, _) in zip(chain, chain[1:]):
         aliases = {

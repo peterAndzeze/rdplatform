@@ -83,6 +83,8 @@ python3 -B -m examples.orders_v9 --revoke
 | `spring` | 单个 Spring 服务类内的纯计算调用链，逐文件检查后重试 | 3 |
 | `guided` | 静态方法，依据失败和通过样本提示计算参数及上下界，按失败文件纠错 | 3 |
 | `beans` | 同仓 Spring 构造器调用链，沿只读调用方定位可写方法 | 3 |
+| `adaptive` | 静态方法，按实测边界保留原计算，可在预算内从截断恢复 | 3 |
+| `proxy` | 同仓跨包调用，静态装配与实测代理目标一致后返修，可从截断恢复 | 3 |
 
 ### 如何核对一次返修
 
@@ -135,6 +137,45 @@ python3 -B -m examples.orders_v9 --revoke
 
 运行 `python3 -B -m unittest tests.test_guided_repair tests.test_bean_repair tests.test_project_network` 检查反馈、调用链和签署范围。[独立对照与实测限制](requirements-audit.md#跨-bean-返修验收)记录本次验证范围。
 
+### 截断恢复与跨包代理
+
+`adaptive` 和 `proxy` 仅在新签的受信计划中启用。模型因长度限制停止时，即使返回的 JSON 能解析，也整轮丢弃并计一次调用。已经在较早完整答复中通过的文件保留在本次任务内存中。工作进程复查授权后，只向本机 Qwen 重新请求待修文件。最多三轮，每轮最多 950 个输出 token。耗尽预算仍不完整则阻断，不落半份补丁，不自动转云端。这个机制不跨进程恢复未提交的文件。
+
+当静态整数方法的原值有正有负，且差异只出现在零值边界的一侧时，`adaptive` 保留原公式，将其结果存为局部变量，让模型按实测的符号与期望关系生成返回条件。对缩减参数后的算术重试，只有两项参数均具备独立零值与整除证据时才收窄表达式语法。提示只用于提案，仍用全部原输入复核。
+
+#### 接入已有 Spring 服务
+
+1. 选择 `repair_mode: "proxy"`。按项目登记可写策略文件 `paths`，将入口类、委托类、接口和其余实现放入 `bean_paths`。每个仓库使用同一个源码根目录，读写范围和字节上限沿用跨 Bean 规则。逐个核对并签署。调用链、接口和未选实现都不可改。
+2. 受信验收脚本在实际调用中记录直接调用方、接口、方法、实际目标和代理类型。按全限定名列出容器中该接口的其他实现并排序。在每个用例的 `id / nonce / inputs / actual / trace` 同级返回 `routes`，覆盖计划中每个项目的所有可写路径。下面仅节选一个项目的两个文件。浏览器和模型都不能指定执行目标。
+3. 在「产品团队」展开责任仓的「文件回放」。研发岗对照实际调用链、方法原行号和只读备选，测试岗检查每轮差异、退化和原通过样本。产品岗查看待纠正项，需求岗回查条款。单仓提交后仍须通过跨服务复验、岗位复核和正式核验。
+
+```json
+{
+  "routes": {
+    "refund": {
+      "src/main/java/rd/policy/AmountPolicy.java": {
+        "caller": "rd.OrderBalance", "interface": "rd.api.Pricing", "method": "quote",
+        "target": "rd.policy.AmountPolicy", "proxy": "jdk",
+        "alternatives": ["rd.legacy.PreviousPricing"]
+      },
+      "src/main/java/rd/policy/WindowPolicy.java": {
+        "caller": "rd.RefundWindow", "interface": "rd.api.Eligibility", "method": "inspect",
+        "target": "rd.policy.WindowPolicy", "proxy": "spring-cglib",
+        "alternatives": ["rd.legacy.PreviousWindow"]
+      }
+    }
+  }
+}
+```
+
+服务需要显式导入、单构造器和可核对的单向委托。接口只有一个方法，参数为整数，返回布尔值或整数。多个实现用构造器上的 `@Qualifier` 对应默认 Bean 名，或用唯一 `@Primary` 选择。支持 `jdk`、`spring-cglib` 和 `direct`，CGLIB 目标类不能是 final。仅允许改动最后的纯计算方法。采集器须由接入方提供并锁定脚本摘要。
+
+退款试验在隔离服务的 Spring AOP 拦截器里调用一次 `proceed()`，用 `invocation.getThis()` 获取实际目标，从调用栈取最近的业务调用方。用容器的 `getBeansOfType` 核对当前代理身份，借助 `AopUtils` 区分代理种类并取得备选类名。采集器按用例关联真实输出与调用记录，不能把上面的示例当成固定回执。并发采集时须按请求关联，不能按日志先后拼接。受信脚本超时为 120 秒，整份 UTF-8 回执限 128000 字节，登记前应按用例数核算完整响应。
+
+在各用例、各轮和正式核验之间，调用目标和代理类型必须一致。缺少证据、匹配多个源码根、分派发生漂移或接口与实现不符时停止，即使数值一致也不能继续。按租户切换实现、通配导入、复杂继承和切面改写业务含义超出当前支持范围。变更分派需要重新登记并授权。
+
+运行 `python3 -B -m unittest tests.test_adaptive_repair tests.test_proxy_repair tests.test_proxy_receipts tests.test_project_network` 核对截断、分派和权限。[本轮验证范围与独立对照](requirements-audit.md#跨包返修与截断恢复验收)
+
 ## 采集器与运维登记
 
 使用 `AI_RD_PROJECT_NETWORKS_JSON` 提供受信计划的完整 JSON 数组。新项目可先按原流程准备到交付待启动，再登记并重启服务。每个条目包括 `workspace`、`product`、`nodes`、`parameters`、`cases`、`script` 和 `sha256`。下列为结构示意，实际使用时替换所有标识、脚本路径、摘要和样本。示例使用 v7 的十项输入，包含截止日、旧截止日、空单、零数量和免费商品。
@@ -170,7 +211,7 @@ python3 -B -m examples.orders_v9 --revoke
 - 每份计划支持 3 到 16 个项目。项目 ID 必须在同一产品内且不重复。编号、前置依赖、基线和已审设计必须一致。依赖有环、缺少节点、路径指向测试文件或漏掉已审修改范围的计划都会被拒绝。
 - 每份计划使用 1 到 64 行不同的输入，参数和每个项目的输出均为 1 到 16 个有符号 32 位整数。`expected` 每一列与 `nodes` 顺序固定对应，和执行完成顺序无关。示例中取消 2 件、每件 110 分，库存栏为允许取消、剩余 4 件，结算和提醒均为允许、试算 220 分。
 - 采集器从标准输入读取单个 JSON 对象，含 `nonce`、`scope`、`phase`、`attempt`、`nodes`、`cases`。节点提供实际项目、交付、条款、提交组和仓库提交映射。采集器必须按指定的 Git 对象运行，从服务响应中获得实测值。采集端只收到场景编号和输入，平台独立比对期望值。
-- 标准输出返回有序数组。每项字段严格为 `id`、`inputs`、`actual`、`trace`、`nonce`。`actual` 是按节点排列的整数向量数组，`trace` 是唯一、非全零的 32 位小写十六进制调用标识，`nonce` 沿用本次采集单。缺项、顺序错乱、重放、晚到或跨提交结果会被拒绝。
+- 标准输出返回有序数组。每项必须有 `id`、`inputs`、`actual`、`trace`、`nonce`，仅 `proxy` 模式还必须有 `routes`，不接受其他字段。`actual` 是按节点排列的整数向量数组，`trace` 是唯一、非全零的 32 位小写十六进制调用标识，`nonce` 沿用本次采集单。缺项、顺序错乱、重放、晚到或跨提交结果会被拒绝。
 - 仅信任运维安装并核准的绝对路径 Python 脚本。限制和执行权限与[本地采集器](project-autofix.md#受信采集器)一致。浏览器不能指定脚本、模型和目标分支。撤下计划会令旧绑定失效，请为后续版本登记新计划。重复使用相同配置重启会保留原签署。
 - 采集租约 180 秒，最多一次接管。采集动作须可重复，执行真实副作用时业务服务本身仍需持久化幂等键和业务结果。平台的并发调度保护只负责采集任务与回执。
 

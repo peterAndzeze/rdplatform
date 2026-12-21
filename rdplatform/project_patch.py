@@ -214,7 +214,7 @@ class _RPCRepair(development.Development):
         failure = requirement["repair"]
         if failure["failure_kind"] == network_patch.KIND:
             extra = {}
-            if failure.get("repair_mode") == "beans":
+            if failure.get("repair_mode") in network_patch.BEAN_MODES:
                 extra["bean_callers"] = self.bean_callers
             proposal, call = network_patch.propose(model, failure, files, authorize, **extra)
             if "business_rule" in failure:
@@ -262,7 +262,7 @@ def execute(engine, workspace, snapshot, lock_fds, is_current, candidate_write):
     binding = engine._check_scope(workspace, task["repo"], paths)
     engine.tracked._require_test_input(binding, task)
     worker = _RPCRepair(engine.tracked, engine.models)
-    if failure.get("repair_mode") == "beans":
+    if failure.get("repair_mode") in network_patch.BEAN_MODES:
         engine._check_scope(workspace, task["repo"], failure["bean_paths"])
         worker.bean_callers = _read_callers(engine.tracked, binding, task, failure, require_current)
     try:

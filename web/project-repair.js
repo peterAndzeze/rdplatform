@@ -418,8 +418,11 @@ function validRound(round,nodes){
 }
 
 const sourceModes={source:"源码返修",diagnostic:"逐文件诊断",spring:"Spring Boot 跨方法返修",
-  guided:"逐文件反馈纠错",beans:"Spring Boot 跨 Bean 返修"};
-const feedbackMode=mode=>mode==="guided" || mode==="beans";
+  guided:"逐文件反馈纠错",beans:"Spring Boot 跨 Bean 返修",
+  adaptive:"逐文件纠错与截断恢复",proxy:"Spring Boot 跨包调用与代理返修"};
+const supportsRecovery=mode=>mode==="adaptive" || mode==="proxy";
+const beanMode=mode=>mode==="beans" || mode==="proxy";
+const feedbackMode=mode=>supportsRecovery(mode) || mode==="guided" || mode==="beans";
 const diagnosticMode=mode=>feedbackMode(mode) || mode==="diagnostic" || mode==="spring";
 const repairSteps={queued:"等待返修",running:"正在返修",submitted:"已提交",passed:"复验通过",blocked:"返修暂停"};
 const repairIds=row=>Array.isArray(row.repair_projects)?row.repair_projects:row.repair_project?[row.repair_project]:[];
@@ -476,7 +479,7 @@ function validSourceEdits(h,n){
 const fileReasons={
   ok:"回放通过",syntax:"语法错误",method:"目标方法不符",unchanged:"方法体未变更",scope:"超出授权范围",
   mismatch:"回放值不符",overflow:"数值溢出",regression:"原通过用例退化",missing_return:"缺少返回值",
-  call:"方法调用不符合限制",literal:"使用了未授权的常量"
+  call:"方法调用不符合限制",literal:"使用了未授权的常量",truncated:"输出截断"
 };
 const maxRounds=3;
 const methodName=x=>typeof x==="string" && /^[A-Za-z_][A-Za-z_0-9]{0,63}$/.test(x);
@@ -506,6 +509,71 @@ function beanChain(edit,node){
     callers.every(name=>readers.includes(name)) && owners.slice(firstWrite).every(name=>name===target);
 }
 
+const proxyKinds={jdk:"JDK 动态代理","spring-cglib":"Spring CGLIB 代理",direct:"直接调用"};
+const qualified=name=>typeof name==="string" && name.includes(".") && name.split(".").every(methodName);
+const routeFields=["alternatives","caller","interface","method","proxy","target"];
+function sameRoute(a,b){
+  return a && b && same(Object.keys(a).sort(),routeFields) && same(Object.keys(b).sort(),routeFields) &&
+    routeFields.every(k=>same(a[k],b[k]));
+}
+
+// Resolve an exact file for each fully qualified name. Two packages may not
+// claim the same simple class name, and all paths must share one source root.
+function proxyScope(node){
+  if(!beanScope(node))return false;
+  const files=[...node.bean_paths,...Object.values(node.paths)[0]];
+  return unique(files.map(p=>className(p).toLowerCase()));
+}
+function validRoutes(row){
+  const records=[...list(row.trials),...list(row.receipts)];
+  if(!records.length)return true;
+  const nodes=row.nodes;
+  if(!row.trials?.length || records.some(r=>!r?.routes || Object.keys(r.routes).length!==nodes.length))return false;
+  return nodes.every(n=>{
+    const paths=Object.values(n.paths)[0],project=n.project;
+    const routes=records.map(r=>r.routes[project]);
+    if(routes.some(v=>!v || Object.keys(v).length!==paths.length))return false;
+    const readers=new Map(n.bean_paths.map(p=>[className(p),p]));
+    const roots=new Set(),claimed=new Set();
+    const bind=(type,path)=>{
+      if(!qualified(type) || claimed.has(type))return false;
+      const suffix=type.replaceAll(".","/")+".java";
+      const file=path || readers.get(type.split(".").at(-1));
+      if(!file || (file!==suffix && !file.endsWith("/"+suffix)))return false;
+      roots.add(file.slice(0,-suffix.length));
+      claimed.add(type);
+      return roots.size===1;
+    };
+    return paths.every(path=>{
+      const route=routes[0][path];
+      return routes.every(m=>sameRoute(route,m[path])) && methodName(route.method) &&
+        typeof route.proxy==="string" && Object.hasOwn(proxyKinds,route.proxy) &&
+        bind(route.target,path) && bind(route.caller) && bind(route.interface) &&
+        list(route.alternatives).length>0 && route.alternatives.every(type=>bind(type));
+    });
+  });
+}
+
+// Only the committed leaf can be writable. Each read-only class has a single
+// purpose in this repository: caller, declared interface, or unused alternative.
+function proxyChains(edits,n,bindings){
+  const readers=new Set(n.bean_paths);
+  for(const e of edits){
+    const {route:r}=e,calls=list(e.chain);
+    if(!sameRoute(r,bindings[e.path]) || calls.length<2 || calls.length>8 ||
+       !unique(calls) || !calls.every(qualified))return false;
+    const first=calls.findIndex(c=>c.startsWith(r.target+"."));
+    const owners=calls.map(c=>c.slice(0,c.lastIndexOf(".")));
+    if(first<1 || owners[first-1]!==r.caller || calls[first]!==r.target+"."+r.method ||
+       !owners.slice(first).every(type=>type===r.target) || calls.at(-1)!==r.target+"."+e.method)return false;
+    const root=e.path.slice(0,-(r.target.length+5));
+    for(const type of [r.interface,...r.alternatives,...owners.slice(0,first)]){
+      if(!qualified(type) || !readers.delete(root+type.replaceAll(".","/")+".java"))return false;
+    }
+  }
+  return readers.size===0;
+}
+
 // A retry covers exactly the preceding round's blocked targets. A proposal can
 // fail before there is a commit, so the first round also binds the method name.
 function validDiagnostics(row,h,n,total){
@@ -513,7 +581,10 @@ function validDiagnostics(row,h,n,total){
   const paths=Object.values(n.paths);
   if(!Array.isArray(rounds) || rounds.length>maxRounds || !Array.isArray(edits) || paths.length!==1 || n.approved!==true)return false;
   const targets=new Map(edits.map(e=>[e.path,e.method])),baseline=new Map();
+  if(row.repair_mode==="proxy" && edits.length && !proxyChains(edits,n,row.trials[0].routes[n.project]))return false;
   for(const edit of edits){
+    if(row.repair_mode==="proxy")continue;
+    if(Object.hasOwn(edit,"route"))return false;
     if(row.repair_mode==="beans"){
       if(!beanChain(edit,n))return false;
       continue;
@@ -527,6 +598,8 @@ function validDiagnostics(row,h,n,total){
   for(const [index,r] of rounds.entries()){
     const files=list(r?.files);
     if(r?.round!==index+1 || !pending.size || files.length!==pending.size)return false;
+    if(files.some(f=>f?.reason==="truncated") &&
+       (!supportsRecovery(row.repair_mode) || files.some(f=>f?.reason!=="truncated")))return false;
     const blocked=new Set();
     for(const f of files){
       if(!pending.delete(f?.path) || !methodName(f.method) || targets.has(f.path) && targets.get(f.path)!==f.method ||
@@ -595,7 +668,8 @@ function networkProjection(view,ctx,index){
   let phase=row.limited?"limited":row.phase;
   if(!row.limited && (![undefined,"candidate",...Object.keys(sourceModes)].includes(row.repair_mode) ||
       !Object.hasOwn(networkPhases,phase) || !validNetwork(nodes,parts) ||
-      row.repair_mode==="beans" && !nodes.every(beanScope) || !validHandoffs(row) ||
+      row.repair_mode==="beans" && !nodes.every(beanScope) ||
+      row.repair_mode==="proxy" && (!nodes.every(proxyScope) || !validRoutes(row)) || !validHandoffs(row) ||
       phase==="passed" && !verifiedNetwork(row,parts)))phase="stale";
   const can=verb=>{
     if(row.limited || !view.editable || !ctx.owner || !row.token || !row.id || !list(row.actions).includes(verb))return false;
@@ -631,7 +705,7 @@ function networkNode(part,item,ctx,esc){
   const deps=phase==="limited"?[]:n.requires.map(id=>parts.find(p=>p.project.id===id).project.name);
   const scope=Object.entries(n.paths??{}).filter(([,files])=>validPaths(files));
   const group=currentGroup(part);
-  const beans=phase!=="limited" && item.row.repair_mode==="beans";
+  const beans=phase!=="limited" && beanMode(item.row.repair_mode);
   const details=scope.map(([repo,paths])=>`<li><b>${esc(repo)}</b>${paths.map(p=>`<span>${esc(p)}</span>`).join("")}</li>`).join("");
   const role=route("teams",ctx.team.id,req.id,n.version,ctx.role.id);
   return `<article class="pn-node" data-pn-tone="${tone}"${local===part?' data-pn-own':""}>
@@ -675,7 +749,8 @@ function reviewFocus(role,subject,rounds,first,record,i,failed,esc){
   const details=role==="engineering" || role==="qa";
   const files=new Map(rounds.flatMap(r=>r.files.map(f=>[f.path,f])));
   const blocked=[...files.values()].filter(f=>f.status==="blocked");
-  const issues=blocked.length?blocked:rounds.flatMap(r=>r.files.filter(f=>f.status==="blocked"));
+  const issues=(blocked.length?blocked:rounds.flatMap(r=>r.files.filter(f=>f.status==="blocked")))
+    .filter(f=>f.reason!=="truncated");
   const reasons=[...new Set(issues.map(f=>fileReasons[f.reason]))];
   const before=first.results.length-failed.length;
   const mismatched=record?misses(record,i):[];
@@ -708,8 +783,9 @@ function fileDiagnostics(rounds,engineering,esc){
     ${rounds.map(({round,files})=>{
       const blocked=files.filter(f=>f.status==="blocked");
       const passed=files.filter(f=>f.status==="passed");
+      const verdict=files[0].reason==="truncated"?"整轮丢弃，未回放":passed.length+"/"+files.length+" 通过";
       return `<div class="pn-round">
-        <div><b>第 ${round} 轮</b><span>${round===1?"首轮检查":"纠正复查"} · ${passed.length}/${files.length} 通过</span></div>
+        <div><b>第 ${round} 轮</b><span>${round===1?"首轮检查":"纠正复查"} · ${verdict}</span></div>
         <ul>${[...blocked,...passed].map(f=>{
           const replayed=f.status==="passed" || f.failed || f.preserved;
           return `<li data-pn-file="${f.status}">
@@ -722,7 +798,35 @@ function fileDiagnostics(rounds,engineering,esc){
   </section>`;
 }
 
+function recoveryNotice(rounds){
+  const last=rounds.findLast(r=>r.files.some(f=>f.reason==="truncated"));
+  if(!last)return "";
+  const fixed=rounds.at(-1).files.every(f=>f.status==="passed");
+  return `<p class="pn-recovery" data-recovered="${fixed}"><b>第 ${last.round} 轮输出截断</b>
+    ${fixed?"已重新生成并通过文件检查":"该轮回答已丢弃，未通过文件仍需纠正"}</p>`;
+}
+
+function proxyLocations(edits,esc){
+  return `<section class="pn-bindings" aria-label="运行时调用路径">
+    ${edits.map(e=>{
+      const r=e.route;
+      return `<details data-pn-source="${esc(e.path)}">
+        <summary><b>${esc(className(e.path))}.${esc(e.method)}()</b><span>${proxyKinds[r.proxy]}</span>
+          <small>${esc(r.interface)}.${esc(r.method)}()</small></summary>
+        <div class="pn-binding">
+          <b>实际执行 · 第 ${e.start_line===e.end_line?e.start_line:e.start_line+"–"+e.end_line} 行</b>
+          <code>${esc(e.path)}</code>
+          <ol>${e.chain.map(method=>`<li>${esc(method)}()</li>`).join("")}</ol>
+          <b>未选实现 · 只读</b>
+          ${r.alternatives.map(type=>`<code>${esc(type)}</code>`).join("")}
+        </div>
+      </details>`;
+    }).join("")}
+  </section>`;
+}
+
 function methodLocations(edits,esc,mode){
+  if(mode==="proxy")return proxyLocations(edits,esc);
   return `<div class="pn-locations">
     <b>${mode==="beans"?"调用路径 · 只读调用方 → 可写目标":"方法定位 · 原文件"}</b><ul>${edits.map(e=>`<li data-pn-source="${esc(e.path)}">
       <code>${esc(e.path)}</code><span>${["spring","beans"].includes(mode) && e.chain?esc(e.chain.map(m=>m+"()").join(" → ")):esc(e.method)+"()"}</span>
@@ -775,7 +879,7 @@ function repairBreakdown(item,ctx,esc){
       product:[req.title+" · v"+n.version,clause].filter(Boolean).join(" · "),
       engineering:edits.length?"":"授权文件 · "+n.paths[repo].join("、")
     }[ctx.role.id];
-    const feedback=feedbackMode(row.repair_mode),beans=row.repair_mode==="beans";
+    const feedback=feedbackMode(row.repair_mode),beans=beanMode(row.repair_mode);
     const engineering=ctx.role.id==="engineering";
     const locations=engineering && edits.length?methodLocations(edits,esc,row.repair_mode):"";
     const rounds=diagnosticMode(row.repair_mode)?list(h?.repair_rounds):[];
@@ -805,7 +909,10 @@ function repairBreakdown(item,ctx,esc){
     const drill=(label,body)=>body?`<details class="pn-drill"><summary>${label}</summary>${body}</details>`:"";
     const scope=engineering && beans?drill(`授权范围 · ${n.paths[repo].length} 可写 · ${n.bean_paths.length} 只读`,fileScope(n,esc)):"";
     const brief=subject?`<p class="pn-brief">${esc(subject)}</p>`:"";
-    const review=feedback?focus+locations+scope+(engineering && !beans?brief:"")+
+    const recovery=feedback && (engineering || ctx.role.id==="qa")?recoveryNotice(rounds):"";
+    const bindings=row.repair_mode==="proxy" && ctx.role.id==="qa"?
+      `<p class="pn-attested">接口绑定 · ${n.paths[repo].length} 个方法 · ${final?"正式核验一致":retry?"预验一致":"待复验"}</p>`:"";
+    const review=feedback?focus+bindings+recovery+locations+scope+(engineering && !beans?brief:"")+
       drill(`逐文件诊断 · ${rounds.length} 轮`,diagnostics)+compactDiff(samples)+controls+
       drill("提交组与首轮回执",baseline+evidence):
       baseline+brief+diagnostics+locations+evidence+compactDiff(samples)+controls;
@@ -863,12 +970,12 @@ function networkLog(item,esc,trial){
 }
 function networkButton(verb,local,esc,mode){
   const [title,label,guide]=networkActions[verb];
-  const beans=mode==="beans" && verb==="authorize_project_network";
+  const beans=beanMode(mode) && verb==="authorize_project_network";
   const scope=beans?`<p>${esc(Object.keys(local.row.paths).join("、"))}</p>${fileScope(local.row,esc)}`:
     verb==="authorize_project_network"?Object.entries(local.row.paths)
     .map(([name,paths])=>`<code>${esc(name)} / ${esc(paths.join("、"))}</code>`).join(""):"";
   const terms=scope && diagnosticMode(mode)?
-    `${beans?"调用方仅用于追溯，禁止修改。":""}仅可改写授权文件内实测定位到的方法体。按文件诊断，最多 ${maxRounds} 轮，仅重试未通过的文件。保留原通过用例，提交后须重新复验。`:
+    `${mode==="proxy"?"仅改动实测命中的实现。调用方、接口和未选实现只读，复验须核对绑定。":beans?"调用方仅用于追溯，禁止修改。":""}仅可改写授权文件内实测定位到的方法体。按文件诊断，最多 ${maxRounds} 轮，仅重试未通过的文件。保留原通过用例，提交后须重新复验。`:
     mode==="source" && scope?"仅可改写授权文件内实测定位到的方法体。保留原通过用例，提交后须重新复验。":guide;
   return `<details><summary class="btn small${["authorize_project_network","approve_network_skill"].includes(verb)?" primary":""}">${title}</summary>
     <div class="pn-confirm"><div><b>${esc(local.project.name)} · v${esc(local.row.version)}</b>${scope}</div>
@@ -901,6 +1008,10 @@ function networkCard(view,ctx,index,esc){
     guide.product="查看受影响的样本及复验后仍有的差异。";
     guide.engineering=row.repair_mode==="beans"?"从只读调用方追溯到可写方法，核对失败原因。":"核对未解决的问题，再按轮查看每个文件的诊断。";
     guide.qa="分别检查原失败和原通过用例，核对复验与正式结果。";
+    if(row.repair_mode==="proxy"){
+      guide.engineering="展开目标方法，核对实际执行路径、代理方式和未选实现。";
+      guide.qa="核对复验与原失败运行的接口绑定，再检查修复与保留用例。";
+    }
   }
   const actions=Object.keys(networkActions).filter(can);
   const skills={review:"待审批",active:"已启用",rolled_back:"已回退"};

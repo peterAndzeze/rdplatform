@@ -9,7 +9,8 @@ from . import development, model_transport, models
 from .domain import PlatformError
 
 KIND = "network_rpc"
-FEEDBACK_MODES = ("diagnostic", "spring", "guided", "beans")
+FEEDBACK_MODES = ("diagnostic", "spring", "guided", "beans", "adaptive", "proxy")
+BEAN_MODES = ("beans", "proxy")
 SUITE = "project-network/v1"
 _NAME = r"[A-Za-z_][A-Za-z_0-9]*"
 _METHOD = re.compile(
@@ -111,19 +112,53 @@ def valid_callers(paths, writable):
             and set(paths).isdisjoint(writable))
 
 
+def check_routes(routes, writable, readers):
+    """Authorize each measured class by its fully qualified repository path."""
+    _require(type(routes) is dict and set(routes) == set(writable) and routes)
+    roots, consumed = set(), set()
+
+    def bind(name, paths):
+        _require(isinstance(name, str) and len(name) <= 240
+                 and re.fullmatch(rf"{_NAME}(?:\.{_NAME})+", name, re.ASCII))
+        suffix = name.replace(".", "/") + ".java"
+        matches = [p for p in paths if p == suffix or p.endswith("/" + suffix)]
+        _require(len(matches) == 1 and matches[0] not in consumed)
+        consumed.add(matches[0])
+        roots.add(matches[0][:-len(suffix)])
+
+    for path, row in routes.items():
+        _require(type(row) is dict and set(row) == {"caller","interface","method","target","proxy","alternatives"}
+                 and row["proxy"] in ("direct","jdk","spring-cglib")
+                 and isinstance(row["method"], str) and len(row["method"]) <= 64
+                 and re.fullmatch(_NAME, row["method"], re.ASCII))
+        bind(row["target"], [path])
+        bind(row["caller"], readers)
+        bind(row["interface"], readers)
+        peers = row["alternatives"]
+        _require(type(peers) is list and 1 <= len(peers) <= len(readers))
+        for peer in peers:
+            bind(peer, readers)
+        _require(peers == sorted(peers))
+    _require(len(roots) == 1)
+
+
 def _mode(failure):
     if "repair_mode" in failure:
         _require("business_rule" in failure and failure["repair_mode"] in FEEDBACK_MODES)
-    if failure.get("repair_mode") == "beans":
+    if failure.get("repair_mode") in BEAN_MODES:
         _require(valid_callers(failure.get("bean_paths"), failure["paths"]))
     else:
         _require("bean_paths" not in failure)
+    if failure.get("repair_mode") == "proxy":
+        check_routes(failure.get("routes"), failure["paths"], failure["bean_paths"])
+    else:
+        _require("routes" not in failure)
 
 
 def scope(config, group, failure):
     _require(
         isinstance(failure, dict)
-        and set(failure) - {"business_rule", "repair_mode", "bean_paths"}
+        and set(failure) - {"business_rule", "repair_mode", "bean_paths", "routes"}
         == {
             "repo",
             "paths",
@@ -375,7 +410,7 @@ def propose(model, failure, files, authorize, *, bean_callers=None):
         raise PlatformError("多文件返修仅允许受管本机 Qwen", 403)
     _mode(failure)
     _require("bean_callers" not in failure)
-    if failure.get("repair_mode") == "beans":
+    if failure.get("repair_mode") in BEAN_MODES:
         _require(isinstance(bean_callers, dict) and bean_callers.keys() == set(failure["bean_paths"])
                  and all(isinstance(s, str) for s in bean_callers.values())
                  and sum(len(s.encode()) for s in bean_callers.values()) <= 8192)

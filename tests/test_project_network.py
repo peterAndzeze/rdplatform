@@ -537,6 +537,14 @@ class NetworkTests(TestCase):
             plan["nodes"][0]["bean_paths"].append("Other.java")
             self.assertFalse(project_network.valid(db, state, plan))
 
+    def test_adaptive_mode_bound_to_authorization(self):
+        self.check_mode("adaptive")
+
+    def test_proxy_mode_cannot_take_routes_from_operators(self):
+        nodes = [dict(n, bean_paths=["Entry.java"], routes={}) for n in self.nodes]
+        with self.assertRaises(PlatformError):
+            self.register(nodes=nodes, repair_mode="proxy")
+
     def check_mode(self, mode):
         from rdplatform import project_network
 

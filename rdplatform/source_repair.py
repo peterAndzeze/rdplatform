@@ -4,7 +4,7 @@ import re
 
 from . import development, model_transport, models, project_probe
 from .domain import PlatformError
-from .network_patch import FEEDBACK_MODES, _integer, _require, _samples
+from .network_patch import BEAN_MODES, FEEDBACK_MODES, _integer, _require, _samples
 
 
 def _diagnosis(source, site, rows):
@@ -224,15 +224,23 @@ def _locate(source, inputs, rows):
     return locations[0]
 
 
+def _resolve_beans(files, inputs, failure):
+    args = files, inputs, failure["examples"], failure["bean_callers"]
+    if failure["repair_mode"] == "proxy":
+        from . import proxy_repair
+        return proxy_repair.resolve(*args, failure["routes"])
+    from . import bean_repair
+    return bean_repair.resolve(*args)
+
+
 def _sites(files, failure):
     inputs = _samples(failure)
     _require(sorted(files) == failure["paths"] and sum(len(s.encode()) for s in files.values()) <= 8192)
     locate = _locate
     if failure.get("repair_mode") == "spring":
         from .spring_repair import locate
-    if failure.get("repair_mode") == "beans":
-        from .bean_repair import resolve
-        resolved = resolve(files, inputs, failure["examples"], failure["bean_callers"])
+    if failure.get("repair_mode") in BEAN_MODES:
+        resolved = _resolve_beans(files, inputs, failure)
         _require(resolved.keys() == files.keys())
         sites = {p: resolved[p][0] for p in sorted(files)}
     else:
@@ -286,17 +294,18 @@ def _assemble(failure, files, sites, answers, receipt):
     try:
         _require(isinstance(answers, dict) and answers.keys() == sites.keys())
         edits, spans = [], []
-        if failure.get("repair_mode") == "beans":
-            from .bean_repair import resolve
-            resolved = resolve(files, _samples(failure), failure["examples"], failure["bean_callers"])
+        if failure.get("repair_mode") in BEAN_MODES:
+            resolved = _resolve_beans(files, _samples(failure), failure)
         for path, site in sites.items():
             updated, details = _validated_edit(files[path], site, answers[path], failure["examples"])
             edits.append(dict(path=path, old=files[path], new=updated))
             if failure.get("repair_mode") == "spring":
                 from .spring_repair import call_chain
                 details["chain"] = call_chain(files[path])
-            elif failure.get("repair_mode") == "beans":
+            elif failure.get("repair_mode") in BEAN_MODES:
                 details["chain"] = resolved[path][1]
+                if failure["repair_mode"] == "proxy":
+                    details["route"] = failure["routes"][path]
             spans.append(dict(path=path, **details))
     except (PlatformError, ValueError) as error:
         raise development.RepairPatchError("源码提案的方法、语法或回放结果不符合授权回执，已停止整仓返修",

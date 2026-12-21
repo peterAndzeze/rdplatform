@@ -139,10 +139,16 @@ def completed(db, state, plan):
 def evaluate(db, plan, ticket, values):
     check(type(values) is list and len(values) == len(plan["cases"]))
     seen, results = set(), []
+    nodes = {n["project"]: n for n in plan.get("nodes", []) if n.get("repair_mode") == "proxy"}
+    fields = {"id", "nonce", "inputs", "actual", "trace"}
+    routes = None
+    if nodes:
+        fields.add("routes")
+        check(len(nodes) == len(plan["nodes"]) and set(nodes) == {n["project"] for n in ticket["nodes"]})
     for case, v in zip(plan["cases"], values, strict=True):
         check(
             type(v) is dict
-            and set(v) == {"id", "nonce", "inputs", "actual", "trace"}
+            and set(v) == fields
             and v["nonce"] == ticket["nonce"]
             and v["id"] == case["id"]
             and project_probe._vector(v["inputs"])
@@ -157,6 +163,18 @@ def evaluate(db, plan, ticket, values):
                 for actual, expected in zip(v["actual"], case["expected"])
             )
         )
+        if nodes:
+            # These observations come from the same trusted invocation as the
+            # business values. Neither a client nor the model supplies dispatch.
+            measured = v["routes"]
+            check(type(measured) is dict and measured.keys() == nodes.keys())
+            if routes is None:
+                for project, n in nodes.items():
+                    network_patch.check_routes(measured[project], next(iter(n["paths"].values())), n["bean_paths"])
+                routes = deepcopy(measured)
+                check(all(_intact(t) and t.get("routes") == routes for t in plan["trials"]),
+                      "调用目标或代理已变更，请重新核对授权与验收范围")
+            check(routes == measured, "用例间调用目标不一致")
         seen.add(v["trace"])
         results.append(
             dict(case, trace=v["trace"], actual=v["actual"], passed=v["actual"] == case["expected"])
@@ -171,6 +189,7 @@ def evaluate(db, plan, ticket, values):
         passed=all(r["passed"] for r in results),
         results=results,
         collected=now(),
+        **({"routes": routes} if nodes else {}),
     )
     return dict(result, digest=digest(result))
 
@@ -214,6 +233,7 @@ def _failure(state, plan, original=None, *, project=None):
         script_sha256=digest([plan["cases"], plan["adapter"]]),
         parameters=plan["parameters"],
         skill=advice,
+        **({"routes": deepcopy(trial["routes"][project])} if n.get("repair_mode") == "proxy" else {}),
         **({"bean_paths": list(n["bean_paths"])} if "bean_paths" in n else {}),
         **({"repair_mode": n["repair_mode"]} if "repair_mode" in n else {}),
         **({"business_rule": n["business_rule"]} if "business_rule" in n else {}),

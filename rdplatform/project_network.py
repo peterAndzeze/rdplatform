@@ -163,7 +163,7 @@ def _install(db, platform, workspace, product, nodes, cases, parameters, adapter
     check(repair_mode in ("candidate", "source", *network_patch.FEEDBACK_MODES))
     state = platform.store.load(db, workspace)
     check(state and product in state.get("product_teams", {}))
-    levels = _topology(nodes, beans=repair_mode == "beans")
+    levels = _topology(nodes, beans=repair_mode in network_patch.BEAN_MODES)
     _contract(nodes, cases, parameters)
     identity = [workspace, product, nodes, cases, parameters, adapter]
     if repair_mode != "candidate":
