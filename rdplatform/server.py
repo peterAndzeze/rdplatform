@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 from . import conversation_events, conversation_outbox, dispatch_clients, dispatch_maintenance, improvement_events
-from . import document_stream
+from . import document_stream, document_voice
 from . import enterprise_directory, enterprise_identity, knowledge, maintenance, project_recovery, supervisor_lock, workflow
 from .domain import Actor, PlatformError
 from .git_workspace import segment
@@ -49,6 +49,9 @@ STATIC = {
     "/doc-image.js": ("doc-image.js", "text/javascript; charset=utf-8"),
     "/doc-image.css": ("doc-image.css", "text/css; charset=utf-8"),
     "/doc-selection.js": ("doc-selection.js", "text/javascript; charset=utf-8"),
+    "/doc-voice-qwen.js": ("doc-voice-qwen.js", "text/javascript; charset=utf-8"),
+    "/doc-voice.js": ("doc-voice.js", "text/javascript; charset=utf-8"),
+    "/doc-voice.css": ("doc-voice.css", "text/css; charset=utf-8"),
     "/doc-tools.js": ("doc-tools.js", "text/javascript; charset=utf-8"),
     "/drawing-shapes.js": ("drawing-shapes.js", "text/javascript; charset=utf-8"),
     "/drawing-routes.js": ("drawing-routes.js", "text/javascript; charset=utf-8"),
@@ -389,6 +392,13 @@ def build_server(platform, port, actors, demo_token=None):
                     content, digest = project_recovery.download(
                         platform, actor, self._read_json(), current_actor=self._session)
                     self._send(200, content, "application/zip", recovery_digest=digest)
+                elif path == "/api/documents/voice":
+                    self._same_origin()
+                    self._session()
+                    if len(self.headers.get_all("Content-Length", [])) != 1 or "Transfer-Encoding" in self.headers:
+                        raise PlatformError("语音请求长度无效", 400)
+                    result = document_voice.transcribe(platform.store, self._session, self._read_json())
+                    self._json(200, result)
                 elif path == "/api/actions":
                     actor = self._session()
                     body = self._read_json()

@@ -2,15 +2,15 @@
 // In particular, the regular "/" response may establish a session. Never store it.
 const shell = "/doc-shell.html";
 const prefix = "rd-doc-shell-";
-const cacheName = prefix + "37";
+const cacheName = prefix + "38";
 const assets = new Set([
   shell, "/mark.svg", "/app.js", "/styles.css",
   ...["access","decision-graph","project-repair","case-knowledge","case-requirement","document-collaboration","document-origin",
-    "doc-pages","doc-selection","doc-tools","drawing-live","drawing-routes","drawing-shapes",
+    "doc-pages","doc-selection","doc-tools","doc-voice-qwen","drawing-live","drawing-routes","drawing-shapes",
     "drawing-workspace","improvement-events","knowledge-evolution","maintenance","navigation",
     "order-board","recovery","requirement-design","template-improvements"].map(name=>"/"+name+".js"),
   ...["case-delivery","cross-retest","delivery-metrics","doc-catalog","doc-image","doc-library",
-    "doc-live","doc-mentions","doc-offline","doc-outline","doc-stream","doc-table","doc-version-diff",
+    "doc-voice","doc-live","doc-mentions","doc-offline","doc-outline","doc-stream","doc-table","doc-version-diff",
     "documents","drawing","manual-completion","release-evidence","rich-text","service-catalog",
     "service-map","workbench","teams","workspace","journey","product-space","business-gate","acceptance-review","assistance"].flatMap(name=>["/"+name+".js","/"+name+".css"]),
 ]);

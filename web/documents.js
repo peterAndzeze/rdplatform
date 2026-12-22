@@ -7,6 +7,7 @@ import {ancestors} from "./doc-pages.js";
 import {createOutline} from "./doc-outline.js";
 import {openCatalog} from "./doc-catalog.js";
 import {versionDiff} from "./doc-version-diff.js";
+import {bindVoice,voiceTarget,placeVoice} from "./doc-voice.js";
 import {bindSelection} from "./doc-selection.js";
 import {tableBlock, tableHTML, bindTables, parseTSV, tableMarkdown} from "./doc-table.js";
 import {imageHTML, bindImages} from "./doc-image.js";
@@ -169,8 +170,9 @@ export function renderBlocks(blocks, editable, esc) {
 
 let active;
 function warnBeforeUnload(event) {
-  if (!active?.dirty && !active?.noteDirty && !active?.drawing) return;
-  if (active?.stored && !active.noteDirty && (!active.drawing || active.boardDraft)) return;
+  const preview=active?.voice?.pending();
+  if (!active?.dirty && !active?.noteDirty && !active?.drawing && !preview) return;
+  if (!preview && active?.stored && !active.noteDirty && (!active.drawing || active.boardDraft)) return;
   event.preventDefault();
   event.returnValue = true;
 }
@@ -223,7 +225,7 @@ export function refreshDocumentLibrary(data, updated, beforePoll, scopeChanged =
 }
 
 export function canLeaveDocuments() {
-  if ((active?.dirty || active?.noteDirty || active?.drawing) && !window.confirm("还有未保存的内容，确定放弃这些更改？")) return false;
+  if ((active?.dirty || active?.noteDirty || active?.drawing || active?.voice?.pending()) && !window.confirm("还有未保存的内容，确定放弃这些更改？")) return false;
   if (active?.dirty && active.draft) void dropDraft(active.data,active.draft.id || active.draft.local_id);
   resetDocuments();
   return true;
@@ -320,7 +322,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   const search = find(".docs-search");
   let index = 0;
   let doc, base, remote, panel = "", historical = false, syncing = false, composing = false;
-  let peers, conflict = false, automatic = false;
+  let peers, conflict = false, automatic = false, lastVoicePosition;
   let notes = {}, board, needSync=false, lastCursor, cursorTimer, writeSequence=0;
   const liveBoard=()=>!!board?.dialog?.liveEnabled?.();
   const blocked=()=>state.drawing && !liveBoard();
@@ -494,6 +496,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   }
 
   function blank(message) {
+    state.voice?.close();
     doc = state.draft = null;
     switchNav(false);
     resetCollaboration();
@@ -680,6 +683,8 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
 
   function show(value, dirty = false, archive = false, media = null) {
     const switched = !doc || !value.id || (value.id !== doc.id && !!doc.id);
+    lastVoicePosition=null;
+    if (switched || archive || !value.can_edit || value.project!==doc.project) state.voice?.close();
     if (!value.id || doc?.id !== value.id || archive !== historical) {
       if (!state.restoring && !(value.id && !doc?.id && doc?.local_id)) images.reset();
       resetCollaboration();
@@ -722,6 +727,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       <div class="doc-options" hidden>
         ${doc.id && !historical ? button("history","历史版本") : ""}
         ${doc.id && doc.can_edit && !historical ? button("child","＋ 新建子文档") : ""}
+        ${doc.can_edit ? button("voice-qwen","本机 Qwen 语音录入") : ""}
         ${doc.can_edit ? button("drafts","本机草稿") : ""}
         ${button("copy","复制 Markdown")}${button("download","下载 .md")}
       </div>
@@ -743,6 +749,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
           ${button("append","＋ 添加段落","subtle")}
           <span class="docs-muted">输入 / 插入内容　·　⌘ / Ctrl + S 保存</span></div>` : ""}
       </div>`;
+    state.voice?.refresh();
     for (const p of ancestors(data.documents,doc)) folded.delete(p.id);
     if (switched) {
       const hasSections=doc.blocks.some(row=>row.type.startsWith("heading") || row.drawing);
@@ -867,6 +874,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     index = i;
     mark();
     followSelection();
+    state.voice.pause();
     state.drawing = true;
     const original = doc;
     try {
@@ -961,7 +969,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   }
 
   function discard() {
-    if (!state.dirty && !state.noteDirty) return true;
+    if (!state.dirty && !state.noteDirty && !state.voice?.pending()) return true;
     if (!window.confirm("还有未保存的内容，确定放弃这些更改？")) return false;
     if (state.dirty && doc) void dropDraft(data,doc.id || doc.local_id);
     return true;
@@ -1766,6 +1774,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       if (!current() || session !== doc || state.busy || expired(error)) return;
       carets.clear();
       if (error.status===409) {
+        state.voice.close();
         state.stale=true;
         state.stream?.close();
         state.streamId=null;
@@ -1905,6 +1914,8 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
         node.value = doc.project;
       } else if (node.value !== doc.project) {
         if (state.pendingWrite) {node.value=doc.project; return notify("首次保存尚未确认，暂时不能切换项目。",true);}
+        state.voice.close();
+        lastVoicePosition=null;
         doc.project = filter.value = node.value;
         find(".doc-filing").innerHTML=filingMarkup();
         images.reset();
@@ -1963,6 +1974,73 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   }
 
   const events = new AbortController();
+  function readVoicePosition() {
+    const field=document.activeElement;
+    if (!work.contains(field) || !field.matches(".docs-title,.docs-text,.dt-cell")) return;
+    const i=field.matches(".docs-title") ? -1 : Number(field.closest(".docs-block").dataset.index);
+    const cell=field.matches(".dt-cell") ? {r:Number(field.dataset.row),c:Number(field.dataset.col)} : null;
+    const range=getSelection(field);
+    if (field.isContentEditable && !field.contains(document.getSelection()?.focusNode)) return;
+    return voiceTarget(doc,i,range,cell);
+  }
+  // Retain the caret before a toolbar tap moves focus, including touch and keyboard use.
+  function keepPosition() {
+    if (doc?.can_edit && !composing) {
+      try {
+        const position=readVoicePosition();
+        if (position) lastVoicePosition=position;
+      } catch { lastVoicePosition=null; }
+    }
+  }
+  document.addEventListener("selectionchange",keepPosition,{signal:events.signal});
+  root.addEventListener("pointerdown",event=>{
+    if (event.target.closest("[data-doc=voice],[data-voice=retarget]")) keepPosition();
+  },{capture:true,signal:events.signal});
+  function canDictate() {
+    return current() && doc?.can_edit && !historical && !state.stale && allowed.includes(doc.project);
+  }
+  state.voice=bindVoice(root,{
+    signal:events.signal,permitted:canDictate,
+    scope:()=>canDictate() && !data.offline && navigator.onLine ? {project:doc.project,...scopePayload(doc)} : null,
+    capture(retarget) {
+      if (!canDictate() || composing || state.busy || state.drawing) throw Error("请先完成当前编辑");
+      const position=readVoicePosition() || lastVoicePosition;
+      lastVoicePosition=null;
+      if (position) return position;
+      if (retarget || doc.blocks[index].type==="table") throw Error("请先点选文档中的插入位置");
+      const at=doc.blocks[index].text.length;
+      return voiceTarget(doc,index,[at,at]);
+    },
+    apply(target,text) {
+      if (state.busy || composing || state.drawing || dialog.open || directory.open) throw Error("请先完成当前编辑");
+      if (remote || conflict) throw Error("请先处理文档变更，再选择插入位置");
+      const change=placeVoice(doc,target,text,wordCount(doc.blocks));
+      const {caret,cell}=change;
+      const title=change.index===-1;
+      if (!title) index=change.index;
+      const destination=()=>title ? find(".docs-title") : cell ?
+        find(`[data-index="${index}"] .dt-cell[data-row="${cell.r}"][data-col="${cell.c}"]`) : area(index);
+      const field=destination();
+      field.focus({preventScroll:true});
+      setSelection(field,target.at,target.at);
+      remember();
+      if (title) {
+        doc.title=field.value=change.title;
+        resize(field);
+        outline();
+      } else {
+        doc.blocks[index]=change.block;
+        drawBlocks();
+      }
+      state.dirty=true;
+      const after=destination();
+      after.focus({preventScroll:true});
+      setSelection(after,caret,caret);
+      after.scrollIntoView({block:"nearest",inline:"nearest"});
+      status();
+      schedule();
+    }
+  });
   window.addEventListener("offline",()=>{if (doc && !doc.id) connection("offline");},{signal:events.signal});
   window.addEventListener("online",()=>{
     if (!current() || data.offline || !doc || doc.id) return;
@@ -1971,6 +2049,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   },{signal:events.signal});
 
   const commands = {
+    voice:()=>state.voice.open(), "voice-qwen":()=>state.voice.open(true),
     drafts,
     connection:()=>{
       if (remote && conflict) compare();
@@ -2270,7 +2349,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     }
   });
   root.addEventListener("mousedown", event => {
-    if (event.target.closest("[data-edit],[data-plus],[data-grip]")) event.preventDefault();
+    if (event.target.closest("[data-edit],[data-plus],[data-grip],[data-doc=voice],[data-voice=retarget]")) event.preventDefault();
   });
   root.addEventListener("click", async event => {
     const target = event.target.closest("button");
@@ -2345,6 +2424,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
     schedule();
   });
   root.addEventListener("keydown", event => {
+    if (event.target.closest(".dv-panel")) return;
     if (event.defaultPrevented || state.drawing || event.isComposing || event.keyCode === 229 || state.busy || !doc?.can_edit || dialog.open) return;
     const field = event.target;
     const mod = event.metaKey || event.ctrlKey;

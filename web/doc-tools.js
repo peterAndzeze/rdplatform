@@ -1,5 +1,6 @@
 // Tools are local to the editor. All labels and icon paths below are fixed strings.
 const paths = {
+  voice:"M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0z M5 10v1a7 7 0 0 0 14 0v-1 M12 18v4 M9 22h6",
   add:"M12 5v14M5 12h14",
   table:"M3 5h18v14H3z M3 10h18M3 15h18M9 5v14M15 5v14",
   image:"M3 4h18v16H3z M3 16l5-5 5 5 3-3 5 5 M16 9a1.5 1.5 0 1 1 .01 0",
@@ -29,6 +30,7 @@ export function smallAction(key,name) {
 }
 export function toolStrip(types) {
   return `<div class="docs-toolbar" role="group" aria-label="编辑当前内容块">
+    <button type="button" data-doc="voice" class="docs-tool" title="语音录入" aria-label="语音录入" aria-controls="voice-input" aria-expanded="false">${icon("voice")}<span>语音</span></button><i></i>
     ${smallAction("undo","撤销")}${smallAction("redo","重做")}<i></i>
     ${Object.entries(types).map(([key,title],n) =>
       `<button type="button" class="docs-tool" aria-label="${title}" data-edit="${key}" title="${title} · Ctrl/⌘ + Alt + ${n}">${paths[key] ? icon(key) : n ? "H"+n : title}</button>`).join("")}
