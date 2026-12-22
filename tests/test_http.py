@@ -48,6 +48,12 @@ class HttpTests(unittest.TestCase):
                     self.assertFalse(resource.headers.get("Set-Cookie"))
                     self.assertTrue(resource.read())
 
+        for module in ("doc-voice-audio", "doc-voice-outline", "doc-voice-qwen"):
+            with self.get(f"/{module}.js") as script:
+                self.assertIn("javascript", script.headers["Content-Type"])
+                self.assertFalse(script.headers.get("Set-Cookie"))
+                self.assertTrue(script.read())
+
     def test_api_requires_authentication_and_filters_workspace(self):
         with self.assertRaises(HTTPError) as denied:
             self.get("/api/workspace")

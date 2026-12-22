@@ -7,7 +7,8 @@ import {ancestors} from "./doc-pages.js";
 import {createOutline} from "./doc-outline.js";
 import {openCatalog} from "./doc-catalog.js";
 import {versionDiff} from "./doc-version-diff.js";
-import {bindVoice,voiceTarget,placeVoice} from "./doc-voice.js";
+import {draftPlan} from "./doc-voice-outline.js";
+import {bindVoice,voiceTarget,locateVoice,placeVoice} from "./doc-voice.js";
 import {bindSelection} from "./doc-selection.js";
 import {tableBlock, tableHTML, bindTables, parseTSV, tableMarkdown} from "./doc-table.js";
 import {imageHTML, bindImages} from "./doc-image.js";
@@ -2011,9 +2012,26 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
       const at=doc.blocks[index].text.length;
       return voiceTarget(doc,index,[at,at]);
     },
-    apply(target,text) {
+    apply(target,text,draft) {
       if (state.busy || composing || state.drawing || dialog.open || directory.open) throw Error("请先完成当前编辑");
       if (remote || conflict) throw Error("请先处理文档变更，再选择插入位置");
+      if (draft) {
+        const anchor=locateVoice(doc,target);
+        const plan=draftPlan(doc,anchor.index,draft,wordCount(doc.blocks));
+        remember();
+        const titleField=find(".docs-title");
+        titleField.value=doc.title=plan.title;
+        resize(titleField);
+        doc.blocks.splice(plan.at,plan.remove,...plan.rows);
+        doc.block_ids?.splice(plan.at,plan.remove,...plan.rows.map(()=>null));
+        index=plan.at;
+        state.dirty=true;
+        drawBlocks();
+        focus(index);
+        status();
+        schedule();
+        return;
+      }
       const change=placeVoice(doc,target,text,wordCount(doc.blocks));
       const {caret,cell}=change;
       const title=change.index===-1;
@@ -2029,7 +2047,11 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
         resize(field);
         outline();
       } else {
-        doc.blocks[index]=change.block;
+        if (change.rows) {
+          doc.blocks.splice(index,1,...change.rows);
+          doc.block_ids?.splice(index+1,0,...Array(change.rows.length-1).fill(null));
+          index+=change.caretRow;
+        } else doc.blocks[index]=change.block;
         drawBlocks();
       }
       state.dirty=true;
@@ -2049,7 +2071,7 @@ export function mountDocuments(root, {api, data, esc, time, notify, expire, open
   },{signal:events.signal});
 
   const commands = {
-    voice:()=>state.voice.open(), "voice-qwen":()=>state.voice.open(true),
+    voice:()=>state.voice.open(), "voice-qwen":()=>state.voice.open(),
     drafts,
     connection:()=>{
       if (remote && conflict) compare();

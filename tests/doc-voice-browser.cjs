@@ -99,13 +99,12 @@ async function listen(p) {
   const n = await p.evaluate(()=>speechCalls.length);
   assert.equal(await tool(p).count(),1,"可编辑文档缺少语音录入入口");
   await activate(p,tool(p));
-  const connected=await p.evaluate(()=>navigator.onLine);
   const choice=panel(p).locator("select");
-  assert.equal(await choice.inputValue(),connected ? "qwen" : "zh-CN","本机在线默认使用 Qwen，离线默认浏览器听写");
+  assert.equal(await choice.inputValue(),"qwen","离线也不自动切换模型");
   assert.equal(await p.evaluate(()=>speechCalls.length),n,"点开面板不能自动启动听写");
   assert.equal(await p.evaluate(()=>!!window.rawRequested),false);
   assert.equal(await button(p,"start").isEnabled(),true);
-  if(connected) await choice.selectOption("zh-CN");
+  await choice.selectOption("zh-CN");
   await activate(p,button(p,"start"));
   await button(p,"stop").waitFor();
   await p.waitForFunction(n=>speechCalls.length===n+1,n);
@@ -321,7 +320,18 @@ async function insert(p) {
     await a.route("**/api/documents/voice",route=>{
       const body=route.request().postDataJSON();
       transfers.push(body);
-      return route.fulfill({json:body.pcm ? {text:"语音校对"} : {available:true}});
+      const terms=["门店订单"];
+      if(body.mode==="outline"){
+        assert.equal(body.text,"门店订单。不得重复退款。");
+        return route.fulfill({json:{model:"local-qwen",title:"门店订单",sections:[
+          {heading:"背景与目标",items:["门店订单。"]},{heading:"业务规则",items:["不得重复退款。"]}]}});
+      }
+      assert.equal(body.mode,"continuous");
+      if(!body.pcm)return route.fulfill({json:{available:true,terms,can_organize:true}});
+      const n=transfers.filter(t=>t.pcm).length;
+      return route.fulfill({json:n===1 ? {text:"语音校对",terms} : n===2 ?
+        {text:"零件订单。",terms,suggestions:[{original:"零件订单",suggested:"门店订单",start:0,end:4}]} :
+        {text:"不得重复退款。",terms}});
     });
     await a.evaluate(()=>{
       SpeechRecognition.available=async()=>"unavailable";
@@ -352,7 +362,7 @@ async function insert(p) {
     assert.equal(transfers.length,2);
     assert.equal(transfers[0].project,"P-01");
     assert.equal(transfers[0].document,doc);
-    assert.deepEqual(Object.keys(transfers[0]).sort(),["document","edit_token","project"]);
+    assert.deepEqual(Object.keys(transfers[0]).sort(),["document","edit_token","mode","project"]);
     assert.ok(transfers[0].edit_token && transfers[1].edit_token===transfers[0].edit_token);
     assert.ok(Buffer.from(transfers[1].pcm,"base64").length>=9600);
     await button(a,"cancel").click();
@@ -366,6 +376,56 @@ async function insert(p) {
     assert.equal((await read()).version,6);
     proof.explicitStart=true;
     proof.qwenCapture=true;
+
+    phase="连续听写，暂停和恢复，术语校对，AI 草稿与整组撤销";
+    await select(a,1,1);
+    await tool(a).click();
+    await panel(a).locator("details summary").click();
+    await panel(a).locator(".dv-custom").fill("银联、货到付款");
+    await button(a,"start").click();
+    await button(a,"pause").waitFor();
+    await a.waitForFunction(()=>window.voiceContext?.currentTime>.95);
+    await button(a,"pause").click();
+    await a.waitForFunction(()=>document.querySelector(".dv-panel textarea").value==="零件订单。");
+    assert.equal(await panel(a).getAttribute("data-phase"),"paused");
+    assert.ok(await a.evaluate(()=>voiceStream.getTracks().every(t=>t.readyState==="ended")));
+    await a.evaluate(()=>voiceContext.close());
+    await button(a,"resume").click();
+    await button(a,"pause").waitFor();
+    await a.waitForFunction(()=>window.voiceContext?.currentTime>.95);
+    await button(a,"stop").click();
+    await a.waitForFunction(()=>document.querySelector(".dv-panel textarea").value==="零件订单。不得重复退款。");
+    await a.evaluate(()=>voiceContext.close());
+    const chunks=transfers.filter(t=>t.pcm);
+    assert.equal(chunks.length,3);
+    for(const chunk of chunks.slice(1))assert.deepEqual(chunk.custom_terms,["银联","货到付款"]);
+    assert.equal((await read()).version,6);
+    proof.continuous=true;
+    await button(a,"use-term").click();
+    assert.equal(await preview(a).inputValue(),"门店订单。不得重复退款。");
+    await button(a,"organize").click();
+    await button(a,"raw").waitFor();
+    assert.match(await panel(a).locator(".dv-preview").innerText(),/业务规则/);
+    const draftBox=panel(a).locator(".dv-preview");
+    await draftBox.locator("select").last().selectOption("验收标准");
+    assert.equal(await draftBox.locator("h4").last().textContent(),"验收标准");
+    assert.equal(await draftBox.locator("p").last().textContent(),"不得重复退款。");
+    await draftBox.locator(".dv-title").fill("自提订单");
+    assert.equal((await read()).version,6);
+    await button(a,"raw").click();
+    assert.equal(await preview(a).inputValue(),"门店订单。不得重复退款。");
+    await button(a,"organize").click();
+    await button(a,"raw").waitFor();
+    assert.equal(await panel(a).locator(".dv-title").inputValue(),"门店订单");
+    await draftBox.locator("select").last().selectOption("验收标准");
+    const previous=await a.locator(".docs-body").innerText();
+    const name=await a.locator(".docs-title").inputValue();
+    await insert(a);
+    assert.match(await a.locator(".docs-body").innerText(),/验收标准[\s\S]*不得重复退款/);
+    assert.equal(await a.locator(".docs-title").inputValue(),name);
+    await a.locator("[data-doc=undo]").click();
+    assert.equal(await a.locator(".docs-body").innerText(),previous);
+    proof.outline=true;
 
     phase="录入期间撤权";
     await select(b,1,2);

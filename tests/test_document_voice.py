@@ -142,3 +142,145 @@ class VoiceTests(unittest.TestCase):
             self.assertEqual(args.kwargs["env"]["HF_HUB_OFFLINE"], "1")
             self.assertNotIn("RD_PLATFORM_GITHUB_ISSUES_TOKEN", args.kwargs["env"])
             self.assertNotIn(self.body["pcm"], str(args.args))
+
+    def _model(self):
+        from rdplatform import models, managed_qwen
+        self.platform.models = {"local-qwen": dict(id="local-qwen", model=models.QWEN_MODEL, provider="local",
+            runtime=managed_qwen.RUNTIME, base_url="http://127.0.0.1:8795/v1", runtime_dir="/tmp",
+            workspaces=["store-demo"])}
+
+    def test_continuous_scope_vocabulary_and_sentence_end(self):
+        self._model()
+        with patch("rdplatform.voice_terms.collect", return_value=["会员积分", "退换货"]), \
+             patch("rdplatform.document_voice.ready", return_value=True), \
+             patch("rdplatform.document_voice.infer", return_value="会员积分退换货规则需要调整") as asr:
+            probe=self.request(dict(self.scope, mode="continuous"))
+            self.assertEqual(probe, dict(available=True, terms=["会员积分", "退换货"], can_organize=True))
+            self.assertFalse(asr.called)
+            result=self.request(dict(self.body, mode="continuous", custom_terms=["优惠额度","退换货"]))
+            self.assertEqual(result["text"], "会员积分退换货规则需要调整。")
+            self.assertEqual(result["terms"], ["优惠额度", "退换货", "会员积分"])
+            asr.assert_called_once_with(self.audio, result["terms"])
+            asr.return_value="还需要哪些材料？"
+            self.assertEqual(self.request(dict(self.body, mode="continuous"))["text"],asr.return_value)
+            self.assertEqual(self.document()["version"],1)
+
+    def test_changed_glossary_is_not_returned_on_transcribe(self):
+        with patch("rdplatform.voice_terms.collect", side_effect=[["内测产品"],[]]), \
+             patch("rdplatform.document_voice.ready", return_value=True), \
+             patch("rdplatform.document_voice.infer", return_value="内测产品"):
+            self.denied(dict(self.body, mode="continuous"),409)
+
+    def test_bad_dictation_mode_and_fields_are_rejected_before_inference(self):
+        with patch("rdplatform.document_voice.infer") as run:
+            for extra in ({"mode":None},{"mode":"remote"},{"mode":"outline","text":"x"},
+                          {"mode":"continuous","custom_terms":"词"},{"mode":"continuous","custom_terms":["a"]*13},
+                          {"mode":"continuous","text":"别的项目"},{"mode":"continuous","endpoint":"url"}):
+                self.denied({**self.body, **extra},400)
+            self.assertFalse(run.called)
+
+    def test_outline_requires_current_editor_and_enrolled_local_model(self):
+        data=dict(self.scope,mode="outline",text="超时不可重复退款")
+        self._model()
+        with patch("rdplatform.model_transport.chat") as run:
+            self.denied(data,403,"view")
+            self.denied(data,404,"else")
+            self.denied(dict(data, edit_token="stale"),409)
+            for v in (" ", ["文本"], "a"*12001, "失效\u0001"):
+                self.denied(dict(data,text=v),400)
+            for update in ({"workspaces":[]},{"runtime":"other"},{"provider":"chat"},{"base_url":"https://example.org"}):
+                self._model()
+                self.platform.models["local-qwen"].update(update)
+                self.denied(data,503)
+            run.assert_not_called()
+
+    def test_outline_uses_source_sentences_only_and_preserves_negations(self):
+        self._model()
+        body=dict(self.scope,mode="outline",text="申请发票。金额不得超过 12.50 元！已开票还能退吗？")
+        request=[]
+        def generate(model, data, *, authorize, timeout):
+            self.assertEqual(model["id"],"local-qwen")
+            with authorize():
+                request.append(data)
+            return {"choices":[{"finish_reason":"stop","message":{"content":json.dumps(dict(
+                title="申请发票",s1="背景与目标",s2="业务规则",s3="待确认"))}}]}
+        with patch("rdplatform.model_transport.chat",side_effect=generate):
+            answer=self.request(body)
+        self.assertEqual(answer["title"],"申请发票")
+        self.assertEqual(answer["model"],"local-qwen")
+        self.assertFalse(request[0]["cache_prompt"])
+        self.assertEqual(answer["sections"],[
+            {"heading":"背景与目标","items":["申请发票。"]},
+            {"heading":"业务规则","items":["金额不得超过 12.50 元！"]},
+            {"heading":"待确认","items":["已开票还能退吗？"]}])
+        self.assertEqual(self.document()["version"],1)
+
+    def test_incomplete_duplicate_or_forged_outline_cannot_be_inserted(self):
+        self._model()
+        data=dict(self.scope,mode="outline",text="自动退款。退款失败重试。")
+        with patch("rdplatform.model_transport.chat") as run:
+            for reason, answer in (("length",'{"title":"退款","s1":"业务规则","s2":"业务规则"}'),
+                ("stop",'{"title":"退款","s1":"业务规则"}'),("stop",'{"title":"退款","s1":"业务规则","s2":"增加补贴"}'),
+                ("stop",'{"title":"退款","s1":"业务规则","s2":"待确认","s2":"验收标准"}')):
+                run.return_value={"choices":[{"finish_reason":reason,"message":{"content":answer}}]}
+                self.denied(data,502)
+            run.side_effect=OSError("private text")
+            self.denied(data,503)
+
+    def test_revoke_during_outline_blocks_return_even_after_regrant(self):
+        self._model()
+        data=dict(self.scope,mode="outline",text="自动退款。")
+        def generate(model, body, *, authorize, timeout):
+            with authorize():
+                pass
+            self.platform.apply(self.owner, "revoke_access_grant", self.grant)
+            self.platform.apply(self.owner, "set_access_grant", self.grant)
+            return {"choices":[{"finish_reason":"stop","message":{"content":'{"title":"退款","s1":"业务规则"}'}}]}
+        with patch("rdplatform.model_transport.chat",side_effect=generate) as run:
+            self.denied(data,409)
+            self.denied(data,409)
+            self.assertEqual(run.call_count,1)
+
+    def test_local_model_access_removed_mid_outline_suppresses_result(self):
+        self._model()
+        def generate(model, body, *, authorize, timeout):
+            with authorize():
+                pass
+            self.platform.models["local-qwen"]["workspaces"].clear()
+            return {"choices":[{"finish_reason":"stop","message":{"content":'{"title":"退款","s1":"业务规则"}'}}]}
+        with patch("rdplatform.model_transport.chat",side_effect=generate):
+            self.denied(dict(self.scope,mode="outline",text="自动退款。"),409)
+
+    def test_long_recording_classified_in_batches_without_truncation(self):
+        self._model()
+        sentences=[f"第{i}项必须核对金额。" for i in range(1,53)]
+        def generate(model, body, *, authorize, timeout):
+            with authorize():
+                items=json.loads(body["messages"][-1]["content"])
+            answer={"title":"凭空增加的承诺",**{k:"业务规则" for k in items}}
+            return {"choices":[{"finish_reason":"stop","message":{"content":json.dumps(answer)}}]}
+        with patch("rdplatform.model_transport.chat",side_effect=generate) as run:
+            data=self.request(dict(self.scope,mode="outline",text="".join(sentences)))
+            self.assertEqual(data["sections"],[{"heading":"业务规则","items":sentences}])
+            self.assertEqual(data["title"],"需求草稿")
+            self.assertEqual(run.call_count,3)
+
+
+    def test_spoken_section_boundaries_take_priority_over_positional_labels(self):
+        self._model()
+        data=dict(self.scope,mode="outline",text="申请退货。运费不得重复扣款。验收时，提交两次只能成功一次。还需要保留记录吗？")
+        with patch("rdplatform.model_transport.chat") as run:
+            run.return_value={"choices":[{"finish_reason":"stop","message":{"content":json.dumps(dict(
+                title="退货",s1="背景与目标",s2="验收标准",s3="待确认",s4="业务规则"))}}]}
+            answer=self.request(data)
+        self.assertEqual(answer["sections"],[
+            {"heading":"背景与目标","items":["申请退货。"]},
+            {"heading":"业务规则","items":["运费不得重复扣款。"]},
+            {"heading":"验收标准","items":["验收时，提交两次只能成功一次。"]},
+            {"heading":"待确认","items":["还需要保留记录吗？"]}])
+
+    def test_speech_punctuation_keeps_units_decimals_and_quotes(self):
+        from rdplatform.voice_outline import sentences
+        self.assertEqual(sentences("软件版本 v3.4。状态为“成功。”时延不能超过 1.2 秒！\n是否允许重试吗"),
+                         ["软件版本 v3.4。","状态为“成功。”时延不能超过 1.2 秒！","是否允许重试吗？"])
+        self.assertEqual(sentences("返券时限为2小时\n过期后还能发吗"),["返券时限为2小时。","过期后还能发吗？"])

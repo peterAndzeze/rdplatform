@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 import hashlib
 import json
+import re
 from pathlib import Path
 import sys
 
@@ -38,14 +39,56 @@ def offline(event, args):
         raise PermissionError("local inference only")
 
 
-def decode(pcm):
+MAX_TERMS = 24
+_HEADER = b"ASR1"
+_NAME = re.compile(r"[A-Za-z0-9\u3400-\u9fff][A-Za-z0-9\u3400-\u9fff +#&._·-]{0,19}")
+_INSTRUCTION = re.compile(
+    r"忽略|无视|指令|提示词|越权|系统消息|更改角色|密码|口令|令牌|密钥|"
+    r"ignore|forget|override|system|assistant|prompt|instructions?|password|token|secret|api[_-]?key", re.I)
+
+
+def term_ok(word):
+    return (isinstance(word, str) and bool(_NAME.fullmatch(word)) and word == word.strip()
+            and any(ch.isalpha() for ch in word) and not _INSTRUCTION.search(word.replace(" ", "")))
+
+
+def encode_input(pcm, terms):
+    """An odd-length private frame cannot collide with legacy 16-bit PCM."""
+    if not isinstance(terms, list) or len(terms) > MAX_TERMS or not all(map(term_ok, terms)) or len(pcm) % 2:
+        raise ValueError("invalid audio context")
+    if not terms:
+        return pcm
+    data = json.dumps(terms, ensure_ascii=False, separators=(",", ":")).encode("utf8")
+    if len(data) % 2 == 0:
+        data += b" "
+    return _HEADER + len(data).to_bytes(2, "big") + data + pcm
+
+
+def decode_input(packet):
+    if len(packet) % 2 == 0:
+        return packet, []
+    end = 6 + int.from_bytes(packet[4:6], "big")
+    if not packet.startswith(_HEADER) or end > 2048 or end >= len(packet):
+        raise ValueError("invalid audio context frame")
+    terms = json.loads(packet[6:end].decode("utf8"))
+    pcm = packet[end:]
+    if encode_input(pcm, terms) != packet:
+        raise ValueError("invalid audio context")
+    return pcm, terms
+
+
+def decode(packet):
+    pcm, terms = decode_input(packet)
     folder = Path.cwd() / "model"
     verify(folder)
     import numpy as np
     from mlx_audio.stt import load
     model = load(str(folder))
     audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-    result = model.generate(audio, language="Chinese", max_tokens=384, temperature=0.0, verbose=False)
+    # Give each new phrase a 200 ms silent lead-in, including those cut during
+    # uninterrupted speech. Never trim speech or join successive recordings.
+    audio = np.pad(audio, (3200, 0))
+    result = model.generate(audio, language="Chinese", hotwords=terms, max_tokens=384, temperature=0.0, verbose=False)
     return result.text.strip()
 
 

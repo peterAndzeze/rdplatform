@@ -155,43 +155,56 @@ test("single-line fields reject tabs and an unnumbered title cannot cross to ano
   assert.throws(()=>voice.placeVoice(structuredClone(draft),title,"另一篇",0));
 });
 
-// The optional local Qwen path must never request audio before a successful scope check.
+// Permission, capture and cancellation use the same segmenter as the browser.
 import * as local from "../web/doc-voice-qwen.js";
+import {segmenter} from "../web/doc-voice-audio.js";
+const after=()=>new Promise(resolve=>setImmediate(resolve));
+const response=body=>({ok:true,json:async()=>body});
 function qwenDevice() {
-  const record={calls:[],events:[],releases:0,items:[],probes:0};
+  const record={calls:[],events:[],releases:0,items:[],probes:0,closed:0,terms:[]};
   const env={
     location:{hostname:"127.0.0.1"},isSecureContext:true,btoa,
     async fetch(url,opts) {
       record.calls.push({url,...opts,body:JSON.parse(opts.body)});
-      return {ok:true,json:async()=>opts.body.includes('"pcm"')?{text:"门店退款"}:{available:true}};
+      if (!opts.body.includes('"pcm"')) return response({available:true,terms:["门店订单"],can_organize:true});
+      return record.recognize?.() ?? response({text:"门店退款"});
     },
-    MediaRecorder:class {
-      constructor() {record.items.push(this);}
-      start() {this.state="recording";}
-      stop() {
-        this.state="inactive";
-        this.ondataavailable?.({data:new Blob(["Audio"])});
-        queueMicrotask(()=>this.onstop?.());
+    AudioContext:class {
+      constructor(options){
+        this.sampleRate=options.sampleRate;
+        this.audioWorklet={addModule:async path=>assert.equal(path,"/doc-voice-audio.js")};
       }
+      async resume(){this.state="running";}
+      async close(){record.closed++;}
+      createMediaStreamSource(){return {connect(){},disconnect(){}};}
+    },
+    AudioWorkletNode:class {
+      constructor(){
+        record.items.push(this);
+        this.audio=segmenter(data=>this.port.onmessage?.({data}));
+        this.port={postMessage:()=>queueMicrotask(()=>{
+          this.audio.finish();
+          this.port.onmessage?.({data:null});
+        }),close(){}};
+      }
+      connect(){}
+      disconnect(){}
     },
     navigator:{mediaDevices:{async getUserMedia(){
       record.probes++;
       return {getTracks:()=>[{stop(){record.releases++;}}]};
     }}},
-    OfflineAudioContext:class {
-      async decodeAudioData(){
-        return {sampleRate:16000,numberOfChannels:1,length:16000,
-          getChannelData:()=>new Float32Array(16000).fill(.5)};
-      }
-    }
   };
   const scope={project:"P-01",create_token:"abc"};
-  const engine=local.qwenSpeech(env,()=>scope,e=>record.events.push(e));
-  return {env,record,scope,engine,last:()=>record.events.at(-1)};
+  const engine=local.qwenSpeech(env,()=>scope,e=>record.events.push(e),()=>record.terms);
+  const speak=(value=.5,seconds=1)=>record.items.at(-1).audio.push(new Float32Array(seconds*16000).fill(value));
+  const phrase=()=>{speak();speak(0);};
+  return {env,record,scope,engine,last:()=>record.events.at(-1),speak,phrase};
 }
 test("local Qwen verifies project scope, releases the microphone and sends only same-origin PCM",async()=>{
-  const {engine,record,scope,last}=qwenDevice();
+  const {engine,record,scope,last,speak}=qwenDevice();
   await engine.start();
+  speak();
   assert.equal(record.probes,1);
   assert.equal(last().phase,"recording");
   engine.stop();
@@ -203,7 +216,8 @@ test("local Qwen verifies project scope, releases the microphone and sends only 
     assert.equal(call.redirect,"error");
     assert.equal(call.mode,"same-origin");
   }
-  assert.deepEqual(record.calls[0].body,scope);
+  assert.deepEqual(record.calls[0].body,{...scope,mode:"continuous"});
+  assert.equal(record.calls[1].body.mode,"continuous");
   const bytes=Buffer.from(record.calls[1].body.pcm,"base64");
   assert.equal(bytes.length,32000);
   assert.equal(bytes.readInt16LE(),16384);
@@ -212,11 +226,12 @@ test("local Qwen verifies project scope, releases the microphone and sends only 
 });
 test("nonloopback, missing engine, refused authority and cancel prevent Qwen capture or submission",async()=>{
   for(const scenario of ["external","missing","denied","cancel","changed"]){
-    const {engine,env,record,scope}=qwenDevice();
+    const {engine,env,record,scope,speak}=qwenDevice();
     if(scenario==="external") env.location.hostname="platform.example";
     if(scenario==="missing") env.fetch=async()=>({ok:true,json:async()=>({available:false})});
     if(scenario==="denied") env.fetch=async()=>({ok:false,status:403});
     await engine.start();
+    if(record.probes) speak();
     if(scenario==="changed") {scope.project="P-02";engine.stop();}
     else engine.cancel();
     await new Promise(resolve=>setImmediate(resolve));
@@ -239,13 +254,197 @@ test("a cancelled permission prompt cannot leave a microphone or a late transcri
   assert.equal(record.calls.length,1);
 });
 test("silent Qwen audio does not get submitted and failures never switch providers",async()=>{
-  const {engine,env,record,last}=qwenDevice();
-  env.OfflineAudioContext.prototype.decodeAudioData=async()=>({
-    sampleRate:16000,numberOfChannels:1,length:16000,getChannelData:()=>new Float32Array(16000)});
+  const {engine,record,last,speak}=qwenDevice();
   await engine.start();
+  speak(0);
   engine.stop();
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(record.calls.length,1);
   assert.equal(record.releases,1);
   assert.match(last().message,/声音/);
+});
+
+test("continuous Qwen freezes terms, drains in order and positions later advice by Unicode code point",async()=>{
+  const {engine,last,record,phrase,speak}=qwenDevice();
+  record.terms=["零件总成"];
+  let resolve;
+  record.recognize=()=>new Promise(r=>{resolve=r;});
+  await engine.start();
+  assert.deepEqual(last().terms,["门店订单"]);
+  assert.ok(last().can_organize);
+  record.terms[0]="另一个业务线";
+  phrase();
+  speak();
+  engine.stop();
+  await after();
+  assert.equal(last().phase,"transcribing");
+  assert.equal(record.releases,1);
+  assert.equal(record.calls.length,2,"second phrase must wait");
+  assert.equal(last().pending,2);
+  resolve(response({text:"退款🛒。"}));
+  await after();
+  assert.equal(last().text,"退款🛒。");
+  assert.equal(record.calls.length,3);
+  for(const call of record.calls.slice(1)) assert.deepEqual(call.body.custom_terms,["零件总成"]);
+  resolve(response({text:"零件。",suggestions:[{original:"零件",suggested:"门店",start:0,end:2}]}));
+  await after();
+  assert.equal(last().text,"退款🛒。零件。");
+  assert.deepEqual(last().suggestions,[{original:"零件",suggested:"门店",start:4,end:6}]);
+  assert.equal(last().segments,2);
+  assert.equal(last().phase,"review");
+  assert.equal(record.closed,1);
+});
+
+test("pause drains the last samples and releases the microphone, resume rechecks permission",async()=>{
+  const {engine,last,record,speak}=qwenDevice();
+  await engine.start();
+  speak();
+  engine.pause();
+  await after();
+  assert.equal(record.releases,1);
+  assert.equal(last().phase,"paused");
+  assert.equal(last().segments,1);
+  await engine.resume();
+  assert.equal(record.probes,2);
+  assert.equal(record.calls.length,3);
+  assert.ok(!record.calls.at(-1).body.pcm);
+  speak();
+  engine.stop();
+  await after();
+  assert.equal(last().text,"门店退款门店退款");
+  assert.equal(record.releases,2);
+  assert.equal(record.closed,2);
+});
+
+test("a backlog pauses capture before the model queue grows unbounded, retaining all accepted phrases",async()=>{
+  const {engine,last,record,phrase}=qwenDevice();
+  let resolve;
+  record.recognize=()=>new Promise(r=>{resolve=r;});
+  await engine.start();
+  for (let i=0;i<4;i++) phrase();
+  await after();
+  assert.equal(last().phase,"paused");
+  assert.equal(record.releases,1);
+  assert.equal(last().pending,4);
+  assert.match(last().message,/暂停/);
+  engine.stop();
+  for(let i=1;i<=4;i++){
+    assert.equal(record.calls.length,i+1);
+    resolve(response({text:String(i)}));
+    await after();
+  }
+  assert.equal(last().phase,"review");
+  assert.equal(last().text,"1234");
+  assert.equal(last().pending,0);
+});
+
+test("cancel, lost authorization and changed document reject late transcriptions and never forward queued phrases",async()=>{
+  for(const scenario of ["cancel","revoked","switched"]) {
+    const {engine,record,scope,phrase,last}=qwenDevice();
+    let resolve;
+    record.recognize=()=>new Promise(r=>{resolve=r;});
+    await engine.start();
+    phrase();phrase();
+    await after();
+    if(scenario==="cancel") engine.cancel();
+    if(scenario==="switched") scope.project="P-02";
+    resolve(scenario==="revoked"?{ok:false,status:409}:response({text:"已失效"}));
+    await after();
+    assert.equal(record.releases,1);
+    assert.equal(record.calls.length,2);
+    assert.equal(last().text,"");
+    assert.ok(record.calls[1].signal.aborted);
+  }
+});
+
+test("a failed later phrase preserves the first transcription and explicitly identifies the interruption",async()=>{
+  const {engine,record,phrase,last}=qwenDevice();
+  await engine.start();
+  phrase();
+  await after();
+  assert.equal(last().text,"门店退款");
+  record.recognize=()=>({ok:false,status:503});
+  phrase();
+  await after();
+  assert.equal(record.releases,1);
+  assert.equal(last().phase,"review");
+  assert.equal(last().text,"门店退款");
+  assert.match(last().message,/第 2 段/);
+});
+
+test("an offline transition stops capture and retains only the already confirmed words",async()=>{
+  const {engine,env,record,phrase,last}=qwenDevice();
+  await engine.start();
+  phrase();
+  await after();
+  assert.equal(last().text,"门店退款");
+  env.navigator.onLine=false;
+  phrase();
+  await after();
+  assert.equal(record.releases,1);
+  assert.equal(record.calls.length,2);
+  assert.equal(last().phase,"review");
+  assert.equal(last().text,"门店退款");
+  assert.match(last().message,/断开/);
+});
+
+test("a busy refusal retries the exact phrase once service resumes, without duplicate insertion",async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const {engine,record,phrase,last}=qwenDevice();
+  record.recognize=()=>({ok:false,status:429});
+  await engine.start();
+  phrase();
+  engine.stop();
+  await after();
+  assert.equal(last().pending,1);
+  assert.equal(last().text,"");
+  record.recognize=()=>response({text:"单次转写。"});
+  t.mock.timers.tick(900);
+  await after();
+  assert.equal(last().phase,"review");
+  assert.equal(last().text,"单次转写。");
+  assert.equal(last().segments,1);
+  assert.equal(record.calls.length,3);
+  assert.deepEqual(record.calls[1].body,record.calls[2].body);
+});
+
+import {draftPlan, applySuggestion, glossary} from "../web/doc-voice-outline.js";
+
+test("voice draft inserts real heading and list blocks without overwriting the current selection",()=>{
+  const draft={model:"local-qwen",title:"到店自提",sections:[{heading:"业务规则",items:["核销一次。","不重复扣款。"]}]};
+  const doc={title:"",blocks:[{type:"paragraph",text:""}]};
+  assert.deepEqual(draftPlan(doc,0,draft,0),{at:0,remove:1,title:"到店自提",rows:[
+    {type:"heading1",text:"业务规则"},{type:"bullet",text:"核销一次。"},{type:"bullet",text:"不重复扣款。"}]});
+  doc.title="已确认标题";
+  doc.blocks[0].text="既有内容";
+  const insertion=draftPlan(doc,0,draft,4);
+  assert.equal(insertion.at,1);
+  assert.equal(insertion.remove,0);
+  assert.equal(insertion.title,doc.title);
+  assert.equal(insertion.rows[0].text,"到店自提");
+  assert.equal(doc.blocks[0].text,"既有内容");
+  assert.throws(()=>draftPlan(doc,0,draft,39999));
+  assert.throws(()=>draftPlan({...doc,blocks:Array(200).fill(doc.blocks[0])},0,draft,1));
+  assert.throws(()=>draftPlan(doc,0,{...draft,model:"cloud"},0));
+});
+test("typed glossary and offset-bound correction preserve emoji and unrelated occurrences",()=>{
+  assert.deepEqual(glossary(" 会员、AC-01,会员，扫码核销"),["会员","AC-01","扫码核销"]);
+  const text="🎫零件订单。另一次零件订单。";
+  const cue={original:"零件订单",suggested:"门店订单",start:1,end:5};
+  assert.equal(applySuggestion(text,cue),"🎫门店订单。另一次零件订单。");
+  assert.throws(()=>applySuggestion("已调整"+text,cue));
+});
+
+test("a continuous transcript exceeding a paragraph preserves formatted boundaries and caret",()=>{
+  const row={type:"paragraph",text:"原文后缀",marks:[{kind:"bold",start:2,end:4}]};
+  const doc={id:"a",project:"p",can_edit:true,blocks:[row]};
+  const target=voice.voiceTarget(doc,0,[2,2]);
+  const speech="时限是24小时。".repeat(310)+"🚲";
+  const result=voice.placeVoice(doc,target,speech,4);
+  assert.ok(result.rows.length>=2);
+  assert.ok(result.rows.every(b=>Array.from(b.text).length<=2000));
+  assert.equal(result.rows.map(b=>b.text).join(""),"原文"+speech+"后缀");
+  assert.equal(result.rows.at(-1).text.slice(result.caret),"后缀");
+  assert.deepEqual(result.rows.at(-1).marks,[{kind:"bold",start:result.caret,end:result.caret+2}]);
+  assert.throws(()=>voice.placeVoice({...doc,blocks:Array(200).fill(row)},target,speech,4),/200/);
 });

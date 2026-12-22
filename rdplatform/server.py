@@ -49,6 +49,8 @@ STATIC = {
     "/doc-image.js": ("doc-image.js", "text/javascript; charset=utf-8"),
     "/doc-image.css": ("doc-image.css", "text/css; charset=utf-8"),
     "/doc-selection.js": ("doc-selection.js", "text/javascript; charset=utf-8"),
+    "/doc-voice-audio.js": ("doc-voice-audio.js", "text/javascript; charset=utf-8"),
+    "/doc-voice-outline.js": ("doc-voice-outline.js", "text/javascript; charset=utf-8"),
     "/doc-voice-qwen.js": ("doc-voice-qwen.js", "text/javascript; charset=utf-8"),
     "/doc-voice.js": ("doc-voice.js", "text/javascript; charset=utf-8"),
     "/doc-voice.css": ("doc-voice.css", "text/css; charset=utf-8"),
@@ -397,7 +399,7 @@ def build_server(platform, port, actors, demo_token=None):
                     self._session()
                     if len(self.headers.get_all("Content-Length", [])) != 1 or "Transfer-Encoding" in self.headers:
                         raise PlatformError("语音请求长度无效", 400)
-                    result = document_voice.transcribe(platform.store, self._session, self._read_json())
+                    result = document_voice.transcribe(platform, self._session, self._read_json())
                     self._json(200, result)
                 elif path == "/api/actions":
                     actor = self._session()

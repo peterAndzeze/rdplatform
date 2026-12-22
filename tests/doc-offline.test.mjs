@@ -154,7 +154,7 @@ test("Worker caches the public shell only, bypasses requests with user data, and
   for (const path of required) {
     const filename = path==="/doc-shell.html" ? "/index.html" : path;
     const source = readFileSync(new URL("../web"+filename,import.meta.url),"utf8");
-    for (const [,asset] of source.matchAll(/(?:src=|href=|from\s+)["']\.?(\/[a-z-]+\.(?:js|css|svg))["']/g))
+    for (const [,asset] of source.matchAll(/(?:src=|href=|from\s+|audioWorklet\.addModule\()["']\.?(\/[a-z-]+\.(?:js|css|svg))["']/g))
       required.add(asset);
   }
   assert.deepEqual(names,required,"the worker needs precisely the public editor dependency graph");
@@ -170,11 +170,13 @@ test("Worker caches the public shell only, bypasses requests with user data, and
     return response;
   }
   for (const path of ["/api/actions","/api/workspace","/api/documents/stream","/api/session",
-    "https://other.test/app.js","/app.js?token=123","/?code=abc","/unknown.js","/"])
+    "/api/documents/voice","https://other.test/app.js","/app.js?token=123","/?code=abc","/unknown.js","/"])
     assert.equal(fetch(path),undefined,path);
   assert.equal(fetch("/app.js","POST"),undefined);
+  assert.equal(fetch("/api/documents/voice","POST"),undefined);
   assert.equal((await fetch("/app.js")).status,403);
   online = false;
   assert.equal(await fetch("/","GET","navigate"),"/doc-shell.html");
   assert.equal(await fetch("/documents.js"),"/documents.js");
+  assert.equal(await fetch("/doc-voice-audio.js"),"/doc-voice-audio.js");
 });
